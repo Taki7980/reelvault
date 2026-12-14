@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reelvault"
-version = "0.1.0"
+version = "0.2.0"
 description = "Unified Instagram archiver CLI combining gallery-dl, yt-dlp, imageio-ffmpeg, and Instaloader"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ dependencies = [
     "gallery-dl>=1.32.22",
     "yt-dlp>=2026.11.23",
     "imageio-ffmpeg>=0.8.2",
+    "rich>=13.7.0",
 ]
 
 [project.optional-dependencies]
@@ -29,4 +30,4 @@ Repository = "https://github.com/Taki7980/reelvault"
 Issues = "https://github.com/Taki7980/reelvault/issues"
 
 [tool.setuptools]
-py-modules = ["reelvault", "instagram_archive"]
+py-modules = ["reelvault", "reelvault_ui", "instagram_archive"]

@@ -11,27 +11,90 @@ import json
 import logging
 import os
 from pathlib import Path
+import platform
 import random
 import re
 import shutil
 import sys
+from tempfile import NamedTemporaryFile, gettempdir
 import time
-from typing import Any, Callable, Iterable, Optional
-
-from instaloader import InstaloaderException, Post, Profile
-from instaloader.exceptions import (
-    AbortDownloadException,
-    ConnectionException,
-    LoginRequiredException,
-    PrivateProfileNotFollowedException,
-    ProfileNotExistsException,
-    QueryReturnedForbiddenException,
-    QueryReturnedNotFoundException,
-    TooManyRequestsException,
-)
-from instaloader.nodeiterator import NodeIterator
+from typing import Any, Callable, Optional
 
 import instagram_archive as legacy
+import reelvault_ui as ui_mod
+
+_INSTALOADER_LOADED = False
+_INSTALOADER_CACHE: dict[str, Any] = {}
+_LAZY_INSTALOADER_NAMES = frozenset({
+    "InstaloaderException",
+    "Post",
+    "Profile",
+    "AbortDownloadException",
+    "ConnectionException",
+    "LoginRequiredException",
+    "PrivateProfileNotFollowedException",
+    "ProfileNotExistsException",
+    "QueryReturnedForbiddenException",
+    "QueryReturnedNotFoundException",
+    "TooManyRequestsException",
+    "NodeIterator",
+})
+
+
+def _ensure_instaloader() -> None:
+    """Lazily import instaloader symbols only when backend calls require them."""
+    global _INSTALOADER_LOADED
+    if not _INSTALOADER_CACHE:
+        from instaloader import InstaloaderException, Post, Profile
+        from instaloader.exceptions import (
+            AbortDownloadException,
+            ConnectionException,
+            LoginRequiredException,
+            PrivateProfileNotFollowedException,
+            ProfileNotExistsException,
+            QueryReturnedForbiddenException,
+            QueryReturnedNotFoundException,
+            TooManyRequestsException,
+        )
+        from instaloader.nodeiterator import NodeIterator
+
+        _INSTALOADER_CACHE.update({
+            "InstaloaderException": InstaloaderException,
+            "Post": Post,
+            "Profile": Profile,
+            "AbortDownloadException": AbortDownloadException,
+            "ConnectionException": ConnectionException,
+            "LoginRequiredException": LoginRequiredException,
+            "PrivateProfileNotFollowedException": PrivateProfileNotFollowedException,
+            "ProfileNotExistsException": ProfileNotExistsException,
+            "QueryReturnedForbiddenException": QueryReturnedForbiddenException,
+            "QueryReturnedNotFoundException": QueryReturnedNotFoundException,
+            "TooManyRequestsException": TooManyRequestsException,
+            "NodeIterator": NodeIterator,
+        })
+
+    g = globals()
+    for sym_name, sym_val in _INSTALOADER_CACHE.items():
+        if sym_name not in g:
+            g[sym_name] = sym_val
+    _INSTALOADER_LOADED = True
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_INSTALOADER_NAMES:
+        _ensure_instaloader()
+        return _INSTALOADER_CACHE[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def get_version() -> str:
+    """Return installed package version with safe development fallback."""
+    try:
+        from importlib.metadata import PackageNotFoundError, version
+
+        return version("reelvault")
+    except Exception:
+        return "0.2.0"
 
 DEFAULT_COOKIES_FILE: Optional[Path] = None
 DEFAULT_OUTPUT_DIR = Path("reelvault-archives")
@@ -40,6 +103,18 @@ QUICK_PREVIEW_MAX_ITEMS = 36
 MAX_BOUNDED_RETRIES = 5
 _ACTIVE_CURSOR_CALLBACK: ContextVar[Optional[Callable[[Optional[str]], None]]] = ContextVar(
     "_ACTIVE_CURSOR_CALLBACK",
+    default=None,
+)
+_ACTIVE_CAROUSEL_SLIDES: ContextVar[Optional[dict[int, set[int]]]] = ContextVar(
+    "_ACTIVE_CAROUSEL_SLIDES",
+    default=None,
+)
+_ACTIVE_CAROUSEL_VIDEO_SLIDES: ContextVar[Optional[dict[int, set[int]]]] = ContextVar(
+    "_ACTIVE_CAROUSEL_VIDEO_SLIDES",
+    default=None,
+)
+_ACTIVE_VIDEO_MEDIA_IDS: ContextVar[Optional[set[int]]] = ContextVar(
+    "_ACTIVE_VIDEO_MEDIA_IDS",
     default=None,
 )
 
@@ -72,7 +147,8 @@ INVALID_WIN_CHARS_RE = re.compile(r'[<>"|?*\x00-\x1f]')
 
 GDL_MEDIA_FILENAME_FMT = (
     "\fF {post_date.strftime('%Y-%m-%d_%H-%M-%S') if post_date and post_date.year > 1 else '1970-01-01_00-00-00'}_{post_id}"
-    "{'_' + str(num) if locals().get('sidecar_media_id') else ''}.{extension}"
+    "{'_' + str(num) if locals().get('sidecar_media_id') else ''}"
+    "{'p' if str(locals().get('media_id', '')).endswith('p') else ''}.{extension}"
 )
 GDL_ITEM_FILENAME_FMT = (
     "\fF {date.strftime('%Y-%m-%d_%H-%M-%S') if date and date.year > 1 else '1970-01-01_00-00-00'}_{media_id}.{extension}"
@@ -130,6 +206,7 @@ class ProfileSummary:
     videos_count: CountEstimate = field(default_factory=lambda: CountEstimate(None, "unknown"))
     reported_posts_count: Optional[CountEstimate] = None
     profile_obj: Any = None
+    gdl_user_meta: Optional[dict[str, Any]] = None
 
     @property
     def is_preview_partial(self) -> bool:
@@ -271,6 +348,7 @@ def classify_error_message(message: str, status_code: Optional[int] = None) -> s
 
 def classify_instaloader_exception(error: Exception, error_log: Optional[list[str]] = None) -> ReelVaultError:
     """Convert an Instaloader exception into a clearly categorized ReelVaultError."""
+    _ensure_instaloader()
     details = str(error)
     combined = details
     if error_log:
@@ -358,15 +436,23 @@ def parse_sections(value: str) -> list[str]:
 
 def resolve_sections(args: argparse.Namespace, is_auth: bool, is_own_account: bool = False) -> list[str]:
     """Resolve active download sections; tagged is excluded unless explicitly requested."""
+    engine = getattr(args, "engine", "auto")
     include = getattr(args, "include", None)
     exclude = set(getattr(args, "exclude", None) or ())
     if include is not None:
         sections = list(include)
     else:
         sections = list(AUTH_DEFAULT_SECTIONS if is_auth else PUBLIC_DEFAULT_SECTIONS)
+        if engine == "instaloader":
+            sections = [s for s in sections if s != "reposts"]
         if is_auth and is_own_account and "saved" not in sections:
             sections.append("saved")
     sections = [s for s in sections if s not in exclude]
+    if engine == "instaloader" and "reposts" in sections:
+        raise ReelVaultError(
+            "validation",
+            "Section 'reposts' is only supported by gallery-dl (--engine auto or --engine gallery-dl).",
+        )
     if not is_auth:
         needs_auth = [s for s in sections if s in AUTH_ONLY_SECTIONS]
         if needs_auth:
@@ -393,6 +479,7 @@ def resolve_auth(
         raise ReelVaultError("validation", "Use either --cookies-file or --cookies-from-browser, not both.")
 
     if cookies_file is not None:
+        _ensure_instaloader()
         cpath = Path(cookies_file).expanduser()
         if not cpath.is_file():
             raise ReelVaultError("validation", f"Cookies file not found: {cpath}")
@@ -411,6 +498,7 @@ def resolve_auth(
         )
 
     if cookies_browser is not None:
+        _ensure_instaloader()
         try:
             cookies = legacy.load_cookies_from_browser(cookies_browser)
         except InstaloaderException as exc:
@@ -442,6 +530,7 @@ def resolve_auth(
         if optional_cookies_file is not None:
             cpath = Path(optional_cookies_file).expanduser()
             if cpath.is_file():
+                _ensure_instaloader()
                 try:
                     cookies = legacy.load_cookies_from_netscape(cpath)
                     return AuthConfig(
@@ -461,6 +550,7 @@ def resolve_auth(
 
 def _apply_auth_to_loader(loader: Any, auth: AuthConfig) -> AuthConfig:
     """Authenticate an Instaloader instance in memory without copying or printing secrets."""
+    _ensure_instaloader()
     if auth.cookies_dict:
         loader.context._session.cookies.update(auth.cookies_dict)
         detected = (loader.test_login() or "").lower()
@@ -596,6 +686,80 @@ def _extract_identity_pair(node: Any) -> tuple[Optional[str], Optional[str]]:
     return pk, code
 
 
+class _StreamingVideoCounter:
+    """Incrementally count videos across grid posts and deduplicated Reels without storing raw dicts."""
+
+    def __init__(self) -> None:
+        self.seen_pks: set[str] = set()
+        self.seen_codes: set[str] = set()
+        self.posts_checked = 0
+        self.reels_checked = 0
+        self.video_total = 0
+        self.carousel_videos = 0
+        self.reels_extra_videos = 0
+        self.all_carousels_exact = True
+
+    def add_post(self, node: Any) -> None:
+        pk, code = _extract_identity_pair(node)
+        if (pk and pk in self.seen_pks) or (code and code in self.seen_codes):
+            return
+        if pk:
+            self.seen_pks.add(pk)
+        if code:
+            self.seen_codes.add(code)
+        self.posts_checked += 1
+        v_count, post_exact = _count_videos_in_post_data(node)
+        if not post_exact:
+            self.all_carousels_exact = False
+        is_carousel = (
+            (isinstance(node, dict) and (node.get("__typename") == "GraphSidecar" or node.get("media_type") == 8 or bool(node.get("carousel_media"))))
+            or (not isinstance(node, dict) and getattr(node, "typename", None) == "GraphSidecar")
+        )
+        if is_carousel:
+            self.carousel_videos += v_count
+        self.video_total += v_count
+
+    def add_reel(self, rnode: Any) -> None:
+        pk, code = _extract_identity_pair(rnode)
+        if (pk and pk in self.seen_pks) or (code and code in self.seen_codes):
+            return
+        if pk:
+            self.seen_pks.add(pk)
+        if code:
+            self.seen_codes.add(code)
+        self.reels_checked += 1
+        media = rnode.get("media") if isinstance(rnode, dict) and isinstance(rnode.get("media"), dict) else rnode
+        v_count, _ = _count_videos_in_post_data(media)
+        if v_count == 0 and isinstance(media, dict) and (media.get("code") or media.get("pk")):
+            # Items on the Reels tab are videos by definition.
+            v_count = 1
+        self.reels_extra_videos += v_count
+        self.video_total += v_count
+
+    def finalize(
+        self,
+        *,
+        posts_complete: bool,
+        reels_complete: bool,
+        empty_unknown_note: str = "no sample items available",
+        partial_reason: str = "full scan skipped",
+    ) -> CountEstimate:
+        if posts_complete and reels_complete and self.all_carousels_exact:
+            note = f"incl. {self.carousel_videos} carousel video(s)" if self.carousel_videos else ""
+            return CountEstimate(self.video_total, "exact", note)
+        if self.posts_checked or self.reels_checked:
+            parts = [f"{self.video_total} in {self.posts_checked} post(s) checked"]
+            if self.carousel_videos:
+                parts.append(f"incl. {self.carousel_videos} carousel video(s)")
+            if self.reels_extra_videos:
+                parts.append(f"+{self.reels_extra_videos} from Reels tab")
+            if not self.all_carousels_exact:
+                parts.append("some carousel slides unexpanded")
+            parts.append(partial_reason)
+            return CountEstimate(self.video_total, "partial", "; ".join(parts))
+        return CountEstimate(None, "unknown", empty_unknown_note)
+
+
 def _compute_video_counts(
     posts_nodes: list[Any],
     reels_nodes: list[Any],
@@ -606,62 +770,17 @@ def _compute_video_counts(
     partial_reason: str = "full scan skipped",
 ) -> CountEstimate:
     """Count videos across grid posts (incl. carousel slides) and deduplicated Reels tab items."""
-    seen_pks: set[str] = set()
-    seen_codes: set[str] = set()
-    video_total = 0
-    carousel_videos = 0
-    all_carousels_exact = True
-
+    counter = _StreamingVideoCounter()
     for node in posts_nodes:
-        pk, code = _extract_identity_pair(node)
-        if (pk and pk in seen_pks) or (code and code in seen_codes):
-            continue
-        if pk:
-            seen_pks.add(pk)
-        if code:
-            seen_codes.add(code)
-        v_count, post_exact = _count_videos_in_post_data(node)
-        if not post_exact:
-            all_carousels_exact = False
-        is_carousel = (
-            (isinstance(node, dict) and (node.get("__typename") == "GraphSidecar" or node.get("media_type") == 8 or bool(node.get("carousel_media"))))
-            or (not isinstance(node, dict) and getattr(node, "typename", None) == "GraphSidecar")
-        )
-        if is_carousel:
-            carousel_videos += v_count
-        video_total += v_count
-
-    reels_extra_videos = 0
+        counter.add_post(node)
     for rnode in reels_nodes:
-        pk, code = _extract_identity_pair(rnode)
-        if (pk and pk in seen_pks) or (code and code in seen_codes):
-            continue
-        if pk:
-            seen_pks.add(pk)
-        if code:
-            seen_codes.add(code)
-        media = rnode.get("media") if isinstance(rnode, dict) and isinstance(rnode.get("media"), dict) else rnode
-        v_count, _ = _count_videos_in_post_data(media)
-        if v_count == 0 and isinstance(media, dict) and (media.get("code") or media.get("pk")):
-            # Items on the Reels tab are videos by definition.
-            v_count = 1
-        reels_extra_videos += v_count
-    video_total += reels_extra_videos
-
-    if posts_complete and reels_complete and all_carousels_exact:
-        note = f"incl. {carousel_videos} carousel video(s)" if carousel_videos else ""
-        return CountEstimate(video_total, "exact", note)
-    if posts_nodes or reels_nodes:
-        parts = [f"{video_total} in {len(posts_nodes)} post(s) checked"]
-        if carousel_videos:
-            parts.append(f"incl. {carousel_videos} carousel video(s)")
-        if reels_extra_videos:
-            parts.append(f"+{reels_extra_videos} from Reels tab")
-        if not all_carousels_exact:
-            parts.append("some carousel slides unexpanded")
-        parts.append(partial_reason)
-        return CountEstimate(video_total, "partial", "; ".join(parts))
-    return CountEstimate(None, "unknown", empty_unknown_note)
+        counter.add_reel(rnode)
+    return counter.finalize(
+        posts_complete=posts_complete,
+        reels_complete=reels_complete,
+        empty_unknown_note=empty_unknown_note,
+        partial_reason=partial_reason,
+    )
 
 
 def _inspect_first_page(
@@ -669,6 +788,7 @@ def _inspect_first_page(
     limit: Optional[int] = MAX_PREVIEW_SCAN,
 ) -> tuple[list[Any], Optional[bool], Optional[int]]:
     """Inspect up to `limit` items (or all items if `limit` is None) without per-item expansion."""
+    _ensure_instaloader()
     iterator = iterator_factory()
     if isinstance(iterator, NodeIterator) and limit is not None:
         data = getattr(iterator, "_data", None) or {}
@@ -830,6 +950,32 @@ def _classify_gallery_dl_error(exc: Optional[Exception], logs: list[str]) -> Ree
     return ReelVaultError(cat, msg or joined_logs or "gallery-dl request failed")
 
 
+class _PreviewCutoffReached(Exception):
+    """Raised before requesting an unnecessary page once quick-preview cap is reached."""
+
+
+def _get_gdl_cache_file() -> str:
+    """Resolve user-scoped gallery-dl cache file (never writes to cwd; falls back to :memory:)."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        cache_dir = Path(base) / "reelvault" if base else Path.home() / ".cache" / "reelvault"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        cache_dir = (Path(xdg) if xdg else Path.home() / ".cache") / "reelvault"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        return str(cache_dir / "gdl-cache.sqlite3")
+    except OSError:
+        return ":memory:"
+
+
+def _gdl_delay_value(delay: float) -> list[float]:
+    """Preserve gallery-dl's 6-12s request floor even if a smaller positive --delay is passed."""
+    low = max(6.0, float(delay))
+    high = max(12.0, low * 1.5)
+    return [low, high]
+
+
 def scan_profile_inventory_gallery_dl(
     target: Any,
     auth: AuthConfig,
@@ -850,17 +996,17 @@ def scan_profile_inventory_gallery_dl(
     handle = f"id:{target}" if isinstance(target, int) else str(target)
     display_user = str(target)
     kv: list[tuple[tuple[str, ...], str, Any]] = [
-        (("cache",), "file", ":memory:"),
+        (("cache",), "file", _get_gdl_cache_file()),
         (("extractor", "instagram"), "cookies-update", False),
         (("extractor", "instagram"), "user-cache", "memory"),
-        (("extractor", "instagram"), "cursor", False),
+        (("extractor", "instagram"), "retries", 0),
     ]
     if auth.cookies_dict:
         kv.append((("extractor", "instagram"), "cookies", dict(auth.cookies_dict)))
     elif auth.cookies_from_browser:
         kv.append((("extractor", "instagram"), "cookies", [auth.cookies_from_browser]))
     if delay > 0.0:
-        kv.append((("extractor", "instagram"), "sleep-request", float(delay)))
+        kv.append((("extractor", "instagram"), "sleep-request", _gdl_delay_value(delay)))
 
     info_url = f"https://www.instagram.com/{handle}/info/"
     with gdl_config.apply(kv), _capture_gallery_dl_logs() as logs:
@@ -916,41 +1062,70 @@ def scan_profile_inventory_gallery_dl(
         if explicit_clips is None:
             explicit_clips = user_meta.get("clips_count")
 
-        # 1. Paginate raw grid posts via user_feed() (no api.media() expansion).
-        posts_items: list[Any] = []
-        posts_has_more = False
-        posts_error: Optional[ReelVaultError] = None
-        if isinstance(reported_media, int) and reported_media == 0:
-            posts_has_more = False
-        else:
-            logs.clear()
+        video_counter = _StreamingVideoCounter()
+
+        def _scan_tab(tab_iter_fn: Callable[[str], Any], on_node: Callable[[Any], None], label: str) -> tuple[int, bool, Optional[ReelVaultError]]:
+            scanned = 0
+            has_more = False
+            tab_err: Optional[ReelVaultError] = None
+            orig_init_cursor = getattr(extr, "_init_cursor", None)
+            orig_update_cursor = getattr(extr, "_update_cursor", None)
+            if callable(orig_init_cursor):
+                def _no_init_cursor() -> None:
+                    return None
+                extr._init_cursor = _no_init_cursor
+            if max_items is not None and callable(orig_update_cursor):
+                def _guarded_update_cursor(cursor_val: Any) -> Any:
+                    if scanned >= max_items and cursor_val:
+                        raise _PreviewCutoffReached()
+                    return cursor_val
+                extr._update_cursor = _guarded_update_cursor
             try:
-                for node in api.user_feed(handle):
-                    if max_items is not None and len(posts_items) >= max_items:
-                        posts_has_more = True
+                for node in tab_iter_fn(handle):
+                    if max_items is not None and scanned >= max_items:
+                        has_more = True
                         break
-                    posts_items.append(node)
-                    if progress_cb is not None and (len(posts_items) == 1 or len(posts_items) % 12 == 0):
-                        progress_cb(f"Scanning @{display_user} grid posts: {len(posts_items)} item(s)...")
+                    on_node(node)
+                    scanned += 1
+                    if progress_cb is not None and (scanned == 1 or scanned % 12 == 0):
+                        progress_cb(f"Scanning @{display_user} {label}: {scanned} item(s)...")
+            except _PreviewCutoffReached:
+                has_more = True
             except Exception as exc:
                 err = _classify_gallery_dl_error(exc, logs)
                 if err.category == "blocked":
                     raise err from None
-                posts_error = err
+                tab_err = err
             else:
                 if logs:
                     log_cat = classify_error_message(" ; ".join(logs))
                     if log_cat == "blocked":
                         raise ReelVaultError("blocked", " ; ".join(logs))
-                    if log_cat in ("auth_required", "rate_limited") and not posts_items:
-                        posts_error = ReelVaultError(log_cat, " ; ".join(logs))
+                    if log_cat in ("auth_required", "rate_limited") and scanned == 0:
+                        tab_err = ReelVaultError(log_cat, " ; ".join(logs))
+            finally:
+                if callable(orig_update_cursor):
+                    extr._update_cursor = orig_update_cursor
+                if callable(orig_init_cursor):
+                    extr._init_cursor = orig_init_cursor
+            return scanned, has_more, tab_err
+
+        # 1. Paginate raw grid posts via user_feed() (no api.media() expansion).
+        posts_scanned = 0
+        posts_has_more = False
+        posts_error: Optional[ReelVaultError] = None
+        if not (isinstance(reported_media, int) and reported_media == 0):
+            logs.clear()
+            posts_scanned, posts_has_more, posts_error = _scan_tab(
+                api.user_feed, video_counter.add_post, "grid posts"
+            )
 
         if posts_error is not None:
-            if posts_items:
+            if posts_scanned:
                 posts_count = CountEstimate(
-                    len(posts_items),
+                    posts_scanned,
                     "partial",
-                    f"stopped after {len(posts_items)} item(s) ({posts_error.category})",
+                    f"stopped after {posts_scanned} item(s) ({posts_error.category})",
                 )
             else:
                 posts_count = CountEstimate(
@@ -960,12 +1135,12 @@ def scan_profile_inventory_gallery_dl(
                 )
         elif posts_has_more:
             posts_count = CountEstimate(
-                len(posts_items),
+                posts_scanned,
                 "partial",
                 f"quick preview limit {max_items} reached; full scan skipped",
             )
         elif (
-            len(posts_items) == 0
+            posts_scanned == 0
             and isinstance(reported_media, int)
             and reported_media > 0
             and not auth.is_authenticated
@@ -976,43 +1151,34 @@ def scan_profile_inventory_gallery_dl(
                 f"0 grid posts returned while Instagram reports {reported_media}; login/cookies may be required",
             )
         else:
-            posts_count = CountEstimate(len(posts_items), "exact")
+            posts_count = CountEstimate(posts_scanned, "exact")
 
         # 2. Paginate raw Reels tab via user_reels() (avoids costly per-Reel media(code) expansion).
-        reels_items: list[Any] = []
+        reels_scanned = 0
         reels_has_more = False
         reels_error: Optional[ReelVaultError] = None
+        skip_reels_scan = (
+            has_clips is False
+            or (isinstance(explicit_clips, int) and explicit_clips == 0)
+            or (posts_error is not None and posts_error.category == "rate_limited")
+        )
         if has_clips is False or (isinstance(explicit_clips, int) and explicit_clips == 0):
             reels_count = CountEstimate(0, "exact", "Reels tab empty/disabled" if has_clips is False else "")
+        elif skip_reels_scan:
+            reels_error = posts_error
+            reels_count = CountEstimate(None, "unknown", f"Reels tab skipped ({posts_error.category})")
         else:
             logs.clear()
-            try:
-                for rnode in api.user_reels(handle):
-                    if max_items is not None and len(reels_items) >= max_items:
-                        reels_has_more = True
-                        break
-                    reels_items.append(rnode)
-                    if progress_cb is not None and (len(reels_items) == 1 or len(reels_items) % 12 == 0):
-                        progress_cb(f"Scanning @{display_user} Reels tab: {len(reels_items)} item(s)...")
-            except Exception as exc:
-                err = _classify_gallery_dl_error(exc, logs)
-                if err.category == "blocked":
-                    raise err from None
-                reels_error = err
-            else:
-                if logs:
-                    log_cat = classify_error_message(" ; ".join(logs))
-                    if log_cat == "blocked":
-                        raise ReelVaultError("blocked", " ; ".join(logs))
-                    if log_cat in ("auth_required", "rate_limited") and not reels_items:
-                        reels_error = ReelVaultError(log_cat, " ; ".join(logs))
+            reels_scanned, reels_has_more, reels_error = _scan_tab(
+                api.user_reels, video_counter.add_reel, "Reels tab"
+            )
 
             if reels_error is not None:
-                if reels_items:
+                if reels_scanned:
                     reels_count = CountEstimate(
-                        len(reels_items),
+                        reels_scanned,
                         "partial",
-                        f"stopped after {len(reels_items)} item(s) ({reels_error.category})",
+                        f"stopped after {reels_scanned} item(s) ({reels_error.category})",
                     )
                 elif isinstance(explicit_clips, int):
                     reels_count = CountEstimate(int(explicit_clips), "exact")
@@ -1027,16 +1193,16 @@ def scan_profile_inventory_gallery_dl(
                     reels_count = CountEstimate(int(explicit_clips), "exact")
                 else:
                     reels_count = CountEstimate(
-                        len(reels_items),
+                        reels_scanned,
                         "partial",
                         f"quick preview limit {max_items} reached; full scan skipped",
                     )
             elif isinstance(explicit_clips, int):
                 reels_count = CountEstimate(int(explicit_clips), "exact")
-            elif len(reels_items) == 0 and has_clips is True and not auth.is_authenticated:
+            elif reels_scanned == 0 and has_clips is True and not auth.is_authenticated:
                 reels_count = CountEstimate(None, "unknown", "login/cookies required for Reels tab")
             else:
-                reels_count = CountEstimate(len(reels_items), "exact")
+                reels_count = CountEstimate(reels_scanned, "exact")
 
         # 3. Compute deduplicated video counts (incl. each carousel video slide).
         posts_complete = posts_count.precision == "exact"
@@ -1050,14 +1216,12 @@ def scan_profile_inventory_gallery_dl(
             partial_reasons.append(f"quick preview limit {max_items} reached; full scan skipped")
         if posts_error is not None:
             partial_reasons.append(f"grid stopped ({posts_error.category})")
-        if reels_error is not None:
+        if reels_error is not None and not skip_reels_scan:
             partial_reasons.append(f"Reels stopped ({reels_error.category})")
         if not partial_reasons and not (posts_complete and reels_complete):
             partial_reasons.append("incomplete tab scan")
 
-        videos_count = _compute_video_counts(
-            posts_items,
-            reels_items,
+        videos_count = video_counter.finalize(
             posts_complete=posts_complete,
             reels_complete=reels_complete,
             empty_unknown_note="; ".join(partial_reasons) or "timeline unavailable",
@@ -1068,6 +1232,7 @@ def scan_profile_inventory_gallery_dl(
 
 def _safe_profile_attr(profile: Any, attr: str, default: Any = None) -> Any:
     """Safely read a Profile property without failing lookup on optional logged-out omissions."""
+    _ensure_instaloader()
     try:
         return getattr(profile, attr)
     except (InstaloaderException, KeyError, AttributeError):
@@ -1076,6 +1241,7 @@ def _safe_profile_attr(profile: Any, attr: str, default: Any = None) -> Any:
 
 def lookup_profile_with_loader(loader: Any, target: Any, auth: AuthConfig) -> ProfileSummary:
     """Perform actual Instagram profile lookup and build a ProfileSummary."""
+    _ensure_instaloader()
     try:
         if isinstance(target, int):
             profile = Profile.from_id(loader.context, target)
@@ -1142,6 +1308,7 @@ def lookup_profile_with_loader(loader: Any, target: Any, auth: AuthConfig) -> Pr
     delay_val = getattr(loader, "_reelvault_delay", 0.0)
     delay = float(delay_val) if isinstance(delay_val, (int, float)) else 0.0
     full_preview = getattr(loader, "_reelvault_full_preview", False) is True
+    skip_inventory = getattr(loader, "_reelvault_skip_inventory", False) is True
     max_preview_items = None if full_preview else QUICK_PREVIEW_MAX_ITEMS
     progress_cb = getattr(loader, "_reelvault_progress_cb", None)
     if not callable(progress_cb):
@@ -1154,9 +1321,15 @@ def lookup_profile_with_loader(loader: Any, target: Any, auth: AuthConfig) -> Pr
         and isinstance(profile, Profile)
     )
 
-    if use_gallery_dl_preview:
+    gdl_user_meta: Optional[dict[str, Any]] = None
+    if skip_inventory:
+        unknown_fast = CountEstimate(None, "unknown", "skipped in direct download mode")
+        posts_count = unknown_fast
+        reels_count = unknown_fast
+        videos_count = unknown_fast
+    elif use_gallery_dl_preview:
         try:
-            gdl_reported, posts_count, reels_count, videos_count, _ = scan_profile_inventory_gallery_dl(
+            gdl_reported, posts_count, reels_count, videos_count, user_meta = scan_profile_inventory_gallery_dl(
                 username,
                 auth,
                 max_items=max_preview_items,
@@ -1165,6 +1338,8 @@ def lookup_profile_with_loader(loader: Any, target: Any, auth: AuthConfig) -> Pr
                 reported_posts_hint=reported_posts_count.value,
                 is_accessible_hint=is_accessible,
             )
+            if isinstance(user_meta, dict) and user_meta:
+                gdl_user_meta = user_meta
             if reported_posts_count.value is None and gdl_reported.value is not None:
                 reported_posts_count = gdl_reported
         except ReelVaultError as gdl_err:
@@ -1201,6 +1376,7 @@ def lookup_profile_with_loader(loader: Any, target: Any, auth: AuthConfig) -> Pr
         videos_count=videos_count,
         reported_posts_count=reported_posts_count,
         profile_obj=profile,
+        gdl_user_meta=gdl_user_meta,
     )
 
 
@@ -1215,9 +1391,10 @@ def rescan_profile_counts_full(
     """Re-run full paginated inventory scan (no item limit) to refine partial preview counts."""
     if not summary.is_accessible:
         return summary
+    _ensure_instaloader()
 
     if engine != "instaloader" and isinstance(Profile, type) and isinstance(summary.profile_obj, Profile):
-        gdl_reported, posts_count, reels_count, videos_count, _ = scan_profile_inventory_gallery_dl(
+        gdl_reported, posts_count, reels_count, videos_count, user_meta = scan_profile_inventory_gallery_dl(
             summary.username,
             auth,
             max_items=None,
@@ -1248,6 +1425,7 @@ def rescan_profile_counts_full(
             videos_count=videos_count,
             reported_posts_count=reported,
             profile_obj=summary.profile_obj,
+            gdl_user_meta=user_meta or summary.gdl_user_meta,
         )
 
     if summary.profile_obj is not None:
@@ -1275,12 +1453,14 @@ def rescan_profile_counts_full(
             videos_count=videos_count,
             reported_posts_count=summary.reported_posts_count,
             profile_obj=summary.profile_obj,
+            gdl_user_meta=summary.gdl_user_meta,
         )
     return summary
 
 
 def lookup_media_with_loader(loader: Any, target: legacy.MediaTarget) -> MediaLookupSummary:
     """Perform actual lookup for a single post, Reel, or TV link."""
+    _ensure_instaloader()
     try:
         post = Post.from_shortcode(loader.context, target.shortcode)
         video_slides = 0
@@ -1336,29 +1516,12 @@ def format_profile_summary(summary: ProfileSummary, planned_sections: Optional[l
     return "\n".join(lines)
 
 
-TEMP_SUFFIXES = (".temp", ".part", ".ytdl")
+TEMP_SUFFIXES = legacy.TEMP_SUFFIXES
 
 
-def write_archive(folder: Path) -> Path:
+def write_archive(folder: Path, progress_cb: Optional[Callable[[str, int, int, int], None]] = None) -> Path:
     """Create a sibling ZIP archive while excluding leftover partial/temp files."""
-    from tempfile import NamedTemporaryFile
-    from zipfile import ZIP_STORED, ZipFile
-
-    folder = Path(folder)
-    destination = folder.with_suffix(".zip")
-    with NamedTemporaryFile(dir=folder.parent, suffix=".zip.part", delete=False) as file:
-        temporary = Path(file.name)
-    try:
-        with ZipFile(temporary, "w", compression=ZIP_STORED, allowZip64=True) as archive:
-            for path in sorted(folder.rglob("*")):
-                if path.is_symlink():
-                    raise OSError(f"Unexpected symbolic link in media folder: {path}")
-                if path.is_file() and not path.name.endswith(TEMP_SUFFIXES):
-                    archive.write(path, path.relative_to(folder.parent))
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return destination
+    return legacy.write_archive(folder, progress_cb=progress_cb)
 
 
 def _read_profile_metadata_any(folder: Path) -> dict[str, Any]:
@@ -1381,15 +1544,15 @@ def _read_profile_metadata_any(folder: Path) -> dict[str, Any]:
     return {}
 
 
-def organize_archive(
+def _organize_archive_with_stats(
     folder: Path,
     profile_obj: Any = None,
     profile_summary: Optional[ProfileSummary] = None,
-) -> Path:
-    """Organize both Instaloader and gallery-dl outputs into ReelVault's section layout."""
+) -> tuple[Path, dict[str, Any]]:
+    """Organize outputs and return (folder, stats) in a single summary traversal."""
     folder = Path(folder)
     if not folder.is_dir():
-        return folder
+        return folder, {"total_files": 0, "total_media": 0, "total_bytes": 0, "sections": {}}
 
     # Preserve leftover .part/.ytdl partial files in raw dirs so legacy organize_archive
     # never moves incomplete downloads into metadata/ or masks missing media on resume.
@@ -1400,8 +1563,8 @@ def organize_archive(
         raw_dir = folder / raw_name
         if not raw_dir.is_dir():
             continue
-        for item in sorted(raw_dir.rglob("*")):
-            if item.is_file() and item.name.endswith((".part", ".ytdl")):
+        for item, _ in legacy._iter_files_scandir(raw_dir, sorted_walk=True):
+            if item.name.endswith((".part", ".ytdl")):
                 rel = item.relative_to(folder)
                 tmp_dst = stash_root / rel
                 tmp_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1435,8 +1598,8 @@ def organize_archive(
         )
 
     try:
-        # Organize Instaloader / standard sections first.
-        legacy.organize_archive(folder, profile_obj=safe_profile_obj)
+        # Organize Instaloader / standard sections without redundant INDEX.md traversal.
+        legacy.organize_archive(folder, profile_obj=safe_profile_obj, write_index=False)
 
         # Organize gallery-dl reposts section if present.
         legacy._organize_media_section(folder / "reposts", folder / SECTION_DIRS["reposts"], allow_carousels=True)
@@ -1493,21 +1656,39 @@ def organize_archive(
             lines.extend(["", "Biography:", bio])
         (dest_profile / "profile_info.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # Refresh INDEX.md after reposts and profile updates.
-    legacy.write_index_markdown(folder, profile_obj=safe_profile_obj)
-    return folder
+    # Single folder summary traversal reused for INDEX.md and caller summary.
+    stats = legacy.summarize_folder(folder)
+    legacy.write_index_markdown(folder, profile_obj=safe_profile_obj, stats=stats)
+    return folder, stats
+
+
+def organize_archive(
+    folder: Path,
+    profile_obj: Any = None,
+    profile_summary: Optional[ProfileSummary] = None,
+) -> Path:
+    """Organize both Instaloader and gallery-dl outputs into ReelVault's section layout."""
+    out_folder, _ = _organize_archive_with_stats(
+        folder,
+        profile_obj=profile_obj,
+        profile_summary=profile_summary,
+    )
+    return out_folder
 
 
 class _GalleryDLSignalHandler(logging.Handler):
     """Capture gallery-dl warnings/errors to detect restrictions cleanly."""
 
-    def __init__(self) -> None:
+    def __init__(self, ui: Optional[ui_mod.ReelVaultUI] = None) -> None:
         super().__init__(level=logging.WARNING)
         self.messages: list[str] = []
+        self._ui = ui
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             self.messages.append(record.getMessage())
+            if self._ui is not None:
+                self._ui.on_log_record(record)
         except Exception:
             pass
 
@@ -1515,15 +1696,21 @@ class _GalleryDLSignalHandler(logging.Handler):
 @contextmanager
 def _capture_gallery_dl_logs():
     logger_names = ("gallery-dl", "instagram", "download", "archive", "postprocessor", "ytdl")
-    handler = _GalleryDLSignalHandler()
+    ui = ui_mod.ACTIVE_UI.get()
+    suppress_console = bool(ui is not None and (ui.rich_enabled or ui.quiet))
+    handler = _GalleryDLSignalHandler(ui=ui if suppress_console else None)
     loggers = [logging.getLogger(name) for name in logger_names]
+    prev_propagate = [lgr.propagate for lgr in loggers]
     for lgr in loggers:
         lgr.addHandler(handler)
+        if suppress_console:
+            lgr.propagate = False
     try:
         yield handler.messages
     finally:
-        for lgr in loggers:
+        for lgr, old_prop in zip(loggers, prev_propagate):
             lgr.removeHandler(handler)
+            lgr.propagate = old_prop
 
 
 def _configure_gallery_dl(
@@ -1538,10 +1725,23 @@ def _configure_gallery_dl(
 ) -> list[tuple[tuple[str, ...], str, Any]]:
     """Build gallery-dl config tuples for a single Instagram section."""
     has_ffmpeg = bool(ffmpeg_exe or shutil.which("ffmpeg"))
+    ytdl_raw_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "concurrent_fragment_downloads": 3,
+    }
+    if ffmpeg_exe:
+        ytdl_raw_opts["ffmpeg_location"] = ffmpeg_exe
+
     kv: list[tuple[tuple[str, ...], str, Any]] = [
+        (("cache",), "file", _get_gdl_cache_file()),
+        (("output",), "mode", "null"),
         (("extractor",), "base-directory", str(folder)),
         (("extractor",), "skip", True),
         (("extractor", "instagram"), "cookies-update", False),
+        (("extractor", "instagram"), "user-cache", "memory"),
+        (("extractor", "instagram"), "retries", 0),
         (("extractor", "instagram"), "videos", True if has_ffmpeg else "merged"),
         (("extractor", "instagram"), "warn-images", False),
         (("extractor", "instagram"), "warn-videos", False),
@@ -1549,19 +1749,15 @@ def _configure_gallery_dl(
         (("extractor", "instagram"), "previews", False if getattr(args, "no_thumbnails", False) else "video"),
         (("downloader",), "part", True),
         (("downloader",), "retries", 0),
+        (("downloader",), "progress", 0.25),
+        (("downloader", "http"), "chunk-size", 262144),
+        (("downloader", "ytdl"), "raw-options", ytdl_raw_opts),
     ]
 
     if auth.cookies_dict:
         kv.append((("extractor", "instagram"), "cookies", dict(auth.cookies_dict)))
     elif auth.cookies_from_browser:
         kv.append((("extractor", "instagram"), "cookies", [auth.cookies_from_browser]))
-
-    if ffmpeg_exe:
-        kv.append((
-            ("downloader", "ytdl"),
-            "raw-options",
-            {"ffmpeg_location": ffmpeg_exe, "quiet": True, "no_warnings": True},
-        ))
 
     if archive_db is not None:
         kv.append((("extractor", "instagram"), "archive", str(archive_db)))
@@ -1571,7 +1767,7 @@ def _configure_gallery_dl(
 
     delay = float(getattr(args, "delay", 0.0) or 0.0)
     if delay > 0.0:
-        kv.append((("extractor", "instagram"), "sleep-request", delay))
+        kv.append((("extractor", "instagram"), "sleep-request", _gdl_delay_value(delay)))
 
     max_count = getattr(args, "max_count", None)
     if max_count is not None:
@@ -1621,6 +1817,9 @@ def _make_gallery_dl_job_class():
             only_videos: bool = False,
             only_photos: bool = False,
             skip_ids: Optional[set[int]] = None,
+            carousel_slides: Optional[dict[int, set[int]]] = None,
+            carousel_video_slides: Optional[dict[int, set[int]]] = None,
+            video_media_ids: Optional[set[int]] = None,
             fast_update: bool = False,
             max_count: Optional[int] = None,
             highlights_root: Optional[Path] = None,
@@ -1632,14 +1831,81 @@ def _make_gallery_dl_job_class():
             self.only_videos = only_videos
             self.only_photos = only_photos
             self.skip_ids = skip_ids or set()
+            self.carousel_slides = (
+                carousel_slides
+                if carousel_slides is not None
+                else (_ACTIVE_CAROUSEL_SLIDES.get() or {})
+            )
+            self.carousel_video_slides = (
+                carousel_video_slides
+                if carousel_video_slides is not None
+                else _ACTIVE_CAROUSEL_VIDEO_SLIDES.get()
+            )
+            self.video_media_ids = (
+                video_media_ids
+                if video_media_ids is not None
+                else _ACTIVE_VIDEO_MEDIA_IDS.get()
+            )
             self.fast_update = fast_update
             self.max_count = max_count
             self.highlights_root = highlights_root
             self.on_cursor = on_cursor
             self.downloaded_files = 0
+            self.skipped_files = 0
             self.handled_posts = 0
             self.stopped_early = False
+            self.had_failure = False
+            self.first_failure_cursor: Optional[str] = None
             self.last_cursor: Optional[str] = None
+
+            adapter = ui_mod.ACTIVE_GDL_ADAPTER.get()
+            if adapter is not None:
+                self.out = adapter
+
+        def _init(self) -> None:
+            super()._init()
+            if (
+                self.skip_ids
+                and getattr(self.extractor, "subcategory", None) == "reels"
+                and hasattr(self.extractor, "api")
+                and callable(getattr(self.extractor.api, "user_reels", None))
+            ):
+                orig_user_reels = self.extractor.api.user_reels
+                job_ref = self
+
+                def _filtered_user_reels(handle_arg: Any) -> Any:
+                    for reel in orig_user_reels(handle_arg):
+                        media_node = reel.get("media") if isinstance(reel, dict) else None
+                        raw_pk = (
+                            media_node.get("pk") or media_node.get("id")
+                            if isinstance(media_node, dict)
+                            else None
+                        )
+                        if raw_pk is not None:
+                            try:
+                                pid = int(str(raw_pk).split("_")[0])
+                            except ValueError:
+                                pid = None
+                            reel_verified = (
+                                pid is not None
+                                and pid in job_ref.skip_ids
+                                and (job_ref.video_media_ids is None or pid in job_ref.video_media_ids)
+                            )
+                            if reel_verified:
+                                is_pinned = bool(
+                                    (media_node or {}).get("clips_tab_pinned_user_ids")
+                                    or (media_node or {}).get("timeline_pinned_user_ids")
+                                )
+                                if job_ref.fast_update and not is_pinned:
+                                    job_ref.stopped_early = True
+                                    raise gdl_exc.StopExtraction()
+                                job_ref.skipped_files += 1
+                                if getattr(job_ref, "out", None) is not None:
+                                    job_ref.out.skip(str((media_node or {}).get("code") or pid))
+                                continue
+                        yield reel
+
+                self.extractor.api.user_reels = _filtered_user_reels
 
         def initialize(self, kwdict: Any = None) -> None:
             super().initialize(kwdict)
@@ -1658,10 +1924,10 @@ def _make_gallery_dl_job_class():
             if self.since_dt is not None and dt is not None and dt < self.since_dt:
                 if not kwdict.get("pinned"):
                     self.stopped_early = True
-                    raise gdl_exc.StopExtraction("Reached --since cutoff")
+                    raise gdl_exc.StopExtraction()
             if self.max_count is not None and self.handled_posts >= self.max_count:
                 self.stopped_early = True
-                raise gdl_exc.StopExtraction("Reached --max-count")
+                raise gdl_exc.StopExtraction()
             super().handle_directory(kwdict)
             if not (self.until_dt is not None and dt is not None and dt > self.until_dt):
                 self.handled_posts += 1
@@ -1683,33 +1949,72 @@ def _make_gallery_dl_job_class():
             if self.until_dt is not None and dt is not None and dt > self.until_dt:
                 return
 
+            ext_lower = str(kwdict.get("extension") or "").lower()
+            is_preview = str(kwdict.get("media_id") or "").endswith("p") and ext_lower in ("jpg", "jpeg", "png", "webp")
+            is_vid = bool(kwdict.get("video_url")) or str(url).startswith("ytdl:") or ext_lower in ("mp4", "mov")
+            is_actual_video = is_vid and not is_preview
+
             post_id = kwdict.get("post_id") or kwdict.get("media_id")
             if post_id is not None:
                 try:
                     pid_int = int(str(post_id).split("_")[0])
                 except ValueError:
                     pid_int = None
-                if pid_int is not None and pid_int in self.skip_ids:
-                    if self.fast_update and not kwdict.get("pinned"):
-                        self.stopped_early = True
-                        raise gdl_exc.StopExtraction("Reached already-archived items (--fast-update)")
-                    return
+                if pid_int is not None:
+                    is_sidecar = kwdict.get("sidecar_media_id") is not None
+                    slides_on_disk = self.carousel_slides.get(pid_int)
+                    if is_sidecar and slides_on_disk is not None:
+                        try:
+                            slide_num = int(kwdict.get("num")) if kwdict.get("num") is not None else None
+                        except (TypeError, ValueError):
+                            slide_num = None
+                        try:
+                            expected_total = int(kwdict.get("count")) if kwdict.get("count") is not None else 0
+                        except (TypeError, ValueError):
+                            expected_total = 0
+                        all_slides_present = (
+                            pid_int in self.skip_ids
+                            and (expected_total <= 0 or len(slides_on_disk) >= expected_total)
+                        )
+                        video_slide_ok = (
+                            not is_actual_video
+                            or self.carousel_video_slides is None
+                            or (slide_num is not None and slide_num in self.carousel_video_slides.get(pid_int, ()))
+                        )
+                        if all_slides_present and video_slide_ok:
+                            if self.fast_update and not kwdict.get("pinned"):
+                                self.stopped_early = True
+                                raise gdl_exc.StopExtraction()
+                            return
+                        if slide_num is not None and slide_num in slides_on_disk and video_slide_ok:
+                            return
+                    elif not is_sidecar and pid_int in self.skip_ids:
+                        if not is_actual_video or self.video_media_ids is None or pid_int in self.video_media_ids:
+                            if self.fast_update and not kwdict.get("pinned"):
+                                self.stopped_early = True
+                                raise gdl_exc.StopExtraction()
+                            return
 
-            is_vid = bool(kwdict.get("video_url")) or str(url).startswith("ytdl:") or kwdict.get("extension") in ("mp4", "mov")
             if self.only_videos and not is_vid:
                 return
             if self.only_photos and is_vid:
                 return
 
-            before_success = getattr(self, "_skipcnt", 0)
+            before_skip = getattr(self, "_skipcnt", 0)
             super().handle_url(url, kwdict)
-            if getattr(self, "_skipcnt", 0) == before_success and (self.status & 4) == 0:
+            if (self.status & 4) != 0 and not self.had_failure:
+                self.had_failure = True
+                self.first_failure_cursor = getattr(self.extractor, "_cursor", None)
+            elif getattr(self, "_skipcnt", 0) == before_skip and (self.status & 4) == 0:
                 self.downloaded_files += 1
 
         def handle_finalize(self) -> None:
             self.last_cursor = getattr(self.extractor, "_cursor", None)
-            if self.on_cursor is not None and (self.status != 0 or self.stopped_early) and self.last_cursor:
-                self.on_cursor(self.last_cursor)
+            if self.on_cursor is not None:
+                if self.had_failure:
+                    self.on_cursor(self.first_failure_cursor)
+                elif (self.status != 0 or self.stopped_early) and self.last_cursor:
+                    self.on_cursor(self.last_cursor)
             super().handle_finalize()
 
     return ReelVaultDownloadJob
@@ -1721,7 +2026,10 @@ def _run_gallery_dl_info(username: str, folder: Path, auth: AuthConfig) -> dict[
     from gallery_dl import job as gdl_job  # type: ignore
 
     kv: list[tuple[tuple[str, ...], str, Any]] = [
+        (("cache",), "file", _get_gdl_cache_file()),
         (("extractor", "instagram"), "cookies-update", False),
+        (("extractor", "instagram"), "user-cache", "memory"),
+        (("extractor", "instagram"), "retries", 0),
     ]
     if auth.cookies_dict:
         kv.append((("extractor", "instagram"), "cookies", dict(auth.cookies_dict)))
@@ -1831,10 +2139,20 @@ def _collect_valid_media_ids_for_section(
     section: str,
     *,
     flat_layout: bool = False,
+    carousel_slides_out: Optional[dict[int, set[int]]] = None,
+    carousel_video_slides_out: Optional[dict[int, set[int]]] = None,
+    video_ids_out: Optional[set[int]] = None,
 ) -> tuple[set[str], bool]:
     """Collect media/post IDs that have non-empty actual media files on disk (ignoring .part/0-byte/metadata)."""
     valid_ids: set[str] = set()
     has_avatar = False
+    carousel_slides: dict[int, set[int]] = carousel_slides_out if carousel_slides_out is not None else {}
+    carousel_video_slides_by_id: dict[int, set[int]] = (
+        carousel_video_slides_out if carousel_video_slides_out is not None else {}
+    )
+    video_ids: set[int] = video_ids_out if video_ids_out is not None else set()
+    carousel_video_slides: dict[str, set[int]] = {}
+    thumbnail_video_checks: list[tuple[str, str, int]] = []
 
     if flat_layout:
         dirs = [folder] if folder.is_dir() else []
@@ -1843,81 +2161,94 @@ def _collect_valid_media_ids_for_section(
 
     if section == "profile":
         for directory in dirs:
-            for entry in directory.rglob("*"):
-                if not entry.is_file() or entry.name.endswith(TEMP_SUFFIXES):
+            for entry, st in legacy._iter_files_scandir(directory):
+                if entry.name.endswith(TEMP_SUFFIXES):
                     continue
-                if entry.suffix.lower() in legacy.IMAGE_EXTENSIONS:
-                    try:
-                        if entry.stat().st_size > 0:
-                            has_avatar = True
-                            break
-                    except OSError:
-                        continue
+                if entry.suffix.lower() in legacy.IMAGE_EXTENSIONS and st.st_size > 0:
+                    has_avatar = True
+                    break
             if has_avatar:
                 break
         return valid_ids, has_avatar
 
     for directory in dirs:
-        for entry in directory.rglob("*"):
+        for entry, st in legacy._iter_files_scandir(directory):
+            if entry.name.endswith(TEMP_SUFFIXES) or st.st_size <= 0:
+                continue
+            ext = entry.suffix.lower()
+            if ext not in legacy.MEDIA_EXTENSIONS:
+                continue
+
             if not flat_layout:
                 try:
                     rel_parts = entry.relative_to(directory).parts
                 except ValueError:
                     rel_parts = ()
-                if any(part in ("thumbnails", "metadata") for part in rel_parts):
+                if "metadata" in rel_parts:
+                    continue
+                if "thumbnails" in rel_parts:
+                    if section in ("posts", "reposts", "tagged"):
+                        m_thumb = legacy.ITEM_FILE_RE.match(entry.name)
+                        if m_thumb and m_thumb.group("slide") is not None:
+                            try:
+                                slide_idx = int(m_thumb.group("slide"))
+                                thumbnail_video_checks.append(
+                                    (m_thumb.group("date"), m_thumb.group("mediaid"), slide_idx)
+                                )
+                            except ValueError:
+                                pass
                     continue
 
-            if entry.is_file():
-                if entry.name.endswith(TEMP_SUFFIXES):
-                    continue
-                ext = entry.suffix.lower()
-                if ext not in legacy.MEDIA_EXTENSIONS:
-                    continue
-                try:
-                    if entry.stat().st_size <= 0:
-                        continue
-                except OSError:
-                    continue
-                if section == "highlights" and entry.name.lower().startswith("cover."):
-                    continue
-                m_file = legacy.ITEM_FILE_RE.match(entry.name)
-                if m_file:
-                    valid_ids.add(m_file.group("mediaid"))
-                elif entry.parent != directory:
-                    m_parent = legacy.CAROUSEL_DIR_RE.match(entry.parent.name)
-                    if m_parent:
-                        valid_ids.add(m_parent.group("mediaid"))
+            if section == "highlights" and entry.name.lower().startswith("cover."):
+                continue
 
-    # If a carousel slide video thumbnail exists in thumbnails/ without its non-empty slide video,
-    # treat that carousel as incomplete so resume re-fetches the missing slide.
-    if not flat_layout and section in ("posts", "reposts", "tagged"):
-        org_dir = folder / SECTION_DIRS[section]
-        thumb_dir = org_dir / "thumbnails"
-        if thumb_dir.is_dir():
-            for tfile in thumb_dir.iterdir():
-                if not tfile.is_file() or tfile.name.endswith(TEMP_SUFFIXES):
+            m_file = legacy.ITEM_FILE_RE.match(entry.name)
+            if m_file:
+                if legacy._is_preview_image(entry, m_file):
                     continue
-                m_thumb = legacy.ITEM_FILE_RE.match(tfile.name)
-                if not m_thumb:
+                if section == "reels" and ext not in legacy.VIDEO_EXTENSIONS:
                     continue
-                mid = m_thumb.group("mediaid")
-                slide = m_thumb.group("slide")
-                if slide is not None:
-                    cdir = org_dir / "carousels" / f"{m_thumb.group('date')}_{mid}"
-                    slide_prefix = f"{int(slide):02d}."
-                    has_slide_video = False
-                    if cdir.is_dir():
-                        for cf in cdir.iterdir():
-                            if (
-                                cf.is_file()
-                                and cf.name.startswith(slide_prefix)
-                                and cf.suffix.lower() in legacy.VIDEO_EXTENSIONS
-                                and cf.stat().st_size > 0
-                            ):
-                                has_slide_video = True
-                                break
-                    if not has_slide_video:
-                        valid_ids.discard(mid)
+                mid = m_file.group("mediaid")
+                valid_ids.add(mid)
+                if ext in legacy.VIDEO_EXTENSIONS and mid.isdigit():
+                    video_ids.add(int(mid))
+                slide_raw = m_file.group("slide")
+                if slide_raw is not None and mid.isdigit():
+                    try:
+                        slide_idx = int(slide_raw)
+                        carousel_slides.setdefault(int(mid), set()).add(slide_idx)
+                        if ext in legacy.VIDEO_EXTENSIONS:
+                            carousel_video_slides_by_id.setdefault(int(mid), set()).add(slide_idx)
+                            carousel_video_slides.setdefault(f"{m_file.group('date')}_{mid}", set()).add(slide_idx)
+                    except ValueError:
+                        pass
+            elif entry.parent != directory:
+                m_parent = legacy.CAROUSEL_DIR_RE.match(entry.parent.name)
+                if m_parent and not entry.stem.lower().endswith("p"):
+                    mid = m_parent.group("mediaid")
+                    valid_ids.add(mid)
+                    stem = entry.stem
+                    if stem.isdigit() and mid.isdigit():
+                        slide_idx = int(stem)
+                        carousel_slides.setdefault(int(mid), set()).add(slide_idx)
+                        if ext in legacy.VIDEO_EXTENSIONS:
+                            video_ids.add(int(mid))
+                            carousel_video_slides_by_id.setdefault(int(mid), set()).add(slide_idx)
+                            key = f"{m_parent.group('date')}_{mid}"
+                            carousel_video_slides.setdefault(key, set()).add(slide_idx)
+
+    # Check carousel slide video thumbnails against the single-pass video index.
+    for date_prefix, mid, slide_idx in thumbnail_video_checks:
+        key = f"{date_prefix}_{mid}"
+        if slide_idx not in carousel_video_slides.get(key, ()):
+            valid_ids.discard(mid)
+            if mid.isdigit():
+                carousel_slides.get(int(mid), set()).discard(slide_idx)
+
+    # Any carousel with gaps in slide numbers (e.g. 01 and 03 without 02) is incomplete.
+    for pid_int, slides in carousel_slides.items():
+        if slides and (min(slides) != 1 or max(slides) != len(slides)):
+            valid_ids.discard(str(pid_int))
 
     return valid_ids, has_avatar
 
@@ -1930,14 +2261,35 @@ def _reconcile_section_resume_state(
     *,
     flat_layout: bool = False,
     dedupe_reels: bool = False,
+    valid_ids_out: Optional[set[str]] = None,
+    carousel_slides_out: Optional[dict[int, set[int]]] = None,
+    carousel_video_slides_out: Optional[dict[int, set[int]]] = None,
+    video_ids_out: Optional[set[int]] = None,
 ) -> int:
     """Prune stale SQLite archive rows and stale cursors whose media files are missing on disk."""
     gdl_sub = "avatar" if section == "profile" else section
-    valid_ids, has_avatar = _collect_valid_media_ids_for_section(folder, section, flat_layout=flat_layout)
+    carousel_slides: dict[int, set[int]] = carousel_slides_out if carousel_slides_out is not None else {}
+    carousel_video_slides: dict[int, set[int]] = (
+        carousel_video_slides_out if carousel_video_slides_out is not None else {}
+    )
+    video_ids: set[int] = video_ids_out if video_ids_out is not None else set()
+    valid_ids, has_avatar = _collect_valid_media_ids_for_section(
+        folder,
+        section,
+        flat_layout=flat_layout,
+        carousel_slides_out=carousel_slides,
+        carousel_video_slides_out=carousel_video_slides,
+        video_ids_out=video_ids,
+    )
     combined_dedupe_ids = set(valid_ids)
     if dedupe_reels and section in ("posts", "reels"):
         other_sec = "posts" if section == "reels" else "reels"
-        other_ids, _ = _collect_valid_media_ids_for_section(folder, other_sec, flat_layout=flat_layout)
+        other_ids, _ = _collect_valid_media_ids_for_section(
+            folder,
+            other_sec,
+            flat_layout=flat_layout,
+            video_ids_out=video_ids if section == "reels" else None,
+        )
         combined_dedupe_ids.update(other_ids)
 
     stale_entries: list[str] = []
@@ -1954,7 +2306,21 @@ def _reconcile_section_resume_state(
             ).fetchone()
             if has_table:
                 prefix = f"instagram{gdl_sub}_"
-                rows = conn.execute("SELECT entry FROM archive").fetchall()
+                prefix_upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+                rows = conn.execute(
+                    "SELECT entry FROM archive WHERE entry >= ? AND entry < ?",
+                    (prefix, prefix_upper),
+                ).fetchall()
+                if section in ("posts", "reels"):
+                    rows.extend(
+                        conn.execute(
+                            "SELECT entry FROM archive WHERE entry >= 'instagram0' AND entry < 'instagram:'"
+                        ).fetchall()
+                    )
+
+                entries_by_post: dict[str, list[str]] = {}
+                media_slides_in_db: dict[str, set[str]] = {}
+
                 for (entry,) in rows:
                     if not isinstance(entry, str):
                         continue
@@ -1968,10 +2334,15 @@ def _reconcile_section_resume_state(
                         parts = rest.split("_")
                         if len(parts) >= 2:
                             post_id = parts[0]
-                            media_id = parts[1].rstrip("p")
+                            raw_media = parts[1]
                         else:
                             post_id = ""
-                            media_id = parts[0].rstrip("p")
+                            raw_media = parts[0]
+                        media_id = raw_media.rstrip("p")
+                        if post_id:
+                            entries_by_post.setdefault(post_id, []).append(entry)
+                            if not raw_media.endswith("p"):
+                                media_slides_in_db.setdefault(post_id, set()).add(media_id)
                         check_set = combined_dedupe_ids if (dedupe_reels and section == "reels") else valid_ids
                         if (post_id and post_id in check_set) or (media_id and media_id in check_set):
                             continue
@@ -1987,18 +2358,35 @@ def _reconcile_section_resume_state(
                         parts = rest.split("_")
                         if len(parts) >= 2:
                             post_id = parts[0]
-                            media_id = parts[1].rstrip("p")
+                            raw_media = parts[1]
                         else:
                             post_id = ""
-                            media_id = parts[0].rstrip("p")
+                            raw_media = parts[0]
+                        media_id = raw_media.rstrip("p")
+                        if post_id:
+                            entries_by_post.setdefault(post_id, []).append(entry)
+                            if not raw_media.endswith("p"):
+                                media_slides_in_db.setdefault(post_id, set()).add(media_id)
                         if (post_id and post_id in combined_dedupe_ids) or (media_id and media_id in combined_dedupe_ids):
                             continue
                         stale_entries.append(entry)
 
+                # If a carousel has fewer slides on disk than recorded in SQLite, prune all its DB rows
+                # so the missing slides are re-fetched while existing disk slides stay in carousel_slides.
+                for post_id, db_media_ids in media_slides_in_db.items():
+                    if post_id.isdigit():
+                        disk_slides = carousel_slides.get(int(post_id))
+                        if disk_slides is not None and len(disk_slides) < len(db_media_ids):
+                            valid_ids.discard(post_id)
+                            combined_dedupe_ids.discard(post_id)
+                            stale_entries.extend(entries_by_post.get(post_id, ()))
+
                 if stale_entries:
+                    unique_stale = list(dict.fromkeys(stale_entries))
+                    stale_entries = unique_stale
                     conn.executemany(
                         "DELETE FROM archive WHERE entry = ?",
-                        [(e,) for e in stale_entries],
+                        [(e,) for e in unique_stale],
                     )
                     conn.commit()
         except sqlite3.DatabaseError as exc:
@@ -2007,7 +2395,13 @@ def _reconcile_section_resume_state(
             if conn is not None:
                 conn.close()
 
-    cursors = state.setdefault("cursors", {})
+    if valid_ids_out is not None:
+        valid_ids_out.update(combined_dedupe_ids if (dedupe_reels and section == "reels") else valid_ids)
+
+    cursors = state.get("cursors")
+    if not isinstance(cursors, dict):
+        cursors = {}
+        state["cursors"] = cursors
     stale_count = len(stale_entries)
     if stale_count > 0:
         cursors.pop(section, None)
@@ -2029,6 +2423,15 @@ def _load_resume_state(folder: Path) -> dict[str, Any]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                raw_cursors = data.get("cursors")
+                if not isinstance(raw_cursors, dict):
+                    data["cursors"] = {}
+                else:
+                    data["cursors"] = {
+                        str(k): v
+                        for k, v in raw_cursors.items()
+                        if isinstance(k, str) and isinstance(v, str) and v
+                    }
                 return data
         except Exception:
             pass
@@ -2037,7 +2440,18 @@ def _load_resume_state(folder: Path) -> dict[str, Any]:
 
 def _save_resume_state(folder: Path, state: dict[str, Any]) -> None:
     path = _state_path_for(folder)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with NamedTemporaryFile("w", dir=path.parent, suffix=".state.tmp", encoding="utf-8", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(state, tmp, indent=2, sort_keys=True)
+            tmp.write("\n")
+            tmp.flush()
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _clear_resume_state(folder: Path) -> None:
@@ -2066,10 +2480,9 @@ def _run_with_bounded_retries(
             if on_retry is not None:
                 on_retry()
             wait = max(1.0, float(retry_wait) * (2 ** (attempt - 1))) * random.uniform(0.9, 1.1)
-            print(
-                f"[{label}] attempt {attempt}/{attempts} failed ({err.category}: {err}); retrying in {wait:.1f}s...",
-                file=sys.stderr,
-                flush=True,
+            ui = ui_mod.get_ui()
+            ui.log_warning(
+                f"[{label}] attempt {attempt}/{attempts} failed ({err.category}: {err}); retrying in {wait:.1f}s..."
             )
             time.sleep(wait)
 
@@ -2083,6 +2496,8 @@ def _archive_profile_hybrid(
     sections: list[str],
 ) -> Path:
     """Download an Instagram profile using gallery-dl (bulk) + Instaloader (IGTV/saved/ZIP)."""
+    _ensure_instaloader()
+    ui = ui_mod.get_ui()
     flat_layout = bool(getattr(args, "flat", False))
     engine = getattr(args, "engine", "auto")
     mode = "authenticated" if auth.is_authenticated else "public"
@@ -2095,7 +2510,10 @@ def _archive_profile_hybrid(
     resume_enabled = not bool(getattr(args, "no_resume", False))
     archive_db = (folder.parent / f"{folder.name}.reelvault.sqlite3") if resume_enabled else None
     state = _load_resume_state(folder) if resume_enabled else {}
-    cursors = state.setdefault("cursors", {})
+    cursors = state.get("cursors")
+    if not isinstance(cursors, dict):
+        cursors = {}
+        state["cursors"] = cursors
 
     ffmpeg_exe = get_ffmpeg_exe()
     has_ffmpeg = bool(ffmpeg_exe or shutil.which("ffmpeg"))
@@ -2103,215 +2521,270 @@ def _archive_profile_hybrid(
     t0 = time.monotonic()
     completed_sections: list[str] = []
 
-    print(f"Saving @{summary.username} ({summary.userid}) to {folder}", flush=True)
+    if not ui.rich_enabled and not ui.quiet:
+        print(f"Saving @{summary.username} ({summary.userid}) to {folder}", flush=True)
     if ffmpeg_exe:
-        print(f"Video muxer ready: {Path(ffmpeg_exe).name}", flush=True)
+        ui.verbose_log(f"Video muxer ready: {Path(ffmpeg_exe).name}")
     elif not has_ffmpeg:
-        print("Warning: ffmpeg not found; using progressive merged video fallback.", file=sys.stderr, flush=True)
+        ui.log_warning("ffmpeg not found; using progressive merged video fallback.")
 
     use_gallery_dl = engine in ("auto", "gallery-dl")
     gdl_sections = [s for s in sections if s in GALLERY_DL_SECTIONS] if use_gallery_dl else []
     il_sections = [s for s in sections if s in INSTALOADER_ONLY_SECTIONS] if use_gallery_dl else list(sections)
 
     try:
-        # 1. gallery-dl bulk sections (profile, posts, reels, stories, highlights, reposts, tagged)
-        for sec in gdl_sections:
-            print(f" -> [{sec}] fetching via gallery-dl...", flush=True)
-            if resume_enabled:
-                reconciled = _reconcile_section_resume_state(
-                    folder,
-                    sec,
-                    archive_db,
-                    state,
-                    flat_layout=flat_layout,
-                    dedupe_reels=bool(getattr(args, "dedupe_reels", False)),
-                )
-                if reconciled:
-                    print(
-                        f"    [{sec}] reconciled {reconciled} stale SQLite archive entry(s) for missing media; rescanning to recover.",
-                        flush=True,
-                    )
-
-            skip_ids: set[int] = set()
-            if not flat_layout:
-                valid_sec_ids, _ = _collect_valid_media_ids_for_section(folder, sec, flat_layout=False)
-                skip_ids.update(int(x) for x in valid_sec_ids if x.isdigit())
-            if sec == "reels" and getattr(args, "dedupe_reels", False):
-                valid_post_ids, _ = _collect_valid_media_ids_for_section(folder, "posts", flat_layout=flat_layout)
-                skip_ids.update(int(x) for x in valid_post_ids if x.isdigit())
-
-            def _record_cursor(cursor_val: Optional[str], section_name: str = sec) -> None:
-                if resume_enabled and cursor_val:
-                    cursors[section_name] = cursor_val
-                    _save_resume_state(folder, state)
-
-            def _do_sec() -> None:
-                if sec == "profile":
-                    _run_gallery_dl_info(summary.username, folder, auth)
-                token = _ACTIVE_CURSOR_CALLBACK.set(_record_cursor)
-                try:
-                    _, next_cursor = _run_gallery_dl_section(
-                        username=summary.username,
-                        section=sec,
-                        folder=folder,
-                        args=args,
-                        auth=auth,
-                        archive_db=archive_db,
-                        ffmpeg_exe=ffmpeg_exe,
-                        skip_ids=skip_ids,
-                        state_cursor=cursors.get(sec),
-                    )
-                finally:
-                    _ACTIVE_CURSOR_CALLBACK.reset(token)
+        downloaded_total = 0
+        skipped_total = 0
+        with ui.download_progress(summary.username, sections) as tracker:
+            # 1. gallery-dl bulk sections (profile, posts, reels, stories, highlights, reposts, tagged)
+            for sec in gdl_sections:
+                tracker.start_section(sec, "gallery-dl")
+                reused_ids: set[str] = set()
+                sec_carousel_slides: dict[int, set[int]] = {}
+                sec_carousel_video_slides: dict[int, set[int]] = {}
+                sec_video_ids: set[int] = set()
                 if resume_enabled:
-                    if next_cursor:
-                        cursors[sec] = next_cursor
-                    else:
-                        cursors.pop(sec, None)
-                    _save_resume_state(folder, state)
-
-            try:
-                _run_with_bounded_retries(
-                    _do_sec,
-                    retries=getattr(args, "retries", 2),
-                    retry_wait=getattr(args, "retry_wait", 30.0),
-                    label=f"{summary.username}:{sec}",
-                )
-            except ReelVaultError as sec_err:
-                if sec_err.category == "not_found" and sec in ("stories", "highlights", "reposts") and len(sections) > 1:
-                    print(f"    [{sec}] unavailable or empty on this profile; skipping.", flush=True)
-                    continue
-                if resume_enabled and cursors.get(sec):
-                    _save_resume_state(folder, state)
-                raise
-            completed_sections.append(sec)
-
-        # 2. Instaloader sections (full legacy fallback or igtv/saved)
-        if il_sections:
-            il_args = argparse.Namespace(
-                login=auth.username,
-                output=args.output,
-                include=il_sections,
-                exclude=None,
-                since=getattr(args, "since", None),
-                until=getattr(args, "until", None),
-                max_count=getattr(args, "max_count", None),
-                only_videos=bool(getattr(args, "only_videos", False)),
-                only_photos=bool(getattr(args, "only_photos", False)),
-                allow_private=bool(getattr(args, "allow_private", False)),
-                fast_update=bool(getattr(args, "fast_update", False)),
-                resume=resume_enabled,
-                dedupe_reels=bool(getattr(args, "dedupe_reels", False)),
-                comments=bool(getattr(args, "comments", False)),
-                geotags=bool(getattr(args, "geotags", False)),
-                no_thumbnails=bool(getattr(args, "no_thumbnails", False)),
-                no_zip=True,
-                flat=flat_layout,
-                manifest=False,
-                dry_run=False,
-            )
-            base = str(folder).replace("{", "{{").replace("}", "}}")
-            loader.dirname_pattern = base + "/{target}"
-            since_dt = getattr(args, "since", None)
-            takewhile_fn = (lambda post, cutoff=since_dt: post.date_utc >= cutoff) if since_dt is not None else None
-
-            def il_loop_opts(section_name: str, extra_skip: Optional[set[int]] = None) -> dict[str, Any]:
-                opts: dict[str, Any] = {}
-                if il_args.fast_update:
-                    opts["fast_update"] = True
-                if il_args.max_count is not None:
-                    opts["max_count"] = il_args.max_count
-                if takewhile_fn is not None:
-                    opts["takewhile"] = takewhile_fn
-                skip_ids = set(extra_skip or ())
-                if not flat_layout:
-                    skip_ids.update(legacy.collect_existing_media_ids(folder / SECTION_DIRS[section_name]))
-                flt = legacy._build_post_filter(il_args, skip_ids=skip_ids or None)
-                if flt is not None:
-                    opts["post_filter"] = flt
-                return opts
-
-            for sec in il_sections:
-                print(f" -> [{sec}] fetching via Instaloader...", flush=True)
-                try:
-                    if sec == "profile":
-                        loader.dirname_pattern = base + "/profile"
-                        loader.download_profiles({profile}, posts=False, raise_errors=True)
-                        loader.dirname_pattern = base + "/{target}"
-                    elif sec == "posts":
-                        kw = {"owner_profile": profile, "total_count": profile.mediacount}
-                        kw.update(il_loop_opts("posts"))
-                        loader.posts_download_loop(profile.get_posts(), "posts", **kw)
-                    elif sec == "reels":
-                        extra = (
-                            legacy.collect_existing_media_ids(folder / "posts", folder / SECTION_DIRS["posts"])
-                            if il_args.dedupe_reels
-                            else None
+                    reconciled = _reconcile_section_resume_state(
+                        folder,
+                        sec,
+                        archive_db,
+                        state,
+                        flat_layout=flat_layout,
+                        dedupe_reels=bool(getattr(args, "dedupe_reels", False)),
+                        valid_ids_out=reused_ids,
+                        carousel_slides_out=sec_carousel_slides,
+                        carousel_video_slides_out=sec_carousel_video_slides,
+                        video_ids_out=sec_video_ids,
+                    )
+                    if reconciled:
+                        ui.verbose_log(
+                            f"  [{sec}] reconciled {reconciled} stale SQLite entry(s) for missing media; rescanning."
                         )
-                        kw = {"owner_profile": profile}
-                        kw.update(il_loop_opts("reels", extra_skip=extra))
-                        loader.posts_download_loop(profile.get_reels(), "reels", **kw)
-                    elif sec == "stories":
-                        loader.download_stories([profile], filename_target="stories")
-                    elif sec == "highlights":
-                        existing_hl = legacy.collect_existing_media_ids(folder / SECTION_DIRS["highlights"]) if not flat_layout else set()
-                        for hl in loader.get_highlights(profile):
-                            hl_target = Path("highlights") / str(hl.unique_id)
-                            hl_dir = folder / hl_target
-                            hl_dir.mkdir(parents=True, exist_ok=True)
-                            (hl_dir / "title.txt").write_text(hl.title, encoding="utf-8")
-                            with loader.context.error_catcher(f"Highlight {hl.unique_id} cover"):
-                                loader.download_highlight_cover(hl, hl_target)
-                            for item in hl.get_items():
-                                if item.mediaid in existing_hl:
-                                    continue
-                                with loader.context.error_catcher(f"Highlight {hl.unique_id} item {item.mediaid}"):
-                                    loader.download_storyitem(item, hl_target)
-                    elif sec == "tagged":
-                        tkw: dict[str, Any] = {"target": "tagged"}
-                        if il_args.fast_update:
-                            tkw["fast_update"] = True
-                        skip_ids = legacy.collect_existing_media_ids(folder / SECTION_DIRS["tagged"]) if not flat_layout else None
-                        flt = legacy._build_post_filter(il_args, skip_ids=skip_ids or None)
-                        if flt is not None:
-                            tkw["post_filter"] = flt
-                        loader.download_tagged(profile, **tkw)
-                    elif sec == "igtv" and (summary.igtv_count or getattr(args, "include", None) is not None):
-                        kw = {"owner_profile": profile}
-                        kw.update(il_loop_opts("igtv"))
-                        loader.posts_download_loop(profile.get_igtv_posts(), "igtv", **kw)
-                    elif sec == "saved":
-                        if not summary.is_own_account:
-                            raise ReelVaultError("auth_required", "Saved posts can only be downloaded for the logged-in account.")
-                        kw = {"owner_profile": profile}
-                        kw.update(il_loop_opts("saved"))
-                        loader.posts_download_loop(profile.get_saved_posts(), "saved", **kw)
-                except (AbortDownloadException, InstaloaderException) as exc:
-                    raise classify_instaloader_exception(exc, getattr(loader.context, "error_log", None)) from None
-                completed_sections.append(sec)
+                elif not flat_layout:
+                    reused_ids, _ = _collect_valid_media_ids_for_section(
+                        folder,
+                        sec,
+                        flat_layout=False,
+                        carousel_slides_out=sec_carousel_slides,
+                        carousel_video_slides_out=sec_carousel_video_slides,
+                        video_ids_out=sec_video_ids,
+                    )
+                    if sec == "reels" and getattr(args, "dedupe_reels", False):
+                        post_ids, _ = _collect_valid_media_ids_for_section(
+                            folder,
+                            "posts",
+                            flat_layout=flat_layout,
+                            video_ids_out=sec_video_ids,
+                        )
+                        reused_ids.update(post_ids)
 
-            if getattr(loader.context, "has_stored_errors", False):
-                raise ReelVaultError(
-                    "transient",
-                    f"Download reported errors. Partial files retained in {folder}. Rerun to resume.",
+                skip_ids: set[int] = set()
+                if not flat_layout or (sec == "reels" and getattr(args, "dedupe_reels", False)):
+                    skip_ids.update(int(x) for x in reused_ids if x.isdigit())
+
+                def _record_cursor(cursor_val: Optional[str], section_name: str = sec) -> None:
+                    if not resume_enabled:
+                        return
+                    if cursor_val:
+                        if cursors.get(section_name) != cursor_val:
+                            cursors[section_name] = cursor_val
+                            _save_resume_state(folder, state)
+                    elif section_name in cursors:
+                        cursors.pop(section_name, None)
+                        _save_resume_state(folder, state)
+
+                def _do_sec() -> None:
+                    if sec == "profile":
+                        if isinstance(summary.gdl_user_meta, dict) and summary.gdl_user_meta:
+                            meta_dir = folder / "profile"
+                            meta_dir.mkdir(parents=True, exist_ok=True)
+                            (meta_dir / f"{summary.username}_info.json").write_text(
+                                json.dumps(summary.gdl_user_meta, indent=2, default=str),
+                                encoding="utf-8",
+                            )
+                        else:
+                            _run_gallery_dl_info(summary.username, folder, auth)
+                    cur_token = _ACTIVE_CURSOR_CALLBACK.set(_record_cursor)
+                    slides_token = _ACTIVE_CAROUSEL_SLIDES.set(sec_carousel_slides)
+                    vid_slides_token = _ACTIVE_CAROUSEL_VIDEO_SLIDES.set(sec_carousel_video_slides)
+                    vid_ids_token = _ACTIVE_VIDEO_MEDIA_IDS.set(sec_video_ids)
+                    out_token = ui_mod.ACTIVE_GDL_ADAPTER.set(tracker.make_gdl_output(sec))
+                    try:
+                        _, next_cursor = _run_gallery_dl_section(
+                            username=summary.username,
+                            section=sec,
+                            folder=folder,
+                            args=args,
+                            auth=auth,
+                            archive_db=archive_db,
+                            ffmpeg_exe=ffmpeg_exe,
+                            skip_ids=skip_ids,
+                            state_cursor=cursors.get(sec),
+                        )
+                    finally:
+                        ui_mod.ACTIVE_GDL_ADAPTER.reset(out_token)
+                        _ACTIVE_VIDEO_MEDIA_IDS.reset(vid_ids_token)
+                        _ACTIVE_CAROUSEL_VIDEO_SLIDES.reset(vid_slides_token)
+                        _ACTIVE_CAROUSEL_SLIDES.reset(slides_token)
+                        _ACTIVE_CURSOR_CALLBACK.reset(cur_token)
+                    if resume_enabled:
+                        if next_cursor:
+                            cursors[sec] = next_cursor
+                        else:
+                            cursors.pop(sec, None)
+                        _save_resume_state(folder, state)
+
+                try:
+                    _run_with_bounded_retries(
+                        _do_sec,
+                        retries=getattr(args, "retries", 2),
+                        retry_wait=getattr(args, "retry_wait", 30.0),
+                        label=f"{summary.username}:{sec}",
+                    )
+                except ReelVaultError as sec_err:
+                    if sec_err.category == "not_found" and sec in ("stories", "highlights", "reposts") and len(sections) > 1:
+                        ui.verbose_log(f"  [{sec}] unavailable or empty on this profile; skipping.")
+                        tracker.finish_section(sec)
+                        continue
+                    if resume_enabled and cursors.get(sec):
+                        _save_resume_state(folder, state)
+                    raise
+                completed_sections.append(sec)
+                tracker.finish_section(sec)
+
+            # 2. Instaloader sections (full legacy fallback or igtv/saved)
+            if il_sections:
+                _ensure_instaloader()
+                il_args = argparse.Namespace(
+                    login=auth.username,
+                    output=args.output,
+                    include=il_sections,
+                    exclude=None,
+                    since=getattr(args, "since", None),
+                    until=getattr(args, "until", None),
+                    max_count=getattr(args, "max_count", None),
+                    only_videos=bool(getattr(args, "only_videos", False)),
+                    only_photos=bool(getattr(args, "only_photos", False)),
+                    allow_private=bool(getattr(args, "allow_private", False)),
+                    fast_update=bool(getattr(args, "fast_update", False)),
+                    resume=resume_enabled,
+                    dedupe_reels=bool(getattr(args, "dedupe_reels", False)),
+                    comments=bool(getattr(args, "comments", False)),
+                    geotags=bool(getattr(args, "geotags", False)),
+                    no_thumbnails=bool(getattr(args, "no_thumbnails", False)),
+                    no_zip=True,
+                    flat=flat_layout,
+                    manifest=False,
+                    dry_run=False,
                 )
+                base = str(folder).replace("{", "{{").replace("}", "}}")
+                loader.dirname_pattern = base + "/{target}"
+                since_dt = getattr(args, "since", None)
+                takewhile_fn = (lambda post, cutoff=since_dt: post.date_utc >= cutoff) if since_dt is not None else None
+
+                def il_loop_opts(section_name: str, extra_skip: Optional[set[int]] = None) -> dict[str, Any]:
+                    opts: dict[str, Any] = {}
+                    if il_args.fast_update:
+                        opts["fast_update"] = True
+                    if il_args.max_count is not None:
+                        opts["max_count"] = il_args.max_count
+                    if takewhile_fn is not None:
+                        opts["takewhile"] = takewhile_fn
+                    skip_ids_il = set(extra_skip or ())
+                    if not flat_layout:
+                        skip_ids_il.update(legacy.collect_existing_media_ids(folder / SECTION_DIRS[section_name]))
+                    flt = legacy._build_post_filter(il_args, skip_ids=skip_ids_il or None)
+                    if flt is not None:
+                        opts["post_filter"] = flt
+                    return opts
+
+                for sec in il_sections:
+                    tracker.start_section(sec, "instaloader")
+                    try:
+                        if sec == "profile":
+                            loader.dirname_pattern = base + "/profile"
+                            loader.download_profiles({profile}, posts=False, raise_errors=True)
+                            loader.dirname_pattern = base + "/{target}"
+                        elif sec == "posts":
+                            kw = {"owner_profile": profile, "total_count": profile.mediacount}
+                            kw.update(il_loop_opts("posts"))
+                            loader.posts_download_loop(profile.get_posts(), "posts", **kw)
+                        elif sec == "reels":
+                            extra = (
+                                legacy.collect_existing_media_ids(folder / "posts", folder / SECTION_DIRS["posts"])
+                                if il_args.dedupe_reels
+                                else None
+                            )
+                            kw = {"owner_profile": profile}
+                            kw.update(il_loop_opts("reels", extra_skip=extra))
+                            loader.posts_download_loop(profile.get_reels(), "reels", **kw)
+                        elif sec == "stories":
+                            loader.download_stories([profile], filename_target="stories")
+                        elif sec == "highlights":
+                            existing_hl = legacy.collect_existing_media_ids(folder / SECTION_DIRS["highlights"]) if not flat_layout else set()
+                            for hl in loader.get_highlights(profile):
+                                hl_target = Path("highlights") / str(hl.unique_id)
+                                hl_dir = folder / hl_target
+                                hl_dir.mkdir(parents=True, exist_ok=True)
+                                (hl_dir / "title.txt").write_text(hl.title, encoding="utf-8")
+                                with loader.context.error_catcher(f"Highlight {hl.unique_id} cover"):
+                                    loader.download_highlight_cover(hl, hl_target)
+                                for item in hl.get_items():
+                                    if item.mediaid in existing_hl:
+                                        continue
+                                    with loader.context.error_catcher(f"Highlight {hl.unique_id} item {item.mediaid}"):
+                                        loader.download_storyitem(item, hl_target)
+                        elif sec == "tagged":
+                            tkw: dict[str, Any] = {"target": "tagged"}
+                            if il_args.fast_update:
+                                tkw["fast_update"] = True
+                            skip_ids_tag = legacy.collect_existing_media_ids(folder / SECTION_DIRS["tagged"]) if not flat_layout else None
+                            flt = legacy._build_post_filter(il_args, skip_ids=skip_ids_tag or None)
+                            if flt is not None:
+                                tkw["post_filter"] = flt
+                            loader.download_tagged(profile, **tkw)
+                        elif sec == "igtv" and (summary.igtv_count or getattr(args, "include", None) is not None):
+                            kw = {"owner_profile": profile}
+                            kw.update(il_loop_opts("igtv"))
+                            loader.posts_download_loop(profile.get_igtv_posts(), "igtv", **kw)
+                        elif sec == "saved":
+                            if not summary.is_own_account:
+                                raise ReelVaultError("auth_required", "Saved posts can only be downloaded for the logged-in account.")
+                            kw = {"owner_profile": profile}
+                            kw.update(il_loop_opts("saved"))
+                            loader.posts_download_loop(profile.get_saved_posts(), "saved", **kw)
+                    except (AbortDownloadException, InstaloaderException) as exc:
+                        raise classify_instaloader_exception(exc, getattr(loader.context, "error_log", None)) from None
+                    completed_sections.append(sec)
+                    tracker.finish_section(sec)
+
+                if getattr(loader.context, "has_stored_errors", False):
+                    raise ReelVaultError(
+                        "transient",
+                        f"Download reported errors. Partial files retained in {folder}. Rerun to resume.",
+                    )
+
+            downloaded_total = tracker.downloaded
+            skipped_total = tracker.skipped
 
         if not flat_layout:
-            organize_archive(folder, profile_obj=profile, profile_summary=summary)
+            _, stats = _organize_archive_with_stats(folder, profile_obj=profile, profile_summary=summary)
+        else:
+            stats = legacy.summarize_folder(folder)
 
         if resume_enabled:
             _clear_resume_state(folder)
 
-        destination = folder if getattr(args, "no_zip", False) else write_archive(folder)
-        stats = legacy.summarize_folder(folder)
+        if getattr(args, "no_zip", False):
+            destination = folder
+        else:
+            with ui.zip_progress(f"@{summary.username}.zip") as zip_cb:
+                destination = write_archive(folder, progress_cb=zip_cb)
+
         elapsed = time.monotonic() - t0
-        print(
-            f"Summary [@{summary.username}]: {stats['total_media']} media "
-            f"({legacy.format_bytes(stats['total_bytes'])}) in {elapsed:.1f}s",
-            flush=True,
-        )
+        manifest_path: Optional[Path] = None
         if getattr(args, "manifest", False):
-            legacy.write_manifest(folder, {
+            manifest_path = legacy.write_manifest(folder, {
                 "schema_version": 2,
                 "tool": "reelvault",
                 "engine": engine,
@@ -2327,12 +2800,26 @@ def _archive_profile_hybrid(
                 "stats": stats,
                 "output": str(destination),
             })
+
+        ui.render_completion_summary(
+            username=summary.username,
+            stats=stats,
+            elapsed=elapsed,
+            destination=destination,
+            no_zip=bool(getattr(args, "no_zip", False)),
+            downloaded=downloaded_total,
+            skipped=skipped_total,
+            manifest_path=manifest_path,
+            plain_size_str=legacy.format_bytes(stats["total_bytes"]),
+        )
         return destination
     except BaseException as error:
         if resume_enabled and state.get("cursors"):
             _save_resume_state(folder, state)
         if not flat_layout and folder.is_dir():
-            organize_archive(folder, profile_obj=profile, profile_summary=summary)
+            _, err_stats = _organize_archive_with_stats(folder, profile_obj=profile, profile_summary=summary)
+        else:
+            err_stats = legacy.summarize_folder(folder) if folder.is_dir() else {"total_files": 0, "total_media": 0, "total_bytes": 0, "sections": {}}
         if getattr(args, "manifest", False):
             legacy.write_manifest(folder, {
                 "schema_version": 2,
@@ -2347,7 +2834,7 @@ def _archive_profile_hybrid(
                 "complete": False,
                 "sections_requested": sections,
                 "sections_completed": completed_sections,
-                "stats": legacy.summarize_folder(folder),
+                "stats": err_stats,
                 "error": "KeyboardInterrupt" if isinstance(error, KeyboardInterrupt) else str(error),
             })
         raise
@@ -2366,7 +2853,20 @@ def _make_lookup_loader(args: argparse.Namespace) -> Any:
     loader._reelvault_delay = float(getattr(args, "delay", 0.0) or 0.0)
     loader._reelvault_engine = getattr(args, "engine", "auto")
     loader._reelvault_full_preview = bool(getattr(args, "full_preview", False))
-    loader._reelvault_progress_cb = lambda msg: print(f"  {msg}", flush=True)
+    loader._reelvault_progress_cb = lambda msg: ui_mod.get_ui().verbose_log(f"  {msg}") if ui_mod.get_ui().rich_enabled else (None if ui_mod.get_ui().quiet else print(f"  {msg}", flush=True))
+
+    ui = ui_mod.get_ui()
+    if ui.rich_enabled or ui.quiet:
+        ctx = getattr(loader, "context", None)
+        if ctx is not None:
+            ctx.quiet = True
+            if hasattr(ctx, "error") and callable(ctx.error):
+                def _quiet_error(msg: Any, repeat_at_end: bool = True) -> None:
+                    text = str(msg)
+                    if repeat_at_end and hasattr(ctx, "error_log") and isinstance(ctx.error_log, list):
+                        ctx.error_log.append(text)
+                    ui_mod.get_ui().log_error(text)
+                ctx.error = _quiet_error
     return loader
 
 
@@ -2404,33 +2904,231 @@ def _prompt_destination_interactive(default: Path = DEFAULT_OUTPUT_DIR) -> Path:
 
 
 def run_audit(output_dir: Path, clean_temp: bool = False) -> int:
-    """Run archive audit, including .part leftovers in addition to .temp."""
-    root = Path(output_dir).expanduser().resolve()
-    if clean_temp and root.is_dir():
-        cleaned_parts = 0
-        for part_file in root.rglob("*.part"):
-            if part_file.is_file():
-                part_file.unlink(missing_ok=True)
-                cleaned_parts += 1
-        if cleaned_parts:
-            print(f"Cleaned {cleaned_parts} leftover .part file(s).")
-    return legacy.run_audit(root, clean_temp=clean_temp)
-
-
-def run_organize(output_dir: Path) -> int:
+    """Run archive audit, scoping .part/.ytdl cleanup strictly to recognized archive folders."""
+    ui = ui_mod.get_ui()
     root = Path(output_dir).expanduser().resolve()
     if not root.is_dir():
-        print(f"Archive directory not found: {root}", file=sys.stderr)
+        ui.log_error(f"Archive directory not found: {root}")
         return 1
     folders = legacy._find_archive_folders(root)
     if not folders:
-        print(f"No Instagram archive folders found in {root}.")
+        ui.info(f"No Instagram archive folders found in {root}.")
         return 0
-    for folder in folders:
-        organize_archive(folder)
-        stats = legacy.summarize_folder(folder)
-        print(f"Organized {folder.name}: {stats['total_media']} media ({legacy.format_bytes(stats['total_bytes'])})")
+
+    cleaned_parts = 0
+    cleaned_temp = 0
+    reports: list[dict[str, Any]] = []
+    with ui.local_task_progress("Auditing archives", len(folders)) as advance:
+        for folder in folders:
+            if clean_temp:
+                for leftover, _ in legacy._iter_files_scandir(folder):
+                    if leftover.name.endswith((".part", ".ytdl")) and not leftover.is_symlink():
+                        leftover.unlink(missing_ok=True)
+                        cleaned_parts += 1
+            report = legacy.audit_archive_folder(folder)
+            if clean_temp and report["temp_files"]:
+                for rel in report["temp_files"]:
+                    cand = folder / rel
+                    if not cand.is_symlink():
+                        cand.unlink(missing_ok=True)
+                        cleaned_temp += 1
+                report["temp_files"] = []
+            reports.append(report)
+            advance(folder.name)
+
+    ui.render_audit_table(
+        reports,
+        format_bytes_fn=legacy.format_bytes,
+        cleaned_temp=cleaned_temp,
+        cleaned_parts=cleaned_parts,
+    )
+    unhealthy = sum(1 for r in reports if not r["healthy"])
+    return 1 if unhealthy else 0
+
+
+def run_organize(output_dir: Path) -> int:
+    ui = ui_mod.get_ui()
+    root = Path(output_dir).expanduser().resolve()
+    if not root.is_dir():
+        ui.log_error(f"Archive directory not found: {root}")
+        return 1
+    folders = legacy._find_archive_folders(root)
+    if not folders:
+        ui.info(f"No Instagram archive folders found in {root}.")
+        return 0
+    rows: list[tuple[str, dict[str, Any]]] = []
+    with ui.local_task_progress("Organizing archives", len(folders)) as advance:
+        for folder in folders:
+            _, stats = _organize_archive_with_stats(folder)
+            rows.append((folder.name, stats))
+            advance(folder.name)
+    ui.render_organize_table(rows, format_bytes_fn=legacy.format_bytes)
     return 0
+
+
+def run_doctor(args: argparse.Namespace, ui: ui_mod.ReelVaultUI) -> int:
+    """Run local zero-network self-checks without leaking secrets."""
+    import importlib
+    import importlib.metadata
+    import importlib.util
+
+    checks: list[ui_mod.DoctorCheck] = []
+
+    # 1. ReelVault version & path
+    checks.append(ui_mod.DoctorCheck(
+        "ReelVault",
+        "OK",
+        f"v{get_version()} ({Path(__file__).resolve()})",
+    ))
+
+    # 2. Python version >= 3.11
+    py_ok = sys.version_info >= (3, 11)
+    checks.append(ui_mod.DoctorCheck(
+        "Python",
+        "OK" if py_ok else "FAIL",
+        f"{platform.python_version()} ({sys.platform}, {platform.machine() or 'unknown'})",
+        "" if py_ok else "Upgrade to Python 3.11 or newer.",
+    ))
+
+    # 3. Terminal UI / Rich
+    rich_mod = ui_mod._import_rich()
+    if rich_mod is None:
+        checks.append(ui_mod.DoctorCheck(
+            "Terminal UI",
+            "WARN",
+            "rich not installed (plain text fallback)",
+            'Install rich>=13.7.0: pip install "rich>=13.7.0"',
+        ))
+    else:
+        try:
+            rich_ver = importlib.metadata.version("rich")
+        except Exception:
+            rich_ver = "installed"
+        if ui.rich_enabled:
+            ui_mode = f"rich {rich_ver}, TTY, {'no-color' if ui.no_color else 'color'}"
+            ui_status = "OK"
+        else:
+            reason = "--quiet" if ui.quiet else ("non-TTY" if not ui_mod.is_tty() else "plain")
+            ui_mode = f"rich {rich_ver} ({reason} -> plain text active)"
+            ui_status = "INFO"
+        checks.append(ui_mod.DoctorCheck("Terminal UI", ui_status, ui_mode))
+
+    # 4. FFmpeg (DASH muxer)
+    bundled_ff = get_ffmpeg_exe()
+    sys_ff = shutil.which("ffmpeg")
+    if bundled_ff:
+        checks.append(ui_mod.DoctorCheck("FFmpeg (muxer)", "OK", f"bundled imageio-ffmpeg ({Path(bundled_ff).name})"))
+    elif sys_ff:
+        checks.append(ui_mod.DoctorCheck("FFmpeg (muxer)", "OK", f"system PATH ({sys_ff})"))
+    else:
+        checks.append(ui_mod.DoctorCheck(
+            "FFmpeg (muxer)",
+            "WARN",
+            "not found (progressive merged video fallback only)",
+            "Install imageio-ffmpeg or add ffmpeg to PATH for best DASH video+audio.",
+        ))
+
+    # 5-7. Core extractor libraries
+    for mod_name, pkg_name, ver_attr in (
+        ("gallery_dl", "gallery-dl", "__version__"),
+        ("yt_dlp", "yt-dlp", "version.__version__"),
+        ("instaloader", "instaloader", "__version__"),
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+            ver: Any = mod
+            for part in ver_attr.split("."):
+                ver = getattr(ver, part)
+            checks.append(ui_mod.DoctorCheck(pkg_name, "OK", str(ver)))
+        except Exception as exc:
+            checks.append(ui_mod.DoctorCheck(
+                pkg_name,
+                "FAIL",
+                f"unavailable ({exc})",
+                f"Reinstall dependencies: pip install {pkg_name}",
+            ))
+
+    # 8. Optional browser-cookie3
+    bc3_spec = importlib.util.find_spec("browser_cookie3")
+    if bc3_spec is not None:
+        try:
+            bc3_ver = importlib.metadata.version("browser-cookie3")
+        except Exception:
+            bc3_ver = "installed"
+        checks.append(ui_mod.DoctorCheck("browser-cookie3", "OK", f"{bc3_ver} (Chrome/Edge/Brave ready)"))
+    else:
+        checks.append(ui_mod.DoctorCheck(
+            "browser-cookie3",
+            "INFO",
+            "not installed (optional; Firefox SQLite & --cookies-file work out of the box)",
+            'Optional Chromium cookies: pip install "reelvault[browser-cookies]"',
+        ))
+
+    # 9. Auth / Cookies (strictly zero secret values printed!)
+    try:
+        auth = resolve_auth(args)
+        if auth.cookies_dict is not None:
+            has_session = "sessionid" in auth.cookies_dict
+            detail = f"{auth.source_label} (instagram.com cookies loaded, sessionid={'present' if has_session else 'missing'})"
+            checks.append(ui_mod.DoctorCheck(
+                "Auth / Cookies",
+                "OK" if has_session else "WARN",
+                detail,
+                "" if has_session else "Export fresh Instagram cookies while logged in.",
+            ))
+        elif auth.username:
+            checks.append(ui_mod.DoctorCheck("Auth / Cookies", "OK", auth.source_label))
+        else:
+            checks.append(ui_mod.DoctorCheck(
+                "Auth / Cookies",
+                "INFO",
+                "public mode (no cookies configured)",
+                "Pass --cookies-file, --cookies-from-browser firefox, or set REELVAULT_COOKIES_FILE for stories/highlights.",
+            ))
+    except ReelVaultError as auth_err:
+        checks.append(ui_mod.DoctorCheck(
+            "Auth / Cookies",
+            "WARN",
+            str(auth_err),
+            "Verify --cookies-file path or browser login status.",
+        ))
+
+    # 10. Cache & Output paths writability (never leaks temp files)
+    cache_target = _get_gdl_cache_file()
+    temp_ok = False
+    try:
+        probe_dir = Path(gettempdir())
+        with NamedTemporaryFile(dir=probe_dir, prefix=".reelvault_doc_", delete=True) as _:
+            temp_ok = True
+    except OSError:
+        temp_ok = False
+
+    out_target = Path(args.output or DEFAULT_OUTPUT_DIR).expanduser().resolve(strict=False)
+    out_probe = out_target if out_target.exists() else out_target.parent
+    while out_probe and not out_probe.exists() and out_probe.parent != out_probe:
+        out_probe = out_probe.parent
+    out_ok = False
+    if out_probe.exists() and out_probe.is_dir():
+        try:
+            with NamedTemporaryFile(dir=out_probe, prefix=".reelvault_doc_", delete=True) as _:
+                out_ok = True
+        except OSError:
+            out_ok = False
+
+    if temp_ok and out_ok:
+        checks.append(ui_mod.DoctorCheck("Paths & Cache", "OK", f"cache={cache_target}, temp=writable, output_root=writable"))
+    elif temp_ok:
+        checks.append(ui_mod.DoctorCheck(
+            "Paths & Cache",
+            "WARN",
+            f"cache={cache_target}, temp=writable, output_root={out_target} not writable",
+            "Pass --output to a writable directory.",
+        ))
+    else:
+        checks.append(ui_mod.DoctorCheck("Paths & Cache", "FAIL", f"temp directory not writable (cache={cache_target})"))
+
+    ui.render_doctor_report(checks)
+    return 1 if any(c.status == "FAIL" for c in checks) else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2511,6 +3209,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--audit", action="store_true", help="Audit existing archives in --output for completeness")
     parser.add_argument("--clean-temp", action="store_true", help="With --audit, remove leftover .temp and .part files")
     parser.add_argument("--organize", action="store_true", help="Organize existing archive folders in --output")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {get_version()}")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Run local diagnostics (Python, FFmpeg, extractors, UI, cookies, paths) without network calls",
+    )
+    verbosity_group = parser.add_mutually_exclusive_group()
+    verbosity_group.add_argument("-q", "--quiet", action="store_true", help="Minimize terminal output (errors only)")
+    verbosity_group.add_argument("-v", "--verbose", action="store_true", help="Show per-file logs, muxer details, and reconciliation info")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors and Rich styling")
     parser.add_argument(
         "--retries",
         type=int,
@@ -2531,6 +3239,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+    ui = ui_mod.ReelVaultUI(
+        quiet=bool(getattr(args, "quiet", False)),
+        verbose=bool(getattr(args, "verbose", False)),
+        no_color=bool(getattr(args, "no_color", False)),
+    )
+    ui_token = ui_mod.ACTIVE_UI.set(ui)
 
     try:
         if args.max_count is not None and args.max_count <= 0:
@@ -2542,6 +3256,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.retry_wait < 0 or args.delay < 0:
             parser.error("--retry-wait and --delay must be 0 or greater.")
 
+        if args.doctor:
+            return run_doctor(args, ui)
         if args.organize:
             dest = validate_destination(str(args.output or DEFAULT_OUTPUT_DIR), default=DEFAULT_OUTPUT_DIR)
             return run_organize(dest)
@@ -2556,6 +3272,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         interactive_mode = not targets
         if interactive_mode:
+            ui.print_banner(get_version(), auth.source_label, auth.is_authenticated)
             targets.append(_prompt_target_interactive())
 
         if any(isinstance(t, int) for t in targets) and not auth.is_authenticated:
@@ -2569,6 +3286,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         with _make_lookup_loader(args) as loader:
             auth = _apply_auth_to_loader(loader, auth)
+            skip_inventory = (not interactive_mode) and (not args.dry_run) and (not getattr(args, "full_preview", False))
+            if skip_inventory:
+                loader._reelvault_skip_inventory = True
 
             # Single-target interactive or dry-run flow: perform lookup & display summary BEFORE destination prompt.
             results: list[tuple[str, Optional[Path]]] = []
@@ -2577,24 +3297,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             for index, target in enumerate(targets, start=1):
                 label = target.shortcode if isinstance(target, legacy.MediaTarget) else str(target)
                 if len(targets) > 1:
-                    print(f"=== [{index}/{len(targets)}] {label} ===", flush=True)
+                    ui.render_batch_header(index, len(targets), label)
 
                 try:
                     if isinstance(target, legacy.MediaTarget):
-                        media_summary = _run_with_bounded_retries(
-                            lambda t=target: lookup_media_with_loader(loader, t),
-                            retries=args.retries,
-                            retry_wait=args.retry_wait,
-                            label=label,
-                            on_retry=lambda: legacy._clear_stored_errors(loader),
-                        )
-                        kind_desc = "carousel" if media_summary.is_carousel else ("video" if media_summary.is_video else "photo")
-                        print(
-                            f"Media: {media_summary.kind} {media_summary.shortcode} "
-                            f"(id={media_summary.mediaid}, type={kind_desc}, date={media_summary.date_utc})"
-                        )
+                        with ui.status_spinner(f"Looking up {label}{ui.symbols.ellipsis}"):
+                            media_summary = _run_with_bounded_retries(
+                                lambda t=target: lookup_media_with_loader(loader, t),
+                                retries=args.retries,
+                                retry_wait=args.retry_wait,
+                                label=label,
+                                on_retry=lambda: legacy._clear_stored_errors(loader),
+                            )
+                        ui.render_media_summary(media_summary)
                         if args.dry_run:
-                            print("[DRY RUN] Single media lookup complete; no files downloaded.")
+                            if not ui.quiet:
+                                ui.info("[DRY RUN] Single media lookup complete; no files downloaded.")
                             continue
                         if interactive_mode and args.output is None:
                             args.output = _prompt_destination_interactive()
@@ -2607,7 +3325,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                             dry_run=False,
                         )
                         dest = _run_with_bounded_retries(
-                            lambda t=target, la=legacy_args: legacy._archive_single_media(loader, t, la),
+                            lambda t=target, la=legacy_args, po=media_summary.post_obj: legacy._archive_single_media(loader, t, la, post_obj=po),
                             retries=args.retries,
                             retry_wait=args.retry_wait,
                             label=label,
@@ -2616,19 +3334,27 @@ def main(argv: Optional[list[str]] = None) -> int:
                         results.append((label, dest))
                         continue
 
-                    summary = _run_with_bounded_retries(
-                        lambda t=target: lookup_profile_with_loader(loader, t, auth),
-                        retries=args.retries,
-                        retry_wait=args.retry_wait,
-                        label=label,
-                        on_retry=lambda: legacy._clear_stored_errors(loader),
-                    )
+                    with ui.status_spinner(f"Inspecting @{label.lstrip('@')}{ui.symbols.ellipsis}") as spin:
+                        prev_cb = getattr(loader, "_reelvault_progress_cb", None)
+                        loader._reelvault_progress_cb = spin
+                        try:
+                            summary = _run_with_bounded_retries(
+                                lambda t=target: lookup_profile_with_loader(loader, t, auth),
+                                retries=args.retries,
+                                retry_wait=args.retry_wait,
+                                label=label,
+                                on_retry=lambda: legacy._clear_stored_errors(loader),
+                            )
+                        finally:
+                            loader._reelvault_progress_cb = prev_cb
+
                     sections = resolve_sections(
                         args,
                         is_auth=auth.is_authenticated,
                         is_own_account=summary.is_own_account,
                     )
-                    print(format_profile_summary(summary, planned_sections=sections), flush=True)
+                    if not skip_inventory or args.verbose:
+                        ui.render_profile_summary(summary, sections, format_profile_summary)
 
                     if summary.is_private and not (auth.is_authenticated and args.allow_private):
                         raise ReelVaultError(
@@ -2654,24 +3380,26 @@ def main(argv: Optional[list[str]] = None) -> int:
                             "Run full paginated scan for exact counts before choosing destination? [y/N]: "
                         ).strip().lower()
                         if choice in ("y", "yes"):
-                            summary = _run_with_bounded_retries(
-                                lambda s=summary: rescan_profile_counts_full(
-                                    s,
-                                    auth,
-                                    delay=float(getattr(args, "delay", 0.0) or 0.0),
-                                    engine=getattr(args, "engine", "auto"),
-                                    progress_cb=lambda msg: print(f"  {msg}", flush=True),
-                                ),
-                                retries=args.retries,
-                                retry_wait=args.retry_wait,
-                                label=label,
-                                on_retry=lambda: legacy._clear_stored_errors(loader),
-                            )
-                            print(format_profile_summary(summary, planned_sections=sections), flush=True)
+                            with ui.status_spinner(f"Running full scan for @{summary.username}{ui.symbols.ellipsis}") as spin:
+                                summary = _run_with_bounded_retries(
+                                    lambda s=summary, cb=spin: rescan_profile_counts_full(
+                                        s,
+                                        auth,
+                                        delay=float(getattr(args, "delay", 0.0) or 0.0),
+                                        engine=getattr(args, "engine", "auto"),
+                                        progress_cb=cb,
+                                    ),
+                                    retries=args.retries,
+                                    retry_wait=args.retry_wait,
+                                    label=label,
+                                    on_retry=lambda: legacy._clear_stored_errors(loader),
+                                )
+                            ui.render_profile_summary(summary, sections, format_profile_summary)
 
                     if args.dry_run:
                         dest_preview = args.output if args.output is not None else DEFAULT_OUTPUT_DIR.resolve()
-                        print(f"[DRY RUN] Target verified; destination would be {dest_preview / summary.username}", flush=True)
+                        if not ui.quiet:
+                            ui.info(f"[DRY RUN] Target verified; destination would be {dest_preview / summary.username}")
                         continue
 
                     if interactive_mode and args.output is None:
@@ -2685,20 +3413,25 @@ def main(argv: Optional[list[str]] = None) -> int:
                         sections=sections,
                     )
                     results.append((f"@{summary.username}", dest))
-                    if dest is not None:
+                    if dest is not None and not ui.rich_enabled and not ui.quiet:
                         print(f"Saved: {dest}", flush=True)
 
                 except ReelVaultError as err:
                     if len(targets) == 1:
                         raise
                     failures.append((label, f"{err.category}: {err}"))
-                    print(f"Failed [{label}] ({err.category}): {err}", file=sys.stderr, flush=True)
+                    ui.log_error(f"Failed [{label}] ({err.category}): {err}")
                     legacy._clear_stored_errors(loader)
-                except (AbortDownloadException, InstaloaderException, OSError, ValueError, KeyError) as err:
+                except Exception as err:
+                    is_known = isinstance(err, (OSError, ValueError, KeyError)) or (
+                        _INSTALOADER_LOADED and isinstance(err, (AbortDownloadException, InstaloaderException))
+                    )
+                    if not is_known:
+                        raise
                     if len(targets) == 1:
                         raise
                     failures.append((label, str(err)))
-                    print(f"Failed [{label}]: {err}", file=sys.stderr, flush=True)
+                    ui.log_error(f"Failed [{label}]: {err}")
                     legacy._clear_stored_errors(loader)
 
             if failures:
@@ -2708,8 +3441,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.dry_run:
             return 0
         if len(results) > 1:
-            print(f"Archived {len(results)} target(s).")
-        elif len(results) == 1 and results[0][1] is not None:
+            if not ui.quiet:
+                ui.info(f"Archived {len(results)} target(s).")
+        elif len(results) == 1 and results[0][1] is not None and not ui.rich_enabled and not ui.quiet:
             dest_path = results[0][1]
             label_out = "Folder saved" if getattr(args, "no_zip", False) else "ZIP saved"
             print(f"{label_out}: {dest_path}")
@@ -2718,17 +3452,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     except argparse.ArgumentTypeError as err:
         parser.error(str(err))
     except ReelVaultError as err:
-        print(f"ReelVault error [{err.category}]: {err}", file=sys.stderr)
+        ui.render_error(err.category, str(err))
         return 2 if err.category == "validation" else 1
     except EOFError:
-        print("Input ended before all prompts were answered.", file=sys.stderr)
+        ui.log_error("Input ended before all prompts were answered.")
         return 2
     except KeyboardInterrupt:
-        print("Interrupted. Partial files and resume state preserved; rerun to resume.", file=sys.stderr)
+        ui.render_interrupt("Interrupted. Partial files and resume state preserved; rerun to resume.")
         return 130
-    except (AbortDownloadException, InstaloaderException, OSError, ValueError, KeyError) as err:
-        print(f"Archive failed: {err}", file=sys.stderr)
+    except Exception as err:
+        is_known = isinstance(err, (OSError, ValueError, KeyError)) or (
+            _INSTALOADER_LOADED and isinstance(err, (AbortDownloadException, InstaloaderException))
+        )
+        if not is_known:
+            raise
+        ui.log_error(f"Archive failed: {err}")
         return 1
+    finally:
+        ui_mod.ACTIVE_UI.reset(ui_token)
 
 
 if __name__ == "__main__":

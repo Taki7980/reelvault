@@ -1,11 +1,12 @@
 """Download accessible Instagram profiles, posts, and Reels into a tidy, categorized archive."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
-from http.cookiejar import MozillaCookieJar
+from http.cookiejar import LoadError, MozillaCookieJar
 import json
 import lzma
 import os
@@ -19,11 +20,157 @@ import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 import time
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from zipfile import ZIP_STORED, ZipFile
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
-from instaloader import Instaloader, Post, Profile, RateController, StoryItem
-from instaloader.exceptions import AbortDownloadException, InstaloaderException
-from instaloader.nodeiterator import NodeIterator
+_INSTALOADER_LOADED = False
+_INSTALOADER_CACHE = {}
+_LAZY_INSTALOADER_NAMES = frozenset({
+    "Instaloader",
+    "Post",
+    "Profile",
+    "RateController",
+    "StoryItem",
+    "AbortDownloadException",
+    "InstaloaderException",
+    "NodeIterator",
+    "PacedRateController",
+    "QualityMedia",
+    "QualityPost",
+    "QualityStoryItem",
+    "ArchiveLoader",
+})
+
+
+def _ensure_instaloader():
+    """Lazily import instaloader and define loader subclasses on first backend use."""
+    global _INSTALOADER_LOADED
+    if not _INSTALOADER_CACHE:
+        from instaloader import Instaloader, Post, Profile, RateController, StoryItem
+        from instaloader.exceptions import AbortDownloadException, InstaloaderException
+        from instaloader.nodeiterator import NodeIterator
+
+        class PacedRateController(RateController):
+            """RateController with optional jittered minimum delay between Instagram queries."""
+
+            def __init__(self, context, min_delay=0.0):
+                super().__init__(context)
+                self._min_delay = max(0.0, float(min_delay))
+                self._last_query_monotonic = 0.0
+
+            def wait_before_query(self, query_type):
+                super().wait_before_query(query_type)
+                if self._min_delay > 0.0 and self._last_query_monotonic > 0.0:
+                    target_gap = self._min_delay * random.uniform(0.85, 1.15)
+                    elapsed = time.monotonic() - self._last_query_monotonic
+                    if elapsed < target_gap:
+                        self.sleep(target_gap - elapsed)
+                self._last_query_monotonic = time.monotonic()
+
+        class QualityMedia:
+            @cached_property
+            def mobile_media(self):
+                if not (self._context.iphone_support and self._context.is_logged_in):
+                    return None
+                try:
+                    return self._iphone_struct or None
+                except (InstaloaderException, KeyError, IndexError):
+                    self._context.error(
+                        f"Mobile variants unavailable for media {self.mediaid}. Using web media.",
+                        repeat_at_end=False,
+                    )
+                    return None
+
+            @contextmanager
+            def available_sources(self):
+                enabled = self._context.iphone_support
+                self._context.iphone_support = self.mobile_media is not None
+                try:
+                    yield
+                finally:
+                    self._context.iphone_support = enabled
+
+            @property
+            def url(self):
+                with self.available_sources():
+                    return best_image(self.mobile_media or {}) or super().url
+
+            @property
+            def video_url(self):
+                if not self.is_video:
+                    return None
+                with self.available_sources():
+                    return best_variant((self.mobile_media or {}).get("video_versions")) or super().video_url
+
+        class QualityPost(QualityMedia, Post):
+            def get_sidecar_nodes(self, start=0, end=-1):
+                with self.available_sources():
+                    nodes = list(super().get_sidecar_nodes(start, end))
+                media = (self.mobile_media or {}).get("carousel_media") or ()
+                first = self.mediacount - 1 if start < 0 else start
+                for index, node in enumerate(nodes, start=first):
+                    if index < len(media):
+                        image = best_image(media[index])
+                        video = best_variant(media[index].get("video_versions")) if node.is_video else None
+                        node = node._replace(display_url=image or node.display_url, video_url=video or node.video_url)
+                    yield node
+
+        class QualityStoryItem(QualityMedia, StoryItem):
+            pass
+
+        class ArchiveLoader(Instaloader):
+            def download_post(self, post, target):
+                return super().download_post(as_media_type(post, QualityPost), target)
+
+            def download_storyitem(self, item, target):
+                return super().download_storyitem(as_media_type(item, QualityStoryItem), target)
+
+            def save_metadata_json(self, filename, structure):
+                # Keep metadata readable by Instaloader's standard JSON loader.
+                if isinstance(structure, QualityPost):
+                    structure = as_media_type(structure, Post)
+                elif isinstance(structure, QualityStoryItem):
+                    structure = as_media_type(structure, StoryItem)
+                super().save_metadata_json(filename, structure)
+
+            def posts_download_loop(self, posts, target, *args, **kwargs):
+                fast_update = kwargs.get("fast_update", args[0] if args else False)
+                max_count = kwargs.get("max_count")
+                takewhile = kwargs.get("takewhile")
+                super().posts_download_loop(posts, target, *args, **kwargs)
+                if isinstance(posts, NodeIterator) and not fast_update and max_count is None and takewhile is None:
+                    # A repeated or empty response can stop Instaloader mid-pagination.
+                    page = posts.freeze().remaining_data or {}
+                    if page.get("page_info", {}).get("has_next_page"):
+                        raise InstaloaderException(f"Incomplete pagination for {target}. Rerun to retry.")
+
+        _INSTALOADER_CACHE.update({
+            "Instaloader": Instaloader,
+            "Post": Post,
+            "Profile": Profile,
+            "RateController": RateController,
+            "StoryItem": StoryItem,
+            "AbortDownloadException": AbortDownloadException,
+            "InstaloaderException": InstaloaderException,
+            "NodeIterator": NodeIterator,
+            "PacedRateController": PacedRateController,
+            "QualityMedia": QualityMedia,
+            "QualityPost": QualityPost,
+            "QualityStoryItem": QualityStoryItem,
+            "ArchiveLoader": ArchiveLoader,
+        })
+
+    g = globals()
+    for sym_name, sym_val in _INSTALOADER_CACHE.items():
+        if sym_name not in g:
+            g[sym_name] = sym_val
+    _INSTALOADER_LOADED = True
+
+
+def __getattr__(name):
+    if name in _LAZY_INSTALOADER_NAMES:
+        _ensure_instaloader()
+        return _INSTALOADER_CACHE[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 ALL_SECTIONS = ("profile", "posts", "reels", "stories", "highlights", "tagged", "igtv", "saved")
 PUBLIC_DEFAULT_SECTIONS = ("profile", "posts", "reels")
@@ -33,6 +180,7 @@ PROFILE_SUBPATHS = frozenset({"reels", "tagged", "channel", "feed", "saved"})
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 VIDEO_EXTENSIONS = frozenset({".mp4", ".mov"})
 MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+TEMP_SUFFIXES = (".temp", ".part", ".ytdl")
 SUPPORTED_BROWSERS = ("firefox", "chrome", "edge", "brave")
 
 SECTION_DIRS = {
@@ -104,110 +252,11 @@ def best_image(media):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered_query), parts.fragment))
 
 
-class PacedRateController(RateController):
-    """RateController with optional jittered minimum delay between Instagram queries."""
-
-    def __init__(self, context, min_delay=0.0):
-        super().__init__(context)
-        self._min_delay = max(0.0, float(min_delay))
-        self._last_query_monotonic = 0.0
-
-    def wait_before_query(self, query_type):
-        super().wait_before_query(query_type)
-        if self._min_delay > 0.0 and self._last_query_monotonic > 0.0:
-            target_gap = self._min_delay * random.uniform(0.85, 1.15)
-            elapsed = time.monotonic() - self._last_query_monotonic
-            if elapsed < target_gap:
-                self.sleep(target_gap - elapsed)
-        self._last_query_monotonic = time.monotonic()
-
-
-class QualityMedia:
-    @cached_property
-    def mobile_media(self):
-        if not (self._context.iphone_support and self._context.is_logged_in):
-            return None
-        try:
-            return self._iphone_struct or None
-        except (InstaloaderException, KeyError, IndexError):
-            self._context.error(
-                f"Mobile variants unavailable for media {self.mediaid}. Using web media.",
-                repeat_at_end=False,
-            )
-            return None
-
-    @contextmanager
-    def available_sources(self):
-        enabled = self._context.iphone_support
-        self._context.iphone_support = self.mobile_media is not None
-        try:
-            yield
-        finally:
-            self._context.iphone_support = enabled
-
-    @property
-    def url(self):
-        with self.available_sources():
-            return best_image(self.mobile_media or {}) or super().url
-
-    @property
-    def video_url(self):
-        if not self.is_video:
-            return None
-        with self.available_sources():
-            return best_variant((self.mobile_media or {}).get("video_versions")) or super().video_url
-
-
-class QualityPost(QualityMedia, Post):
-    def get_sidecar_nodes(self, start=0, end=-1):
-        with self.available_sources():
-            nodes = list(super().get_sidecar_nodes(start, end))
-        media = (self.mobile_media or {}).get("carousel_media") or ()
-        first = self.mediacount - 1 if start < 0 else start
-        for index, node in enumerate(nodes, start=first):
-            if index < len(media):
-                image = best_image(media[index])
-                video = best_variant(media[index].get("video_versions")) if node.is_video else None
-                node = node._replace(display_url=image or node.display_url, video_url=video or node.video_url)
-            yield node
-
-
-class QualityStoryItem(QualityMedia, StoryItem):
-    pass
-
-
 def as_media_type(item, media_type):
     # Preserve Instaloader's fetched metadata when selecting mobile variants.
     upgraded = media_type(item._context, item._node, item._owner_profile)
     vars(upgraded).update(vars(item))
     return upgraded
-
-
-class ArchiveLoader(Instaloader):
-    def download_post(self, post, target):
-        return super().download_post(as_media_type(post, QualityPost), target)
-
-    def download_storyitem(self, item, target):
-        return super().download_storyitem(as_media_type(item, QualityStoryItem), target)
-
-    def save_metadata_json(self, filename, structure):
-        # Keep metadata readable by Instaloader's standard JSON loader.
-        if isinstance(structure, QualityPost):
-            structure = as_media_type(structure, Post)
-        elif isinstance(structure, QualityStoryItem):
-            structure = as_media_type(structure, StoryItem)
-        super().save_metadata_json(filename, structure)
-
-    def posts_download_loop(self, posts, target, *args, **kwargs):
-        fast_update = kwargs.get("fast_update", args[0] if args else False)
-        max_count = kwargs.get("max_count")
-        takewhile = kwargs.get("takewhile")
-        super().posts_download_loop(posts, target, *args, **kwargs)
-        if isinstance(posts, NodeIterator) and not fast_update and max_count is None and takewhile is None:
-            # A repeated or empty response can stop Instaloader mid-pagination.
-            page = posts.freeze().remaining_data or {}
-            if page.get("page_info", {}).get("has_next_page"):
-                raise InstaloaderException(f"Incomplete pagination for {target}. Rerun to retry.")
 
 
 def parse_handle(value):
@@ -305,6 +354,7 @@ def parse_sections(value):
 
 
 def resolve_sections(args, is_own_account=False):
+    _ensure_instaloader()
     is_auth = bool(getattr(args, "login", None))
     include = getattr(args, "include", None)
     exclude = set(getattr(args, "exclude", None) or ())
@@ -338,11 +388,24 @@ def load_targets_from_file(path):
 
 
 def load_cookies_from_netscape(path):
+    _ensure_instaloader()
     jar = MozillaCookieJar(str(path))
     try:
         jar.load(ignore_discard=True, ignore_expires=True)
-    except Exception as error:
-        raise InstaloaderException(f"Failed to read cookies file {path}: {error}") from None
+    except LoadError:
+        raise InstaloaderException(
+            f"Failed to parse Netscape cookies file {path}: invalid Netscape cookie format "
+            "(details redacted to protect credentials)."
+        ) from None
+    except OSError as error:
+        raise InstaloaderException(
+            f"Failed to read cookies file {path}: {error.strerror or type(error).__name__}"
+        ) from None
+    except Exception:
+        raise InstaloaderException(
+            f"Failed to parse Netscape cookies file {path}: invalid Netscape cookie format "
+            "(details redacted to protect credentials)."
+        ) from None
     cookies = {c.name: c.value for c in jar if "instagram.com" in (c.domain or "").lower()}
     if not cookies:
         raise InstaloaderException(f"No instagram.com cookies found in {path}.")
@@ -365,6 +428,7 @@ def _find_firefox_cookie_dbs():
 
 
 def load_cookies_from_firefox(db_path=None):
+    _ensure_instaloader()
     candidates = [Path(db_path)] if db_path else _find_firefox_cookie_dbs()
     for candidate in candidates:
         if not candidate.is_file():
@@ -390,6 +454,7 @@ def load_cookies_from_firefox(db_path=None):
 
 
 def load_cookies_from_browser(browser):
+    _ensure_instaloader()
     browser = browser.lower()
     if browser not in SUPPORTED_BROWSERS:
         raise InstaloaderException(f"Unsupported browser '{browser}'. Choose from: {', '.join(SUPPORTED_BROWSERS)}.")
@@ -412,22 +477,85 @@ def load_cookies_from_browser(browser):
     return cookies
 
 
+def zip_path_for(folder):
+    """Build sibling .zip path without stripping dots from dotted usernames."""
+    folder = Path(folder)
+    return folder.parent / f"{folder.name}.zip"
+
+
+def _iter_files_scandir(root, *, sorted_walk=False, reject_symlinks=False, on_error=None):
+    """Yield (Path, stat_result) recursively using os.scandir without extra stat calls."""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return
+
+    def _walk(current_dir):
+        try:
+            with os.scandir(current_dir) as it:
+                entries = list(it)
+        except OSError as exc:
+            if on_error is not None:
+                on_error(Path(current_dir), exc)
+            return
+        if sorted_walk:
+            entries.sort(key=lambda e: e.name)
+        for entry in entries:
+            if reject_symlinks and entry.is_symlink():
+                raise OSError(f"Unexpected symbolic link in media folder: {Path(entry.path)}")
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                if on_error is not None:
+                    on_error(Path(entry.path), exc)
+                continue
+            if is_dir:
+                yield from _walk(entry.path)
+            else:
+                try:
+                    is_file = entry.is_file(follow_symlinks=False)
+                    if not is_file:
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError as exc:
+                    if on_error is not None:
+                        on_error(Path(entry.path), exc)
+                    continue
+                yield Path(entry.path), st
+
+    yield from _walk(root_path)
+
+
+def _is_preview_image(path, match=None):
+    """Return True for video preview/thumbnail JPEGs tagged with a trailing 'p' before extension."""
+    if path.suffix.lower() not in IMAGE_EXTENSIONS:
+        return False
+    m = match if match is not None else ITEM_FILE_RE.match(path.name)
+    if not m:
+        return False
+    return (m.group("rest") or "").lower().startswith("p.")
+
+
 def collect_existing_media_ids(*directories):
-    """Collect all archived numeric media IDs from both raw and organized directories."""
+    """Collect archived numeric media IDs backed by non-empty media files."""
     ids = set()
     for directory in directories:
         path = Path(directory)
         if not path.is_dir():
             continue
-        for entry in path.rglob("*"):
-            if entry.is_dir():
-                m_dir = CAROUSEL_DIR_RE.match(entry.name)
-                if m_dir:
+        for entry, st in _iter_files_scandir(path):
+            if entry.name.endswith(TEMP_SUFFIXES) or st.st_size <= 0:
+                continue
+            if entry.suffix.lower() not in MEDIA_EXTENSIONS:
+                continue
+            m_file = ITEM_FILE_RE.match(entry.name)
+            if m_file:
+                if _is_preview_image(entry, m_file):
+                    continue
+                ids.add(int(m_file.group("mediaid")))
+            elif entry.parent != path:
+                m_dir = CAROUSEL_DIR_RE.match(entry.parent.name)
+                if m_dir and not entry.stem.lower().endswith("p"):
                     ids.add(int(m_dir.group("mediaid")))
-            elif entry.is_file() and not entry.name.endswith(".temp"):
-                m_file = ITEM_FILE_RE.match(entry.name)
-                if m_file:
-                    ids.add(int(m_file.group("mediaid")))
     return ids
 
 
@@ -546,7 +674,7 @@ def _organize_media_section(raw_dir, dest_dir, allow_carousels=True):
                 ext = item.suffix.lower()
                 if slide is not None and ext in MEDIA_EXTENSIONS:
                     slide_num = int(slide)
-                    if ext in IMAGE_EXTENSIONS and slide_num in slide_videos:
+                    if _is_preview_image(item, match) or (ext in IMAGE_EXTENSIONS and slide_num in slide_videos):
                         _move_file(item, dest_dir / "thumbnails" / f"{date_prefix}_{mediaid}_{slide_num:02d}{ext}")
                     else:
                         _move_file(item, carousel_dir / f"{slide_num:02d}{ext}")
@@ -562,9 +690,11 @@ def _organize_media_section(raw_dir, dest_dir, allow_carousels=True):
                 else:
                     _move_file(item, dest_dir / "metadata" / item.name)
         else:
-            for item, _ in sorted(entries, key=lambda pair: pair[0].name):
+            for item, match in sorted(entries, key=lambda pair: pair[0].name):
                 ext = item.suffix.lower()
-                if ext in IMAGE_EXTENSIONS:
+                if _is_preview_image(item, match):
+                    _move_file(item, dest_dir / "thumbnails" / item.name)
+                elif ext in IMAGE_EXTENSIONS:
                     _move_file(item, dest_dir / "photos" / item.name)
                 else:
                     _move_file(item, dest_dir / "metadata" / item.name)
@@ -639,9 +769,10 @@ def _organize_highlights_section(folder):
         pass
 
 
-def write_index_markdown(folder, profile_obj=None):
+def write_index_markdown(folder, profile_obj=None, stats=None):
     """Write a tidy INDEX.md catalog inside the archive folder."""
-    stats = summarize_folder(folder)
+    if stats is None:
+        stats = summarize_folder(folder)
     meta = _read_profile_metadata(folder)
     username = getattr(profile_obj, "username", None) or meta.get("username") or folder.name
     userid = getattr(profile_obj, "userid", None) or meta.get("id") or meta.get("pk") or ""
@@ -673,7 +804,7 @@ def write_index_markdown(folder, profile_obj=None):
     (folder / "INDEX.md").write_text("\n".join(lines), encoding="utf-8")
 
 
-def organize_archive(folder, profile_obj=None):
+def organize_archive(folder, profile_obj=None, write_index=True):
     """Organize an archive folder into numbered, categorized, chronologically ordered directories."""
     folder = Path(folder)
     if not folder.is_dir():
@@ -686,23 +817,25 @@ def organize_archive(folder, profile_obj=None):
     _organize_media_section(folder / "tagged", folder / SECTION_DIRS["tagged"], allow_carousels=True)
     _organize_media_section(folder / "igtv", folder / SECTION_DIRS["igtv"], allow_carousels=False)
     _organize_media_section(folder / "saved", folder / SECTION_DIRS["saved"], allow_carousels=True)
-    write_index_markdown(folder, profile_obj=profile_obj)
+    if write_index:
+        write_index_markdown(folder, profile_obj=profile_obj)
     return folder
 
 
 def summarize_folder(folder):
+    folder = Path(folder)
     sections = {}
     total_files = 0
     total_media = 0
     total_bytes = 0
     if not folder.is_dir():
         return {"total_files": 0, "total_media": 0, "total_bytes": 0, "sections": {}}
-    for path in folder.rglob("*"):
-        if not path.is_file() or path.name.endswith(".temp"):
+    for path, st in _iter_files_scandir(folder):
+        if path.name.endswith(TEMP_SUFFIXES):
             continue
         rel = path.relative_to(folder)
         section = rel.parts[0] if len(rel.parts) > 1 else "root"
-        size = path.stat().st_size
+        size = st.st_size
         bucket = sections.setdefault(section, {"files": 0, "media_files": 0, "bytes": 0})
         bucket["files"] += 1
         total_files += 1
@@ -719,51 +852,143 @@ def summarize_folder(folder):
     }
 
 
+def _is_junction(path):
+    fn = getattr(os.path, "isjunction", None)
+    if callable(fn):
+        try:
+            return bool(fn(path))
+        except OSError:
+            return False
+    return False
+
+
+def _has_non_symlink_dir(path):
+    return path.is_dir() and not path.is_symlink() and not _is_junction(path)
+
+
+def _has_instagram_archive_artifact(entry):
+    if (entry / "profile" / "profile_info.txt").is_file() or (entry / "00_profile" / "profile_info.txt").is_file():
+        return True
+    for candidate_dir in (entry, entry / "profile", entry / "posts", entry / "reels"):
+        if not _has_non_symlink_dir(candidate_dir):
+            continue
+        try:
+            with os.scandir(candidate_dir) as it:
+                for sub in it:
+                    name = sub.name
+                    if name.endswith(".json.xz") or "_profile_pic." in name or ITEM_FILE_RE.match(name):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 def _find_archive_folders(root):
     folders = []
+    numbered_dirs = tuple(dict.fromkeys([*SECTION_DIRS.values(), "08_reposts"]))
     for entry in sorted(root.iterdir()):
-        if not entry.is_dir():
+        if not _has_non_symlink_dir(entry):
             continue
-        if (
+        index_file = entry / "INDEX.md"
+        has_reelvault_index = False
+        if index_file.is_file() and not index_file.is_symlink():
+            try:
+                with open(index_file, "r", encoding="utf-8", errors="ignore") as fh:
+                    first_line = fh.read(128)
+                has_reelvault_index = first_line.lstrip("\ufeff").startswith("# Instagram Archive:")
+            except OSError:
+                has_reelvault_index = False
+
+        has_numbered_section = any(_has_non_symlink_dir(entry / sec_dir) for sec_dir in numbered_dirs)
+        has_sibling_artifact = any(
+            (root / f"{entry.name}{suffix}").is_file()
+            for suffix in (".reelvault.sqlite3", ".reelvault.state.json", ".manifest.json")
+        )
+        has_legacy_marker = (
             entry.name.startswith("instagram-")
-            or (entry / "INDEX.md").is_file()
-            or (entry / SECTION_DIRS["profile"]).is_dir()
-            or (entry / SECTION_DIRS["posts"]).is_dir()
-            or (entry / "profile").is_dir()
-            or (entry / "posts").is_dir()
+            or _has_non_symlink_dir(entry / "profile")
+            or _has_non_symlink_dir(entry / "posts")
+        )
+        if has_reelvault_index or has_numbered_section or has_sibling_artifact or (
+            has_legacy_marker and _has_instagram_archive_artifact(entry)
         ):
             folders.append(entry)
     return folders
 
 
+def _is_corrupt_json_xz(item):
+    rel, path = item
+    try:
+        with lzma.open(path, "rt", encoding="utf-8") as handle:
+            json.load(handle)
+        return None
+    except Exception:
+        return rel
+
+
 def audit_archive_folder(folder, verify_json=True):
     folder = Path(folder)
-    stats = summarize_folder(folder)
-    meta = _read_profile_metadata(folder)
-    username = meta.get("username")
+    sections = {}
+    total_files = 0
+    total_media = 0
+    total_bytes = 0
     zero_byte_files = []
     temp_files = []
     corrupt_json_files = []
+    unreadable_paths = []
+    json_xz_items = []
     latest_mtime = 0.0
-    for path in folder.rglob("*"):
-        if not path.is_file():
+
+    def _on_scan_error(err_path, exc):
+        try:
+            rel_err = str(err_path.relative_to(folder))
+        except ValueError:
+            rel_err = str(err_path)
+        unreadable_paths.append(f"{rel_err}: {exc.strerror or type(exc).__name__}")
+
+    for path, st in _iter_files_scandir(folder, on_error=_on_scan_error):
+        latest_mtime = max(latest_mtime, st.st_mtime)
+        rel_path = path.relative_to(folder)
+        rel = str(rel_path)
+        if path.name.endswith(TEMP_SUFFIXES):
+            if path.name.endswith(".temp"):
+                temp_files.append(rel)
             continue
-        stat = path.stat()
-        latest_mtime = max(latest_mtime, stat.st_mtime)
-        rel = str(path.relative_to(folder))
-        if path.name.endswith(".temp"):
-            temp_files.append(rel)
-            continue
-        if stat.st_size == 0:
+
+        section = rel_path.parts[0] if len(rel_path.parts) > 1 else "root"
+        size = st.st_size
+        bucket = sections.setdefault(section, {"files": 0, "media_files": 0, "bytes": 0})
+        bucket["files"] += 1
+        total_files += 1
+        if path.suffix.lower() in MEDIA_EXTENSIONS:
+            bucket["media_files"] += 1
+            total_media += 1
+        bucket["bytes"] += size
+        total_bytes += size
+
+        if size == 0:
             zero_byte_files.append(rel)
             continue
         if verify_json and path.name.endswith(".json.xz"):
-            try:
-                with lzma.open(path, "rt", encoding="utf-8") as handle:
-                    json.load(handle)
-            except Exception:
-                corrupt_json_files.append(rel)
-    zip_path = folder.with_suffix(".zip")
+            json_xz_items.append((rel, path))
+
+    if verify_json and json_xz_items:
+        if len(json_xz_items) >= 8:
+            workers = min(4, os.cpu_count() or 2)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                corrupt_json_files = sorted(res for res in pool.map(_is_corrupt_json_xz, json_xz_items) if res is not None)
+        else:
+            corrupt_json_files = sorted(res for res in map(_is_corrupt_json_xz, json_xz_items) if res is not None)
+
+    stats = {
+        "total_files": total_files,
+        "total_media": total_media,
+        "total_bytes": total_bytes,
+        "sections": sections,
+    }
+    meta = _read_profile_metadata(folder)
+    username = meta.get("username")
+    zip_path = zip_path_for(folder)
     manifest_path = folder.parent / f"{folder.name}.manifest.json"
     return {
         "folder": folder.name,
@@ -776,7 +1001,8 @@ def audit_archive_folder(folder, verify_json=True):
         "zero_byte_files": zero_byte_files,
         "temp_files": temp_files,
         "corrupt_json_files": corrupt_json_files,
-        "healthy": not zero_byte_files and not corrupt_json_files,
+        "unreadable_paths": unreadable_paths,
+        "healthy": not zero_byte_files and not corrupt_json_files and not unreadable_paths,
     }
 
 
@@ -795,8 +1021,10 @@ def run_audit(output_dir, clean_temp=False):
         report = audit_archive_folder(folder)
         if clean_temp and report["temp_files"]:
             for rel in report["temp_files"]:
-                (folder / rel).unlink(missing_ok=True)
-                cleaned += 1
+                cand = folder / rel
+                if not cand.is_symlink():
+                    cand.unlink(missing_ok=True)
+                    cleaned += 1
             report["temp_files"] = []
         stats = report["stats"]
         label = f"@{report['username']}" if report["username"] else report["folder"]
@@ -814,6 +1042,8 @@ def run_audit(output_dir, clean_temp=False):
             flags.append(f"{len(report['zero_byte_files'])} 0-byte")
         if report["corrupt_json_files"]:
             flags.append(f"{len(report['corrupt_json_files'])} corrupt-json")
+        if report.get("unreadable_paths"):
+            flags.append(f"{len(report['unreadable_paths'])} unreadable")
         status = "OK" if report["healthy"] else "ISSUES"
         if not report["healthy"]:
             unhealthy += 1
@@ -846,35 +1076,65 @@ def run_organize_existing(output_dir):
 
 def write_manifest(folder, payload):
     manifest_path = folder.parent / f"{folder.name}.manifest.json"
-    with NamedTemporaryFile("w", dir=folder.parent, suffix=".manifest.part", encoding="utf-8", delete=False) as file:
-        temporary = Path(file.name)
-        json.dump(payload, file, indent=2, sort_keys=True)
-        file.write("\n")
+    temporary = None
     try:
+        with NamedTemporaryFile("w", dir=folder.parent, suffix=".manifest.part", encoding="utf-8", delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(payload, file, indent=2, sort_keys=True)
+            file.write("\n")
+            file.flush()
         os.replace(temporary, manifest_path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return manifest_path
 
 
-def write_archive(folder):
-    destination = folder.with_suffix(".zip")
-    with NamedTemporaryFile(dir=folder.parent, suffix=".zip.part", delete=False) as file:
-        temporary = Path(file.name)
+def write_archive(folder, progress_cb=None):
+    folder = Path(folder)
+    destination = zip_path_for(folder)
+    files_to_pack = []
+    total_bytes = 0
+
+    def _raise_scan_error(_path, err):
+        raise err
+
+    for path, st in _iter_files_scandir(folder, sorted_walk=True, reject_symlinks=True, on_error=_raise_scan_error):
+        if not path.name.endswith(TEMP_SUFFIXES):
+            arcname = path.relative_to(folder.parent).as_posix()
+            files_to_pack.append((path, arcname, st.st_size))
+            total_bytes += st.st_size
+
+    temporary = None
     try:
+        with NamedTemporaryFile(dir=folder.parent, suffix=".zip.part", delete=False) as file:
+            temporary = Path(file.name)
+        bytes_done = 0
+        chunk_size = 1048576  # 1 MiB streaming buffer
         with ZipFile(temporary, "w", compression=ZIP_STORED, allowZip64=True) as archive:
-            for path in sorted(folder.rglob("*")):
-                if path.is_symlink():
-                    raise OSError(f"Unexpected symbolic link in media folder: {path}")
-                if path.is_file() and not path.name.endswith(".temp"):
-                    archive.write(path, path.relative_to(folder.parent))
+            for path, arcname, size in files_to_pack:
+                zinfo = ZipInfo.from_file(path, arcname)
+                zinfo.compress_type = ZIP_STORED
+                with open(path, "rb", buffering=chunk_size) as src, archive.open(zinfo, "w") as dst:
+                    while True:
+                        chunk = src.read(chunk_size)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        if progress_cb is not None:
+                            bytes_done += len(chunk)
+                            progress_cb(path.name, len(chunk), bytes_done, total_bytes)
+                if progress_cb is not None and size == 0:
+                    progress_cb(path.name, 0, bytes_done, total_bytes)
         os.replace(temporary, destination)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     return destination
 
 
 def authenticate_loader(loader, args):
+    _ensure_instaloader()
     cookies_file = getattr(args, "cookies_file", None)
     cookies_browser = getattr(args, "cookies_from_browser", None)
     sessionfile = getattr(args, "sessionfile", None)
@@ -923,6 +1183,7 @@ def authenticate_loader(loader, args):
 
 
 def _make_loader(args):
+    _ensure_instaloader()
     delay = float(getattr(args, "delay", 0.0) or 0.0)
     kwargs = {
         "filename_pattern": "{date_utc}_{mediaid}",
@@ -973,8 +1234,9 @@ def _resolve_profile_folder(output_root, profile, mode, flat_layout=False):
     return tidy_folder
 
 
-def _archive_single_media(loader, target, args):
-    post = Post.from_shortcode(loader.context, target.shortcode)
+def _archive_single_media(loader, target, args, post_obj=None):
+    _ensure_instaloader()
+    post = post_obj if post_obj is not None else Post.from_shortcode(loader.context, target.shortcode)
     if getattr(args, "dry_run", False):
         kind = "video" if post.is_video else "photo/carousel"
         print(f"[DRY RUN] {target.kind} {post.shortcode} (mediaid={post.mediaid}, type={kind}, date={post.date_utc})")
@@ -994,9 +1256,11 @@ def _archive_single_media(loader, target, args):
         raise InstaloaderException(f"Download reported errors. Files retained in {folder}. Rerun to retry.")
     if not getattr(args, "flat", False):
         _organize_media_section(folder / target.kind, folder / f"01_{target.kind}", allow_carousels=True)
-        write_index_markdown(folder)
+        stats = summarize_folder(folder)
+        write_index_markdown(folder, stats=stats)
+    else:
+        stats = summarize_folder(folder)
     destination = folder if getattr(args, "no_zip", False) else write_archive(folder)
-    stats = summarize_folder(folder)
     elapsed = time.monotonic() - t0
     print(
         f"Summary [{post.shortcode}]: {stats['total_media']} media ({format_bytes(stats['total_bytes'])}) in {elapsed:.1f}s",
@@ -1019,6 +1283,7 @@ def _archive_single_media(loader, target, args):
 
 
 def _archive_profile(loader, target, args):
+    _ensure_instaloader()
     fast_update = bool(getattr(args, "fast_update", False))
     dedupe_reels = bool(getattr(args, "dedupe_reels", False))
     allow_private = bool(getattr(args, "allow_private", False))
@@ -1214,6 +1479,7 @@ def _clear_stored_errors(loader):
 
 
 def _run_with_retries(func, retries, retry_wait, label, on_retry=None):
+    _ensure_instaloader()
     attempts = max(1, int(retries) + 1)
     for attempt in range(1, attempts + 1):
         try:
@@ -1233,6 +1499,7 @@ def _run_with_retries(func, retries, retry_wait, label, on_retry=None):
 
 
 def download(args):
+    _ensure_instaloader()
     targets = getattr(args, "targets", None)
     if not targets:
         targets = [args.profile]
@@ -1392,7 +1659,12 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("Interrupted. Rerun to reuse downloaded files.", file=sys.stderr)
         return 130
-    except (AbortDownloadException, InstaloaderException, OSError, ValueError, KeyError) as error:
+    except Exception as error:
+        is_known = isinstance(error, (OSError, ValueError, KeyError)) or (
+            _INSTALOADER_LOADED and isinstance(error, (AbortDownloadException, InstaloaderException))
+        )
+        if not is_known:
+            raise
         print(f"Archive failed: {error}", file=sys.stderr)
         return 1
     if args.dry_run:
