@@ -1,24 +1,30 @@
 # ReelVault
 
-One command to archive Instagram profiles, Reels, posts, active stories, highlights, and reposts — combining **gallery-dl**, **yt-dlp**, bundled **FFmpeg**, and **Instaloader** with resumable SQLite state and a clean terminal UI.
+A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a persistent vault-themed terminal UI, interactive Windows/Unix drive & folder browser, effortless `cookies.txt` & Firefox cookie setup, live contextual progress bars (`"We have X% of 100% remaining"`), pure-Go SQLite resume state, and streaming ZIP archives.
 
-> **Python 3.11+** · **Windows / macOS / Linux** · **Zero-setup FFmpeg DASH muxing**
-
-## Why ReelVault?
-
-- **Automatic multi-engine routing (`--engine auto`):** Uses `gallery-dl` for fast bulk sections (`profile`, `posts`, `reels`, `stories`, `highlights`, `reposts`, `tagged`) and `Instaloader` for `igtv`, `saved`, single post/Reel URLs, and full fallback (`--engine instaloader`).
-- **DASH video + audio merging out of the box:** Bundles `imageio-ffmpeg` + `yt-dlp` so high-bitrate video + audio streams merge cleanly without manual FFmpeg installation.
-- **Uncluttered terminal UI & live progress bars:** Replaces raw path dumps with a structured Rich profile card, transient scan spinner, dual-row download progress bar (overall sections + active file bytes/speed/ETA), byte-accurate ZIP progress, and clean audit/organize tables — with automatic plain-text fallback for pipes and CI.
-- **Resumable & self-healing:** Maintains sibling SQLite + atomic cursor state alongside your folder, reconciles missing or 0-byte files (including incomplete carousels) before resuming, and preserves `.part`/`.ytdl` partials on `Ctrl+C` without writing partial ZIPs.
-- **Interactive lookup first:** Inspects profile details and paginated counts *before* prompting for a destination directory.
+> **Single Binary (`CGO_ENABLED=0`, ~13.8 MB)** · **Windows / macOS / Linux** · **Zero Python/pip dependencies required**
 
 ---
 
-## Installation
+## Highlights
 
-### One-line installer (recommended)
+- **Persistent Vault ASCII TUI:** Launches into a forged-vault ASCII command center powered by **Charm Bubble Tea v2** & **Lipgloss v2**. Navigating menus, cancelling previews, or finishing archives always returns to the Vault — **only `Ctrl+C` exits** (and during an active download, `Ctrl+C` waits for SQLite to close and `.part` files to flush cleanly before exiting; a second `Ctrl+C` force-exits).
+- **Contextual Progress Bar:** Shows live dual-row progress including **`We have X% of 100% remaining (Y% complete)`**, active file bytes/speed/ETA, downloaded/skipped/failed counts, elapsed time, and native terminal taskbar progress (`tea.ProgressBar`).
+- **Interactive Drive & Folder Browser:** Lists all local drives with free disk space (`C:\`, `D:\`, `V:\`, etc. on Windows; `/` & home on macOS/Linux). Browse folders, jump up/back, create new subfolders inline (`n`), or paste any path directly (`p`).
+- **Easy Cookies Vault (Authorized Sessions):** Attach a Netscape `cookies.txt` file via the interactive file picker or 1-click **Firefox** import (`cookies.sqlite` copied to a temporary directory and deleted immediately). Cookie **values are never logged, printed, or modified**.
+- **Full Profile & Media Archiving:** Pure-Go HTTP/2 client supporting profiles (`00_profile`), posts & multi-slide carousels (`01_posts`), Reels (`02_reels`), active stories (`03_stories`), highlights with covers & titles (`04_highlights`), tagged posts (`05_tagged`), IGTV (`06_igtv`), saved posts (`07_saved`), reposts (`08_reposts`), and single post/Reel/TV URLs.
+- **Resumable & Race-Free:**
+  - Pure-Go embedded SQLite (`modernc.org/sqlite`, WAL mode, compatible with existing `.reelvault.sqlite3` `archive` tables) + atomic `state.json` cursors.
+  - Exact 64-bit Instagram `pk`/media ID preservation (`json.Number` decoding).
+  - HTTP `Range` `.part` resume with `sync.Pool` 64 KB buffers, streaming SHA-256 checksums, and byte verification.
+  - Streaming `ZIP_STORED` Zip64 writer (atomic `.zip.part` → `.zip`, never overwrites a clean previous ZIP on error or cancel).
+  - Zero-bypass safety: stops cleanly on `login_required`, `challenge`/`checkpoint`, `private`, `not_found`, and bounded retries only for `transient` & `429`.
 
-Automatically prefers **`uv`**, falls back to **`pipx`**, or creates an isolated `~/.reelvault/.venv` with a `reelvault` command wrapper — then runs `reelvault --doctor`.
+---
+
+## Install & Self-Update
+
+### One-Line Install (SHA-256 Verified GitHub Releases)
 
 **Windows (PowerShell):**
 
@@ -26,69 +32,37 @@ Automatically prefers **`uv`**, falls back to **`pipx`**, or creates an isolated
 irm https://raw.githubusercontent.com/Taki7980/reelvault/main/install.ps1 | iex
 ```
 
-**macOS & Linux:**
+**macOS / Linux:**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Taki7980/reelvault/main/install.sh | sh
 ```
 
-To include optional Chromium cookie extraction (`browser-cookie3` for Chrome/Edge/Brave; Firefox works out of the box):
+The installer places `reelvault` in `~/.local/bin` (or upgrades the copy already on your `PATH`) and verifies the binary against the release `SHA256SUMS`.
 
-```powershell
-# Windows PowerShell:
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Taki7980/reelvault/main/install.ps1))) -WithBrowserCookies
+### Updating Later
+
+Just run:
+
+```bash
+reelvault update          # Download, verify SHA-256, and replace in place
+reelvault update --check  # Check if a newer release is available without installing
+reelvault update --force  # Reinstall the latest release
+reelvault version         # Print the installed version
 ```
 
-```sh
+Every push to `main` that passes CI automatically publishes a new GitHub Release via `.github/workflows/release.yml` (cross-compiled static binaries + `SHA256SUMS`), so `reelvault update` always pulls the latest version — matching the `ai-workflow update` workflow.
+
+### Build from Source
+
+Requires Go 1.24+ (tested on Go 1.27.4):
+
+```bash
+# Single zero-CGO static binary (Windows):
+CGO_ENABLED=0 go build -ldflags="-s -w" -o reelvault.exe ./cmd/reelvault
+
 # macOS / Linux:
-curl -fsSL https://raw.githubusercontent.com/Taki7980/reelvault/main/install.sh | sh -s -- --with-browser-cookies
-```
-
-### Using `uv` or `uvx` (zero-install instant run)
-
-```bash
-# Run immediately without installing globally:
-uvx --from git+https://github.com/Taki7980/reelvault.git reelvault --dry-run @example_creator
-
-# Or install persistently to PATH:
-uv tool install git+https://github.com/Taki7980/reelvault.git
-```
-
-### Alternative: `pipx` or local clone
-
-```bash
-# With pipx:
-pipx install git+https://github.com/Taki7980/reelvault.git
-
-# Or from a local checkout:
-git clone https://github.com/Taki7980/reelvault.git
-cd reelvault
-pip install .
-```
-
-### Verify your installation
-
-```bash
-reelvault --doctor
-```
-
----
-
-## Terminal UI Preview
-
-```text
-╭─ @example_creator ✓ (Example Creator) ────────────────────────────────╮
-│ ID: 123456789  •  Public  •  Followers: 142,800  •  Following: 318    │
-│                                                                       │
-│ Instagram reported       284  exact                                   │
-│ Posts (grid)              36+ partial (quick preview limit 36)        │
-│ Reels tab                 36+ partial (quick preview limit 36)        │
-│ Videos (incl. carousel)   29+ partial (incl. 4 carousel video(s))     │
-│                                                                       │
-│ Sections: profile • posts • reels                                     │
-╰───────────────────────────────────────────────────────────────────────╯
-⠋ Overall  02_reels    ━━━━━━━━━━━━━━━━━━━━━━━╸━━━━━━━━━━  2/3 sec  ↓ 44  ↷ 12  00:18
-⠋ 02_reels  2026-04-12_…3812.mp4 ━━━━━━━━━━━━━╸━━━━━━━━━━  4.2/7.8 MB  3.6 MB/s  ETA 00:01
+CGO_ENABLED=0 go build -ldflags="-s -w" -o reelvault ./cmd/reelvault
 ```
 
 ---
@@ -96,40 +70,34 @@ reelvault --doctor
 ## Quick Start
 
 ```bash
-# Interactive guided mode (target lookup & preview counts first, then destination)
+# Launch the persistent interactive Vault TUI (stays open until Ctrl+C):
 reelvault
 
-# Non-destructive lookup & count inspection (quick preview caps at 36 items/tab)
+# Non-interactive lookup & preview (plain text or JSON):
 reelvault --dry-run @example_creator
+reelvault --dry-run --full-preview --json @example_creator
 
-# Full paginated preview across every page
-reelvault --dry-run --full-preview @example_creator
+# Archive a public profile (posts, reels, profile pic/info + sibling .zip):
+reelvault https://www.instagram.com/example_creator/ --output "D:\Archives"
 
-# Archive a public profile into ./archives/<username>/ + sibling <username>.zip
-reelvault https://www.instagram.com/example_creator/ --output ./archives
+# Authenticated run with Netscape cookies.txt (stories, highlights, reposts, etc.):
+reelvault @example_creator --cookies-file "D:\cookies.txt" --include all --output "D:\Archives" --manifest
 
-# Keep folder only (skip .zip) and write a .manifest.json summary
-reelvault @example_creator --output ./archives --no-zip --manifest
+# One-click Firefox session import:
+reelvault @example_creator --cookies-from-browser firefox --output "D:\Archives"
 
-# Authenticated run including tagged posts (excluded by default)
-reelvault @example_creator --cookies-from-browser firefox --include profile,posts,reels,stories,highlights,reposts,tagged --output ./archives
+# Single post, Reel, or TV link:
+reelvault https://www.instagram.com/reel/SHORTCODE/ --output "D:\Archives"
 
-# Archive a single post, Reel, or TV link
-reelvault https://www.instagram.com/reel/SHORTCODE/ --output ./archives
+# Batch targets from a file (# comments ignored):
+reelvault --from-file targets.txt --output "D:\Archives"
 
-# Batch targets from a file (one target per line; # comments ignored)
-reelvault --from-file targets.txt --output ./archives
-
-# Diagnostics, audit & repair, and re-organization
+# Diagnostics, audit/repair, folder organization, and self-update:
 reelvault --doctor
-reelvault --audit --clean-temp --output ./archives
-reelvault --organize --output ./archives
-
-# Run the legacy Instaloader-only CLI directly
-reelvault legacy @example_creator --output ./archives
+reelvault --audit --clean-temp --output "D:\Archives"
+reelvault --organize --output "D:\Archives"
+reelvault update
 ```
-
-If `--output` is omitted in non-interactive mode, archives save under `./reelvault-archives`.
 
 ---
 
@@ -137,79 +105,62 @@ If `--output` is omitted in non-interactive mode, archives save under `./reelvau
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--output PATH` | `./reelvault-archives` | Destination folder for archives and ZIP files |
-| `--from-file PATH` | `None` | Batch targets file (one URL/@handle/ID per line) |
-| `--engine {auto,gallery-dl,instaloader}` | `auto` | Download engine routing |
+| `--output PATH` | `reelvault-archives` | Destination folder for archives and ZIP files |
+| `--from-file PATH` | `""` | Batch targets file (validated upfront before network calls) |
 | `--include SECTIONS` | mode default | Comma-separated sections (`profile,posts,reels,stories,highlights,reposts,tagged,igtv,saved,all`) |
-| `--exclude SECTIONS` | `None` | Comma-separated sections to skip |
-| `--since` / `--until` | `None` | Inclusive UTC date bounds (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS`) |
-| `--max-count N` | `None` | Max items per section |
-| `--only-videos` / `--only-photos` | `False` | Keep only video or only photo posts |
-| `--fast-update` | `False` | Stop scanning once archived items are reached |
-| `--dedupe-reels` | `False` | Skip Reels already archived under `posts` |
-| `--no-resume` | `False` | Disable SQLite/cursor resume tracking |
-| `--no-zip` | `False` | Skip creating the sibling `<folder>.zip` archive |
-| `--flat` | `False` | Keep flat layout instead of numbered folders |
-| `--manifest` | `False` | Write `<folder>.manifest.json` run summary |
-| `--dry-run` / `--full-preview` | `False` | Inspect profile/counts without downloading (`--full-preview` scans all pages) |
-| `--cookies-file PATH` | `None` | Netscape `cookies.txt` path (read in memory only) |
-| `--cookies-from-browser NAME` | `None` | Import browser cookies (`firefox`, `chrome`, `edge`, `brave`) |
-| `--login USER` | `None` | Instaloader session username (`--sessionfile`, `--save-session`) |
-| `--no-cookies` | `False` | Ignore `REELVAULT_COOKIES_FILE` and run public-only |
-| `--allow-private` | `False` | Allow archiving followed private accounts when authenticated |
-| `--retries N` / `--retry-wait S` | `2` / `30.0` | Bounded exponential backoff (max 5 retries) for `transient` / `429` |
-| `--delay S` | `0.0` | Minimum query delay override (honors upstream floor) |
-| `--audit` / `--clean-temp` / `--organize` | `False` | Audit, clean leftover temp/partial files, or organize folders |
-| `--doctor` / `--version` | `False` | Run local environment self-checks or print version |
-| `-q, --quiet` / `-v, --verbose` / `--no-color` | `False` | Control terminal verbosity and color output |
+| `--exclude SECTIONS` | `""` | Comma-separated sections to skip |
+| `--since` / `--until` | `""` | Inclusive UTC bounds (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, or `RFC3339`) |
+| `--max-count N` | `0` | Max items per section (`0` = unlimited) |
+| `--only-videos` / `--only-photos` | `false` | Filter to video-only or photo-only items |
+| `--workers N` | `4` | Concurrent CDN download workers (`1..8`) |
+| `--delay S` | `1.5` | Minimum jittered delay between Instagram API requests |
+| `--retries N` / `--retry-wait S` | `2` / `20.0` | Bounded exponential backoff (`0..5`) for `transient` / `429` |
+| `--fast-update` | `false` | Stop scanning once archived non-pinned items are reached |
+| `--dedupe-reels` | `false` | Skip Reels already archived under `posts` |
+| `--no-resume` | `false` | Disable SQLite/cursor resume tracking |
+| `--no-zip` | `false` | Skip creating sibling `<folder>.zip` archive |
+| `--no-thumbnails` / `--no-metadata` | `false` | Skip preview thumbnails or JSON sidecars |
+| `--flat` | `false` | Keep flat layout instead of numbered folders |
+| `--manifest` | `false` | Write `<folder>.manifest.json` (schema v2) |
+| `--cookies-file PATH` | `""` | Netscape `cookies.txt` path (read in memory only) |
+| `--cookies-from-browser firefox` | `""` | Import cookies from local Firefox profile |
+| `--no-cookies` | `false` | Ignore saved/`REELVAULT_COOKIES_FILE` cookies |
+| `--allow-private` | `false` | Allow archiving followed private accounts when authenticated |
+| `--dry-run` / `--full-preview` | `false` | Preview profile/counts without downloading |
+| `--audit` / `--clean-temp` / `--organize` | `false` | Audit health, clean `.part`/`.temp`/`.ytdl`, organize folders |
+| `--doctor` / `--version` | `false` | Zero-network local diagnostics or version |
+| `--no-tui` / `--json` / `--no-color` | `false` | Disable TUI, emit JSON/JSONL, or disable ANSI color |
+| `-q, --quiet` / `-v, --verbose` | `false` | Control terminal verbosity |
 
 ---
 
-## Sections & Organized Layout
-
-- **Public defaults:** `profile, posts, reels`
-- **Authenticated defaults:** `profile, posts, reels, stories, highlights, reposts` (+ `saved` on own account; `reposts` requires `gallery-dl` and is omitted under `--engine instaloader`)
-- **`tagged` is excluded by default** unless requested with `--include tagged` or `--include all`.
+## Archive Layout
 
 ```text
 <output>/<username>/
   INDEX.md
-  00_profile/       # profile picture, profile_info.txt, metadata/
+  00_profile/       # profile pic, profile_info.txt, metadata/
   01_posts/         # photos/, videos/, carousels/<date>_<post_id>/, thumbnails/, metadata/
   02_reels/         # videos/, thumbnails/, metadata/
   03_stories/       # active stories (authenticated)
-  04_highlights/    # <index>_<title>_<id>/ (authenticated)
-  05_tagged/        # explicitly requested via --include
-  06_igtv/          # Instaloader section
-  07_saved/         # own account when requested
-  08_reposts/       # reposts tab (gallery-dl)
+  04_highlights/    # <NN>_<title>_<id>/ (cover, title.txt, photos/, videos/, metadata/)
+  05_tagged/        # tagged posts (authenticated)
+  06_igtv/          # long-form video section
+  07_saved/         # own saved posts (authenticated)
+  08_reposts/       # reposts tab
 ```
 
----
-
-## Reliability & Safe Authentication
-
-- **SQLite + cursor resume:** Stores `<folder>.reelvault.sqlite3` and atomic `<folder>.reelvault.state.json` beside the archive folder. On failures, the resume cursor stays pinned to the earliest failed page and never jumps past missed items.
-- **Pre-run reconciliation:** Verifies existing media (detecting missing, 0-byte, and incomplete carousel slides) and prunes stale SQLite rows automatically before re-fetching.
-- **Ctrl+C safe:** Interrupted runs preserve `.part`/`.ytdl` partials, mark manifests `complete: false`, and never overwrite a clean previous ZIP.
-- **Bounded retries:** Retries only `transient` and `rate_limited` (HTTP `429`) errors. `blocked`, `auth_required`, `private`, `not_found`, and `validation` errors stop immediately without bypass attempts.
-- **Cookie privacy:** `--cookies-file` and `REELVAULT_COOKIES_FILE` load Netscape cookies directly in memory (`cookies-update` disabled). `--cookies-from-browser firefox` briefly copies Firefox's `cookies.sqlite` database (and `-wal`/`-shm` sidecars) into a private temporary directory that is deleted immediately after reading. Secret values are never printed or logged — including in `--doctor`, error messages, and `--verbose`.
+Sibling files beside `<output>/<username>/`: `<username>.reelvault.sqlite3`, `<username>.reelvault.state.json` (cleared on clean completion), `<username>.zip`, and optional `<username>.manifest.json`.
 
 ---
 
-## Troubleshooting & Development
-
-| Symptom | Cause / Fix |
-| --- | --- |
-| `auth_required` or `Reels tab: unknown` | Export a fresh `cookies.txt` (`--cookies-file` or `REELVAULT_COOKIES_FILE`) or use `--cookies-from-browser firefox`. |
-| `private` error | Authenticate as a follower of that account and pass `--allow-private`. |
-| `rate_limited` (`429`) | Pause before retrying, pass `--delay 8` or higher, or narrow scope with `--max-count` / `--since`. |
-| `blocked` / challenge | Resolve the account prompt in your browser; ReelVault never attempts challenge bypasses. |
-| `browser-cookie3` missing on Chrome/Edge/Brave | Reinstall with `-WithBrowserCookies` / `--with-browser-cookies`, or export a `cookies.txt` file. |
-| Leftover `.temp` / `.part` files | Run `reelvault --audit --clean-temp --output ./archives`. |
-
-Run the offline verification suite:
+## Verification
 
 ```bash
-python -m unittest discover -s . -v
+go vet ./...
+go test ./...
+go test -race ./...
+CGO_ENABLED=0 go build -ldflags="-s -w" -o reelvault.exe ./cmd/reelvault
 ```
+
+Optional: if `ffmpeg` is installed on `PATH`, `--doctor` detects it automatically for DASH muxing workflows; otherwise ReelVault uses Instagram's progressive MP4 streams with zero external dependencies.

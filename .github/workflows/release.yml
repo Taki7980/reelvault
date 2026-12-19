@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  # Every main push that passes CI ships as the next patch release, so
+  # `reelvault update` and install.ps1/install.sh always get current main.
+  # Push a vX.Y.0 tag by hand for a minor or major release.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One release at a time, so two quick pushes never compute the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.event_name == 'push' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve version
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          semver='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          sha="$(git rev-parse HEAD)"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            main="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+            if [ "$main" != "$sha" ]; then
+              echo "main has moved past $sha; the newer run releases"
+              exit 0
+            fi
+            for t in $(git tag --points-at HEAD); do
+              if [[ "$t" =~ $semver ]]; then
+                echo "$sha is already released as $t"
+                exit 0
+              fi
+            done
+            last=v1.0.0
+            found=0
+            for t in $(git tag --list 'v*' --sort=-v:refname); do
+              if [[ "$t" =~ $semver ]]; then
+                last="$t"
+                found=1
+                break
+              fi
+            done
+            if [ "$found" = "0" ]; then
+              tag="v1.0.0"
+            else
+              IFS=. read -r major minor patch <<< "${last#v}"
+              tag="v$major.$minor.$((patch + 1))"
+            fi
+          fi
+          [[ "$tag" =~ $semver ]] || { echo "tag must be vMAJOR.MINOR.PATCH" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: version
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      SHA: ${{ needs.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.x"
+          cache: false
+      - run: go vet ./...
+      - run: go test ./...
+      - name: Build static binaries
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          mkdir -p dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"; arch="${target#*/}"; ext=""
+            [ "$os" = windows ] && ext=".exe"
+            GOOS="$os" GOARCH="$arch" go build -trimpath \
+              -ldflags "-s -w -buildid= -X github.com/Taki7980/reelvault/internal/version.Version=${version}" \
+              -o "dist/reelvault-v${version}-${os}-${arch}${ext}" ./cmd/reelvault
+          done
+          (cd dist && sha256sum reelvault-* > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Smoke-test linux binary
+        run: |
+          v="${TAG#v}"
+          out="$(dist/reelvault-v${v}-linux-amd64 version)"
+          echo "$out"
+          echo "$out" | grep -q "$v"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --generate-notes

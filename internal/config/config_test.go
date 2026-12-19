@@ -1,0 +1,71 @@
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestLoadFromMissingReturnsDefaults(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "does-not-exist.json")
+	cfg, err := LoadFrom(p)
+	if err != nil {
+		t.Fatalf("LoadFrom missing error: %v", err)
+	}
+	if cfg.DefaultOutput != "reelvault-archives" {
+		t.Fatalf("DefaultOutput = %q, want reelvault-archives", cfg.DefaultOutput)
+	}
+	if cfg.MaxWorkers != 4 {
+		t.Fatalf("MaxWorkers = %d, want 4", cfg.MaxWorkers)
+	}
+	if cfg.DelaySeconds != 1.5 {
+		t.Fatalf("DelaySeconds = %v, want 1.5", cfg.DelaySeconds)
+	}
+}
+
+func TestSaveToAndLoadFromRoundTrip(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "sub", "config.json")
+	want := Config{
+		DefaultOutput: "D:\\Archives",
+		CookiesFile:   "D:\\cookies.txt",
+		RecentTargets: []string{"alice", "bob"},
+		MaxWorkers:    6,
+		DelaySeconds:  2.25,
+		NoZip:         true,
+		WriteManifest: true,
+		DedupeReels:   true,
+		NoColor:       true,
+	}
+	if err := SaveTo(p, want); err != nil {
+		t.Fatalf("SaveTo error: %v", err)
+	}
+	got, err := LoadFrom(p)
+	if err != nil {
+		t.Fatalf("LoadFrom error: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestAddRecentTarget(t *testing.T) {
+	var cfg Config
+	for i := 1; i <= 15; i++ {
+		cfg.AddRecentTarget(fmt.Sprintf("user%d", i))
+	}
+	if len(cfg.RecentTargets) != 12 {
+		t.Fatalf("len(RecentTargets) = %d, want 12", len(cfg.RecentTargets))
+	}
+	if cfg.RecentTargets[0] != "user15" {
+		t.Fatalf("first target = %q, want user15", cfg.RecentTargets[0])
+	}
+
+	cfg.AddRecentTarget("USER10")
+	if cfg.RecentTargets[0] != "USER10" {
+		t.Fatalf("first target after duplicate = %q, want USER10", cfg.RecentTargets[0])
+	}
+	if len(cfg.RecentTargets) != 12 {
+		t.Fatalf("len(RecentTargets) after duplicate = %d, want 12", len(cfg.RecentTargets))
+	}
+}

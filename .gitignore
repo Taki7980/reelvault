@@ -1,21 +1,13 @@
-# Python environments and caches
-.venv/
-venv/
-env/
+# Build outputs (Go single binary)
+/reelvault
+/reelvault.exe
+*.exe.old*
+dist/
+build/
+
+# Environment files
 .env
 .env.*
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.eggs/
-build/
-dist/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
 
 # Secrets, cookies, and session files
 *cookies*.txt

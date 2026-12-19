@@ -1,0 +1,566 @@
+package instagram
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Taki7980/reelvault/internal/cookies"
+	rverrors "github.com/Taki7980/reelvault/internal/errors"
+)
+
+const (
+	// DefaultBaseURL is Instagram's web origin. Overridable in tests via ClientOptions.BaseURL.
+	DefaultBaseURL = "https://www.instagram.com"
+	// IGWebAppID is Instagram's standard web client application identifier.
+	IGWebAppID = "936619743392459"
+	// DefaultUserAgent mimics a modern desktop browser matching typical cookies.txt exports.
+	DefaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+// ClientOptions configures an Instagram HTTP/2 Client.
+type ClientOptions struct {
+	BaseURL      string
+	UserAgent    string
+	Cookies      *cookies.Jar
+	DelaySeconds float64
+	MaxRetries   int
+	RetryWait    time.Duration
+	HTTPClient   *http.Client
+}
+
+// Client performs pure-Go HTTP/2 requests to Instagram web/REST endpoints and CDN media URLs.
+// It strictly honors zero-bypass policy: any login wall, challenge, checkpoint, or 429 halt
+// is surfaced immediately as a typed ClassifiedError.
+type Client struct {
+	baseURL    string
+	userAgent  string
+	cookies    *cookies.Jar
+	delay      time.Duration
+	maxRetries int
+	retryWait  time.Duration
+	httpClient *http.Client
+
+	rateMu  sync.Mutex
+	lastReq time.Time
+}
+
+// NewClient constructs a Client with tuned HTTP/2 pooling and no short body timeout
+// (using per-request context + ResponseHeaderTimeout instead).
+func NewClient(opts ClientOptions) *Client {
+	base := strings.TrimRight(opts.BaseURL, "/")
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	ua := opts.UserAgent
+	if ua == "" {
+		ua = DefaultUserAgent
+	}
+	hc := opts.HTTPClient
+	if hc == nil {
+		tr := &http.Transport{
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+		hc = &http.Client{
+			Transport: tr,
+			// Intercept redirects so we detect /accounts/login/ and /challenge/ walls cleanly.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return rverrors.New(rverrors.CatBlocked, "too many redirects", nil)
+				}
+				p := strings.ToLower(req.URL.Path)
+				if strings.Contains(p, "/accounts/login") {
+					return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected to login — attach valid cookies.txt to continue", nil)
+				}
+				if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {
+					return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge — complete it in your browser (no bypass attempted)", nil)
+				}
+				return nil
+			},
+		}
+	}
+	retryWait := opts.RetryWait
+	if retryWait <= 0 {
+		retryWait = 20 * time.Second
+	}
+	var delay time.Duration
+	if opts.DelaySeconds > 0 {
+		delay = time.Duration(opts.DelaySeconds * float64(time.Second))
+	}
+	return &Client{
+		baseURL:    base,
+		userAgent:  ua,
+		cookies:    opts.Cookies,
+		delay:      delay,
+		maxRetries: opts.MaxRetries,
+		retryWait:  retryWait,
+		httpClient: hc,
+	}
+}
+
+// SetCookies swaps the active cookie jar safely before starting a new operation.
+func (c *Client) SetCookies(jar *cookies.Jar) {
+	c.rateMu.Lock()
+	c.cookies = jar
+	c.rateMu.Unlock()
+}
+
+// IsAuthenticated reports whether the client currently carries a valid non-expired sessionid cookie.
+func (c *Client) IsAuthenticated() bool {
+	c.rateMu.Lock()
+	jar := c.cookies
+	c.rateMu.Unlock()
+	return jar != nil && jar.IsAuthenticated()
+}
+
+// OwnUserID returns the ds_user_id cookie value parsed as int64, or 0 if unauthenticated.
+func (c *Client) OwnUserID() int64 {
+	c.rateMu.Lock()
+	jar := c.cookies
+	c.rateMu.Unlock()
+	if jar == nil {
+		return 0
+	}
+	return asInt64(jar.DSUserID())
+}
+
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	c.rateMu.Lock()
+	delay := c.delay
+	last := c.lastReq
+	c.rateMu.Unlock()
+	if delay <= 0 || last.IsZero() {
+		c.rateMu.Lock()
+		c.lastReq = time.Now()
+		c.rateMu.Unlock()
+		return nil
+	}
+	// Polite +/-15% jitter around configured delay
+	target := time.Duration(float64(delay) * (0.85 + rand.Float64()*0.30))
+	wait := target - time.Since(last)
+	if wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	c.rateMu.Lock()
+	c.lastReq = time.Now()
+	c.rateMu.Unlock()
+	return nil
+}
+
+func (c *Client) applyHeaders(req *http.Request, isAPI bool) {
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	if isAPI {
+		req.Header.Set("Accept", "application/json, text/plain, */*")
+		req.Header.Set("X-IG-App-ID", IGWebAppID)
+		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Referer", c.baseURL+"/")
+	} else {
+		req.Header.Set("Accept", "*/*")
+		req.Header.Set("Referer", DefaultBaseURL+"/")
+	}
+
+	c.rateMu.Lock()
+	jar := c.cookies
+	c.rateMu.Unlock()
+	if isAPI && jar != nil {
+		if hdr := jar.CookieHeader(); hdr != "" {
+			req.Header.Set("Cookie", hdr)
+		}
+		if csrf := jar.CSRFToken(); csrf != "" {
+			req.Header.Set("X-CSRFToken", csrf)
+		}
+	}
+}
+
+// GetJSON executes a rate-limited, retry-bounded GET request and decodes the JSON object.
+func (c *Client) GetJSON(ctx context.Context, pathAndQuery string) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, pathAndQuery, "")
+}
+
+// PostFormJSON executes a rate-limited, retry-bounded form-encoded POST request and decodes JSON.
+func (c *Client) PostFormJSON(ctx context.Context, path string, form url.Values) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodPost, path, form.Encode())
+}
+
+func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody string) (map[string]any, error) {
+	fullURL := c.baseURL + pathAndQuery
+	var out map[string]any
+
+	err := rverrors.RetryWithBackoff(ctx, c.maxRetries, c.retryWait, func(attempt int) error {
+		if err := c.waitRateLimit(ctx); err != nil {
+			return err
+		}
+		var bodyReader io.Reader
+		if formBody != "" {
+			bodyReader = strings.NewReader(formBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+		if err != nil {
+			return rverrors.New(rverrors.CatValidation, fmt.Sprintf("build request %s: %v", pathAndQuery, err), err)
+		}
+		c.applyHeaders(req, true)
+		if formBody != "" {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// Preserve typed redirect errors (login_required / challenge)
+			if rverrors.IsRestriction(err) {
+				return err
+			}
+			return rverrors.New(rverrors.CatTransient, fmt.Sprintf("network error requesting %s", pathAndQuery), err)
+		}
+		defer resp.Body.Close()
+
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		if readErr != nil {
+			return rverrors.New(rverrors.CatTransient, "read API response body", readErr)
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return rverrors.NewHTTP(resp.StatusCode, "Instagram rate limited (HTTP 429) — please wait before retrying")
+		}
+		if resp.StatusCode >= 400 {
+			snippet := summarizeErrorBody(raw)
+			return rverrors.NewHTTP(resp.StatusCode, snippet)
+		}
+
+		var doc map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&doc); err != nil {
+			lower := strings.ToLower(string(raw))
+			if strings.Contains(lower, "accounts/login") || strings.Contains(lower, "loginpage") {
+				return rverrors.New(rverrors.CatAuthRequired, "Instagram returned login page — attach fresh cookies.txt", nil)
+			}
+			return rverrors.New(rverrors.CatTransient, "Instagram returned non-JSON response (possible rate limit or login gate)", err)
+		}
+
+		// Inspect Instagram application-level error payloads returned with HTTP 200.
+		if apiErr := inspectInstagramStatus(doc); apiErr != nil {
+			return apiErr
+		}
+		out = doc
+		return nil
+	}, nil)
+
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func inspectInstagramStatus(doc map[string]any) error {
+	if doc == nil {
+		return nil
+	}
+	if reqLogin, _ := doc["require_login"].(bool); reqLogin {
+		return rverrors.New(rverrors.CatAuthRequired, "Instagram requires login (require_login=true) — attach valid cookies.txt", nil)
+	}
+	status := strings.ToLower(asString(doc["status"]))
+	if status == "fail" {
+		msg := firstNonEmpty(asString(doc["message"]), asString(doc["error_type"]), "Instagram API returned status=fail")
+		cat := rverrors.ClassifyMessage(msg)
+		return rverrors.New(cat, msg, nil)
+	}
+	return nil
+}
+
+func summarizeErrorBody(raw []byte) string {
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) == nil {
+		if msg := firstNonEmpty(asString(doc["message"]), asString(doc["error_type"])); msg != "" {
+			return msg
+		}
+	}
+	s := strings.TrimSpace(string(raw))
+	if len(s) > 180 {
+		s = s[:180] + "..."
+	}
+	return s
+}
+
+// FetchWebProfile fetches /api/v1/users/web_profile_info/?username=...
+func (c *Client) FetchWebProfile(ctx context.Context, username string) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("username", username)
+	return c.GetJSON(ctx, "/api/v1/users/web_profile_info/?"+q.Encode())
+}
+
+// FetchUserInfoByID fetches /api/v1/users/{id}/info/ (requires auth in most cases).
+func (c *Client) FetchUserInfoByID(ctx context.Context, userID int64) (map[string]any, error) {
+	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/users/%d/info/", userID))
+}
+
+// FetchUserFeedPage fetches one page of /api/v1/feed/user/{user_id}/?count=33&max_id=...
+func (c *Client) FetchUserFeedPage(ctx context.Context, userID int64, maxID string) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("count", "33")
+	if maxID != "" {
+		q.Set("max_id", maxID)
+	}
+	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/feed/user/%d/?%s", userID, q.Encode()))
+}
+
+// FetchClipsPage fetches one page of /api/v1/clips/user/ (Reels tab).
+func (c *Client) FetchClipsPage(ctx context.Context, userID int64, maxID string) (map[string]any, error) {
+	form := url.Values{}
+	form.Set("target_user_id", fmt.Sprintf("%d", userID))
+	form.Set("page_size", "12")
+	form.Set("include_feed_video", "true")
+	if maxID != "" {
+		form.Set("max_id", maxID)
+	}
+	return c.PostFormJSON(ctx, "/api/v1/clips/user/", form)
+}
+
+// FetchHighlightsTray fetches /api/v1/highlights/{user_id}/highlights_tray/.
+func (c *Client) FetchHighlightsTray(ctx context.Context, userID int64) (map[string]any, error) {
+	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/highlights/%d/highlights_tray/", userID))
+}
+
+// FetchReelsMedia fetches active stories (reel_ids=<uid>) or highlight reels (reel_ids=highlight:<id>).
+func (c *Client) FetchReelsMedia(ctx context.Context, reelID string) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("reel_ids", reelID)
+	return c.GetJSON(ctx, "/api/v1/feed/reels_media/?"+q.Encode())
+}
+
+// FetchTaggedPage fetches one page of /api/v1/usertags/{user_id}/feed/.
+func (c *Client) FetchTaggedPage(ctx context.Context, userID int64, maxID string) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("count", "12")
+	if maxID != "" {
+		q.Set("max_id", maxID)
+	}
+	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/usertags/%d/feed/?%s", userID, q.Encode()))
+}
+
+// FetchSavedPage fetches one page of /api/v1/feed/saved/posts/ (authenticated own account).
+func (c *Client) FetchSavedPage(ctx context.Context, maxID string) (map[string]any, error) {
+	q := url.Values{}
+	if maxID != "" {
+		q.Set("max_id", maxID)
+	}
+	return c.GetJSON(ctx, "/api/v1/feed/saved/posts/?"+q.Encode())
+}
+
+// FetchRepostsPage fetches one page of /api/v1/feed/user/{user_id}/reposts/ (when exposed by web API).
+func (c *Client) FetchRepostsPage(ctx context.Context, userID int64, maxID string) (map[string]any, error) {
+	q := url.Values{}
+	q.Set("count", "12")
+	if maxID != "" {
+		q.Set("max_id", maxID)
+	}
+	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/feed/user/%d/reposts/?%s", userID, q.Encode()))
+}
+
+// FetchMediaInfo fetches /api/v1/media/{media_id}/info/ for a single post, Reel, or TV item.
+func (c *Client) FetchMediaInfo(ctx context.Context, mediaID int64) (map[string]any, error) {
+	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/media/%d/info/", mediaID))
+}
+
+// DownloadResult reports bytes written and SHA-256 checksum for a downloaded file.
+type DownloadResult struct {
+	Bytes   int64
+	SHA256  string
+	Resumed bool
+}
+
+// DownloadFile downloads rawURL to destPath atomically via destPath+".part", supporting HTTP Range
+// resume, sync.Pool 64KB buffers, streaming SHA-256, and throttled progress callbacks.
+func (c *Client) DownloadFile(
+	ctx context.Context,
+	rawURL string,
+	destPath string,
+	onChunk func(doneBytes, totalBytes int64, speedBPS float64),
+) (DownloadResult, error) {
+	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+		return DownloadResult{}, fmt.Errorf("mkdir for %s: %w", destPath, err)
+	}
+	partPath := destPath + ".part"
+	var res DownloadResult
+
+	err := rverrors.RetryWithBackoff(ctx, c.maxRetries, 3*time.Second, func(attempt int) error {
+		var offset int64
+		if fi, err := os.Stat(partPath); err == nil && fi.Size() > 0 {
+			offset = fi.Size()
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return rverrors.New(rverrors.CatValidation, "invalid media URL", err)
+		}
+		c.applyHeaders(req, false)
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return rverrors.New(rverrors.CatTransient, "media download network error", err)
+		}
+		defer resp.Body.Close()
+
+		// Handle already-complete partial file (416 Range Not Satisfiable) by restarting cleanly.
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			_ = os.Remove(partPath)
+			return rverrors.New(rverrors.CatTransient, "restarting range download", nil)
+		}
+		if resp.StatusCode >= 400 {
+			return rverrors.NewHTTP(resp.StatusCode, fmt.Sprintf("media download failed (HTTP %d)", resp.StatusCode))
+		}
+
+		resumed := false
+		flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+		totalExpected := resp.ContentLength
+		written := int64(0)
+		if resp.StatusCode == http.StatusPartialContent && offset > 0 {
+			flags = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+			resumed = true
+			written = offset
+			if resp.ContentLength > 0 {
+				totalExpected = offset + resp.ContentLength
+			}
+		}
+
+		f, err := os.OpenFile(partPath, flags, 0o644)
+		if err != nil {
+			return fmt.Errorf("open part file %s: %w", partPath, err)
+		}
+
+		hasher := sha256.New()
+		bufPtr := copyBufPool.Get().(*[]byte)
+		defer copyBufPool.Put(bufPtr)
+		buf := *bufPtr
+
+		started := time.Now()
+		lastTick := started
+		sessionBytes := int64(0)
+
+		for {
+			if ctx.Err() != nil {
+				_ = f.Close()
+				return ctx.Err() // preserve .part on Ctrl+C cancel!
+			}
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				if _, wErr := f.Write(buf[:n]); wErr != nil {
+					_ = f.Close()
+					return fmt.Errorf("write part file %s: %w", partPath, wErr)
+				}
+				if !resumed {
+					_, _ = hasher.Write(buf[:n])
+				}
+				written += int64(n)
+				sessionBytes += int64(n)
+
+				if onChunk != nil && time.Since(lastTick) >= 80*time.Millisecond {
+					secs := time.Since(started).Seconds()
+					speed := 0.0
+					if secs > 0 {
+						speed = float64(sessionBytes) / secs
+					}
+					onChunk(written, totalExpected, speed)
+					lastTick = time.Now()
+				}
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				_ = f.Close()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return rverrors.New(rverrors.CatTransient, "interrupted media stream", readErr)
+			}
+		}
+
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+
+		if totalExpected > 0 && written != totalExpected {
+			return rverrors.New(rverrors.CatTransient, fmt.Sprintf("incomplete download: got %d of %d bytes", written, totalExpected), nil)
+		}
+		if written == 0 {
+			_ = os.Remove(partPath)
+			return rverrors.New(rverrors.CatTransient, "server returned 0-byte media file", nil)
+		}
+
+		if err := os.Rename(partPath, destPath); err != nil {
+			return fmt.Errorf("commit media file %s: %w", destPath, err)
+		}
+
+		sum := ""
+		if resumed {
+			// Compute SHA-256 over final combined file.
+			if rf, err := os.Open(destPath); err == nil {
+				h := sha256.New()
+				_, _ = io.CopyBuffer(h, rf, buf)
+				_ = rf.Close()
+				sum = hex.EncodeToString(h.Sum(nil))
+			}
+		} else {
+			sum = hex.EncodeToString(hasher.Sum(nil))
+		}
+
+		if onChunk != nil {
+			secs := time.Since(started).Seconds()
+			speed := 0.0
+			if secs > 0 {
+				speed = float64(sessionBytes) / secs
+			}
+			onChunk(written, written, speed)
+		}
+
+		res = DownloadResult{Bytes: written, SHA256: sum, Resumed: resumed}
+		return nil
+	}, nil)
+
+	return res, err
+}

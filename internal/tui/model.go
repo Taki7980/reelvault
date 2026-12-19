@@ -1,0 +1,1114 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/progress"
+	"charm.land/bubbles/v2/spinner"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"github.com/Taki7980/reelvault/internal/config"
+	"github.com/Taki7980/reelvault/internal/cookies"
+	"github.com/Taki7980/reelvault/internal/doctor"
+	"github.com/Taki7980/reelvault/internal/fsutil"
+	"github.com/Taki7980/reelvault/internal/instagram"
+	"github.com/Taki7980/reelvault/internal/layout"
+	"github.com/Taki7980/reelvault/internal/target"
+)
+
+type screen int
+
+const (
+	screenMenu screen = iota
+	screenTargetInput
+	screenLookup
+	screenPreview
+	screenSections
+	screenDriveBrowser
+	screenCookieBrowser
+	screenCookies
+	screenSyncing
+	screenSummary
+	screenArchives
+	screenDoctor
+	screenSettings
+)
+
+type lookupDoneMsg struct {
+	seq     int
+	target  target.Target
+	summary instagram.PreviewSummary
+	err     error
+}
+
+type syncProgressMsg struct {
+	ev instagram.ProgressEvent
+}
+
+type syncDoneMsg struct {
+	res instagram.SyncResult
+	err error
+}
+
+type auditDoneMsg struct {
+	reports []layout.AuditReport
+	err     error
+}
+
+type organizeDoneMsg struct {
+	moved   int
+	folders int
+	err     error
+}
+
+// Model is the persistent ReelVault Bubble Tea v2 root model.
+// Only Ctrl+C exits the interactive Vault session; all other views return to the main menu.
+type Model struct {
+	version string
+	cfg     config.Config
+	jar     *cookies.Jar
+	client  *instagram.Client
+	theme   Theme
+	ffmpeg  string
+	width   int
+	height  int
+
+	scr            screen
+	menuCursor     int
+	cookiesCursor  int
+	rememberCookie bool
+	secCursor      int
+	settingsCursor int
+	archiveCursor  int
+
+	targetInput textinput.Model
+	targetErr   string
+	activeTgt   target.Target
+	preview     instagram.PreviewSummary
+	selectedSec map[string]bool
+	destDir     string
+
+	browser        BrowserModel
+	browserPurpose string // "sync", "default_output", "manage_root"
+
+	spin       spinner.Model
+	overallBar progress.Model
+	fileBar    progress.Model
+
+	syncEv       instagram.ProgressEvent
+	syncRes      instagram.SyncResult
+	syncErr      error
+	syncCancel   context.CancelFunc
+	progCh       chan instagram.ProgressEvent
+	quitting     bool
+	lookupCancel context.CancelFunc
+	lookupSeq    int
+
+	cookieStatus string
+	cookieErr    string
+	toastMsg     string
+	toastErr     string
+
+	auditReports []layout.AuditReport
+	doctorChecks []doctor.Check
+	manageRoot   string
+}
+
+func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool) Model {
+	ti := textinput.New()
+	ti.CharLimit = 512
+	ti.Placeholder = "@username, https://instagram.com/username/, or reel URL"
+	ti.SetWidth(58)
+
+	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
+	ob := progress.New(progress.WithDefaultBlend())
+	fb := progress.New(progress.WithDefaultBlend())
+
+	if jar == nil {
+		jar = &cookies.Jar{SourceKind: cookies.SourceNone}
+	}
+	client := instagram.NewClient(instagram.ClientOptions{
+		Cookies:      jar,
+		DelaySeconds: cfg.DelaySeconds,
+		MaxRetries:   2,
+		RetryWait:    20 * time.Second,
+	})
+
+	dest := cfg.DefaultOutput
+	if dest == "" {
+		dest = "reelvault-archives"
+	}
+
+	return Model{
+		version:        version,
+		cfg:            cfg,
+		jar:            jar,
+		client:         client,
+		theme:          NewTheme(noColor),
+		ffmpeg:         fsutil.DetectFFmpeg(),
+		width:          100,
+		height:         32,
+		scr:            screenMenu,
+		rememberCookie: cfg.CookiesFile != "",
+		targetInput:    ti,
+		selectedSec:    defaultSelectedSections(jar.IsAuthenticated()),
+		destDir:        dest,
+		manageRoot:     dest,
+		spin:           sp,
+		overallBar:     ob,
+		fileBar:        fb,
+	}
+}
+
+func defaultSelectedSections(auth bool) map[string]bool {
+	m := make(map[string]bool, len(target.AllSections))
+	defs := target.PublicDefaultSections
+	if auth {
+		defs = target.AuthDefaultSections
+	}
+	for _, s := range defs {
+		m[s] = true
+	}
+	return m
+}
+
+func (m Model) Init() tea.Cmd {
+	return m.spin.Tick
+}
+
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
+
+	case tea.KeyPressMsg:
+		// ONLY Ctrl+C exits the interactive Vault CLI!
+		if msg.String() == "ctrl+c" {
+			if m.lookupCancel != nil {
+				m.lookupCancel()
+				m.lookupCancel = nil
+			}
+			// Wait gracefully for active sync cleanup (SQLite close, .part flush) on first Ctrl+C;
+			// a second Ctrl+C force-exits immediately.
+			if m.scr == screenSyncing && m.syncCancel != nil && !m.quitting {
+				m.quitting = true
+				m.syncCancel()
+				m.syncEv.Message = "Sealing vault — flushing SQLite & preserving .part files before exit (press Ctrl+C again to force)..."
+				return m, nil
+			}
+			if m.syncCancel != nil {
+				m.syncCancel()
+				m.syncCancel = nil
+			}
+			return m, tea.Quit
+		}
+		return m.handleKey(msg)
+
+	case lookupDoneMsg:
+		if m.scr != screenLookup || msg.seq != m.lookupSeq {
+			return m, nil
+		}
+		m.lookupCancel = nil
+		if msg.err != nil {
+			m.scr = screenTargetInput
+			m.targetErr = msg.err.Error()
+			return m, m.targetInput.Focus()
+		}
+		m.preview = msg.summary
+		m.cfg.AddRecentTarget(msg.target.Raw)
+		_ = config.Save(m.cfg)
+		m.scr = screenPreview
+		return m, nil
+
+	case syncProgressMsg:
+		m.syncEv = msg.ev
+		if m.progCh != nil {
+			return m, waitProgressCmd(m.progCh)
+		}
+		return m, nil
+
+	case syncDoneMsg:
+		m.syncCancel = nil
+		m.progCh = nil
+		m.syncRes = msg.res
+		m.syncErr = msg.err
+		if m.quitting {
+			return m, tea.Quit
+		}
+		m.scr = screenSummary
+		return m, nil
+
+	case auditDoneMsg:
+		if msg.err != nil {
+			m.toastErr = msg.err.Error()
+		} else {
+			m.auditReports = msg.reports
+			m.toastMsg = fmt.Sprintf("Audited %d archive folder(s)", len(msg.reports))
+		}
+		return m, nil
+
+	case organizeDoneMsg:
+		if msg.err != nil {
+			m.toastErr = msg.err.Error()
+		} else {
+			m.toastMsg = fmt.Sprintf("Organized %d file(s) across %d archive(s)", msg.moved, msg.folders)
+		}
+		return m, nil
+	}
+
+	// Forward non-key messages (cursor blink, paste) to focused inputs
+	switch m.scr {
+	case screenTargetInput:
+		var cmd tea.Cmd
+		m.targetInput, cmd = m.targetInput.Update(msg)
+		return m, cmd
+	case screenDriveBrowser, screenCookieBrowser:
+		return m, m.browser.Update(msg)
+	}
+	return m, nil
+}
+
+func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	key := msg.String()
+
+	switch m.scr {
+	case screenMenu:
+		menuLen := 6
+		switch key {
+		case "up", "k":
+			if m.menuCursor > 0 {
+				m.menuCursor--
+			}
+		case "down", "j":
+			if m.menuCursor < menuLen-1 {
+				m.menuCursor++
+			}
+		case "1":
+			return m.openTargetInput()
+		case "2":
+			m.scr = screenArchives
+			m.toastMsg, m.toastErr = "", ""
+			return m, nil
+		case "3":
+			m.scr = screenCookies
+			m.cookieStatus, m.cookieErr = "", ""
+			return m, nil
+		case "4":
+			m.browserPurpose = "default_output"
+			m.browser = NewBrowserModel(BrowserSelectFolder, "Choose Default Archive Drive / Folder", m.destDir)
+			m.scr = screenDriveBrowser
+			return m, nil
+		case "5":
+			m.doctorChecks = m.runDoctorChecks()
+			m.scr = screenDoctor
+			return m, nil
+		case "6":
+			m.scr = screenSettings
+			return m, nil
+		case "enter":
+			switch m.menuCursor {
+			case 0:
+				return m.openTargetInput()
+			case 1:
+				m.scr = screenArchives
+				m.toastMsg, m.toastErr = "", ""
+			case 2:
+				m.scr = screenCookies
+				m.cookieStatus, m.cookieErr = "", ""
+			case 3:
+				m.browserPurpose = "default_output"
+				m.browser = NewBrowserModel(BrowserSelectFolder, "Choose Default Archive Drive / Folder", m.destDir)
+				m.scr = screenDriveBrowser
+			case 4:
+				m.doctorChecks = m.runDoctorChecks()
+				m.scr = screenDoctor
+			case 5:
+				m.scr = screenSettings
+			}
+		}
+		return m, nil
+
+	case screenTargetInput:
+		switch key {
+		case "esc":
+			m.targetInput.Blur()
+			m.scr = screenMenu
+			return m, nil
+		case "enter":
+			raw := strings.TrimSpace(m.targetInput.Value())
+			t, err := target.ParseTarget(raw)
+			if err != nil {
+				m.targetErr = err.Error()
+				return m, nil
+			}
+			if t.Kind == target.KindUserID && !m.jar.IsAuthenticated() {
+				m.targetErr = "Numeric user ID lookup requires cookies.txt (open Cookies Vault from main menu)"
+				return m, nil
+			}
+			m.targetErr = ""
+			m.activeTgt = t
+			m.targetInput.Blur()
+			m.scr = screenLookup
+			cmd := m.beginLookupCmd(t, false)
+			return m, cmd
+		}
+		// Allow picking recent targets with ctrl+r? keep simple: typing or arrow up fills most recent
+		if key == "tab" && len(m.cfg.RecentTargets) > 0 {
+			m.targetInput.SetValue(m.cfg.RecentTargets[0])
+			m.targetInput.CursorEnd()
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.targetInput, cmd = m.targetInput.Update(msg)
+		return m, cmd
+
+	case screenLookup:
+		if key == "esc" {
+			if m.lookupCancel != nil {
+				m.lookupCancel()
+				m.lookupCancel = nil
+			}
+			m.lookupSeq++
+			m.scr = screenTargetInput
+			return m, m.targetInput.Focus()
+		}
+		return m, nil
+
+	case screenPreview:
+		switch key {
+		case "esc", "q":
+			m.scr = screenMenu
+			return m, nil
+		case "f":
+			m.scr = screenLookup
+			cmd := m.beginLookupCmd(m.activeTgt, true)
+			return m, cmd
+		case "s":
+			m.scr = screenSections
+			return m, nil
+		case "c":
+			m.scr = screenCookies
+			return m, nil
+		case "enter":
+			m.browserPurpose = "sync"
+			m.browser = NewBrowserModel(BrowserSelectFolder, "Choose Drive & Folder to Save Archive", m.destDir)
+			m.scr = screenDriveBrowser
+			return m, nil
+		}
+		return m, nil
+
+	case screenSections:
+		secs := target.AllSections
+		switch key {
+		case "esc", "q":
+			m.scr = screenPreview
+			return m, nil
+		case "up", "k":
+			if m.secCursor > 0 {
+				m.secCursor--
+			}
+		case "down", "j":
+			if m.secCursor < len(secs)-1 {
+				m.secCursor++
+			}
+		case " ":
+			s := secs[m.secCursor]
+			m.selectedSec[s] = !m.selectedSec[s]
+		case "a":
+			for _, s := range secs {
+				m.selectedSec[s] = true
+			}
+		case "p":
+			m.selectedSec = defaultSelectedSections(false)
+		case "enter":
+			m.scr = screenPreview
+		}
+		return m, nil
+
+	case screenDriveBrowser:
+		cmd := m.browser.Update(msg)
+		if m.browser.Cancelled {
+			if m.browserPurpose == "sync" {
+				m.scr = screenPreview
+			} else if m.browserPurpose == "manage_root" {
+				m.scr = screenArchives
+			} else {
+				m.scr = screenMenu
+			}
+			return m, nil
+		}
+		if m.browser.Done {
+			chosen := m.browser.Selected
+			switch m.browserPurpose {
+			case "default_output":
+				m.destDir = chosen
+				m.manageRoot = chosen
+				m.cfg.DefaultOutput = chosen
+				_ = config.Save(m.cfg)
+				m.toastMsg = "Default save folder set to: " + chosen
+				m.scr = screenMenu
+				return m, nil
+			case "manage_root":
+				m.manageRoot = chosen
+				m.scr = screenArchives
+				return m, nil
+			case "sync":
+				m.destDir = chosen
+				m.cfg.DefaultOutput = chosen
+				_ = config.Save(m.cfg)
+				return m.startSync(chosen)
+			}
+		}
+		return m, cmd
+
+	case screenCookieBrowser:
+		cmd := m.browser.Update(msg)
+		if m.browser.Cancelled {
+			m.scr = screenCookies
+			return m, nil
+		}
+		if m.browser.Done {
+			chosen := m.browser.Selected
+			jar, err := cookies.LoadFile(chosen)
+			if err != nil {
+				m.cookieErr = err.Error()
+				m.cookieStatus = ""
+			} else {
+				m.applyJar(jar, chosen)
+			}
+			m.scr = screenCookies
+			return m, nil
+		}
+		return m, cmd
+
+	case screenCookies:
+		switch key {
+		case "esc", "q":
+			m.scr = screenMenu
+			return m, nil
+		case "up", "k":
+			if m.cookiesCursor > 0 {
+				m.cookiesCursor--
+			}
+		case "down", "j":
+			if m.cookiesCursor < 3 {
+				m.cookiesCursor++
+			}
+		case "1":
+			m.browser = NewBrowserModel(BrowserSelectCookieFile, "Select Netscape cookies.txt File", m.destDir)
+			m.scr = screenCookieBrowser
+			return m, nil
+		case "2":
+			m.importFirefox()
+			return m, nil
+		case "3":
+			m.jar = &cookies.Jar{SourceKind: cookies.SourceNone}
+			m.client.SetCookies(m.jar)
+			m.cfg.CookiesFile = ""
+			_ = config.Save(m.cfg)
+			m.selectedSec = defaultSelectedSections(false)
+			m.cookieStatus = "Switched to Public Mode (cookies cleared from memory)."
+			m.cookieErr = ""
+			return m, nil
+		case "4":
+			m.toggleRememberCookie()
+			return m, nil
+		case "enter":
+			switch m.cookiesCursor {
+			case 0:
+				m.browser = NewBrowserModel(BrowserSelectCookieFile, "Select Netscape cookies.txt File", m.destDir)
+				m.scr = screenCookieBrowser
+			case 1:
+				m.importFirefox()
+			case 2:
+				m.jar = &cookies.Jar{SourceKind: cookies.SourceNone}
+				m.client.SetCookies(m.jar)
+				m.cfg.CookiesFile = ""
+				_ = config.Save(m.cfg)
+				m.selectedSec = defaultSelectedSections(false)
+				m.cookieStatus = "Switched to Public Mode."
+				m.cookieErr = ""
+			case 3:
+				m.toggleRememberCookie()
+			}
+		}
+		return m, nil
+
+	case screenSyncing:
+		if key == "esc" {
+			if m.syncCancel != nil {
+				m.syncCancel()
+				m.syncEv.Message = "Stopping gracefully — preserving .part files & resume cursor..."
+			}
+		}
+		return m, nil
+
+	case screenSummary:
+		if key == "enter" || key == "esc" || key == "q" || key == " " {
+			m.scr = screenMenu
+		}
+		return m, nil
+
+	case screenArchives:
+		switch key {
+		case "esc", "q":
+			m.scr = screenMenu
+			return m, nil
+		case "up", "k":
+			if m.archiveCursor > 0 {
+				m.archiveCursor--
+			}
+		case "down", "j":
+			if m.archiveCursor < 3 {
+				m.archiveCursor++
+			}
+		case "enter":
+			switch m.archiveCursor {
+			case 0:
+				return m, m.runAuditCmd(false)
+			case 1:
+				return m, m.runAuditCmd(true)
+			case 2:
+				return m, m.runOrganizeCmd()
+			case 3:
+				m.browserPurpose = "manage_root"
+				m.browser = NewBrowserModel(BrowserSelectFolder, "Select Archives Root Folder", m.manageRoot)
+				m.scr = screenDriveBrowser
+			}
+		}
+		return m, nil
+
+	case screenDoctor:
+		if key == "esc" || key == "q" || key == "enter" {
+			m.scr = screenMenu
+		} else if key == "r" {
+			m.doctorChecks = m.runDoctorChecks()
+		}
+		return m, nil
+
+	case screenSettings:
+		switch key {
+		case "esc", "q":
+			_ = config.Save(m.cfg)
+			m.scr = screenMenu
+			return m, nil
+		case "up", "k":
+			if m.settingsCursor > 0 {
+				m.settingsCursor--
+			}
+		case "down", "j":
+			if m.settingsCursor < 4 {
+				m.settingsCursor++
+			}
+		case "enter", " ":
+			switch m.settingsCursor {
+			case 0:
+				m.cfg.NoZip = !m.cfg.NoZip
+			case 1:
+				m.cfg.WriteManifest = !m.cfg.WriteManifest
+			case 2:
+				m.cfg.DedupeReels = !m.cfg.DedupeReels
+			case 3:
+				m.cfg.MaxWorkers++
+				if m.cfg.MaxWorkers > 8 {
+					m.cfg.MaxWorkers = 1
+				}
+			case 4:
+				m.cfg.DelaySeconds += 0.5
+				if m.cfg.DelaySeconds > 5.0 {
+					m.cfg.DelaySeconds = 0.0
+				}
+				m.client = instagram.NewClient(instagram.ClientOptions{
+					Cookies:      m.jar,
+					DelaySeconds: m.cfg.DelaySeconds,
+					MaxRetries:   2,
+					RetryWait:    20 * time.Second,
+				})
+			}
+			_ = config.Save(m.cfg)
+		}
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) openTargetInput() (tea.Model, tea.Cmd) {
+	m.scr = screenTargetInput
+	m.targetErr = ""
+	m.targetInput.SetValue("")
+	return m, m.targetInput.Focus()
+}
+
+func (m *Model) applyJar(jar *cookies.Jar, path string) {
+	m.jar = jar
+	m.client.SetCookies(jar)
+	sum := jar.Summary(time.Now())
+	if sum.HasSessionID && !sum.Expired {
+		m.selectedSec = defaultSelectedSections(true)
+		m.cookieStatus = fmt.Sprintf("Loaded %d cookie(s) — sessionid=present! Full sections unlocked.", sum.CookieCount)
+		m.cookieErr = ""
+		if m.rememberCookie && path != "" {
+			m.cfg.CookiesFile = path
+			_ = config.Save(m.cfg)
+		}
+	} else {
+		m.cookieStatus = ""
+		m.cookieErr = "File loaded, but no active Instagram sessionid cookie found (or expired)."
+	}
+}
+
+func (m *Model) importFirefox() {
+	jar, err := cookies.LoadFromFirefox()
+	if err != nil {
+		m.cookieErr = err.Error()
+		m.cookieStatus = ""
+		return
+	}
+	m.applyJar(jar, "")
+}
+
+func (m *Model) toggleRememberCookie() {
+	m.rememberCookie = !m.rememberCookie
+	if !m.rememberCookie {
+		m.cfg.CookiesFile = ""
+	} else if m.jar != nil && m.jar.SourceKind == cookies.SourceFile && m.jar.Source != "" {
+		m.cfg.CookiesFile = m.jar.Source
+	}
+	_ = config.Save(m.cfg)
+}
+
+func (m *Model) beginLookupCmd(t target.Target, full bool) tea.Cmd {
+	if m.lookupCancel != nil {
+		m.lookupCancel()
+	}
+	m.lookupSeq++
+	seq := m.lookupSeq
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	m.lookupCancel = cancel
+	client := m.client
+	return func() tea.Msg {
+		defer cancel()
+		sum, err := client.LookupProfile(ctx, t, full, nil)
+		return lookupDoneMsg{seq: seq, target: t, summary: sum, err: err}
+	}
+}
+
+func (m Model) startSync(destDir string) (tea.Model, tea.Cmd) {
+	ctx, cancel := context.WithCancel(context.Background())
+	m.syncCancel = cancel
+	ch := make(chan instagram.ProgressEvent, 64)
+	m.progCh = ch
+	m.syncEv = instagram.ProgressEvent{
+		Phase:   instagram.PhaseLookup,
+		Message: "Preparing vault archive into " + destDir,
+	}
+	m.scr = screenSyncing
+
+	var secs []string
+	for _, s := range target.AllSections {
+		if m.selectedSec[s] {
+			secs = append(secs, s)
+		}
+	}
+	if len(secs) == 0 {
+		secs = target.PublicDefaultSections
+	}
+
+	opts := instagram.SyncOptions{
+		OutputDir:       destDir,
+		Sections:        secs,
+		AllowPrivate:    m.jar.IsAuthenticated(),
+		DedupeReels:     m.cfg.DedupeReels,
+		NoZip:           m.cfg.NoZip,
+		WriteManifest:   m.cfg.WriteManifest,
+		MaxWorkers:      m.cfg.MaxWorkers,
+		DelaySeconds:    m.cfg.DelaySeconds,
+		MaxRetries:      2,
+		RetryWait:       20 * time.Second,
+		FFmpegPath:      m.ffmpeg,
+		IsAuthenticated: m.jar.IsAuthenticated(),
+	}
+
+	client := m.client
+	tgt := m.activeTgt
+	runCmd := func() tea.Msg {
+		sink := chanSink{ch: ch}
+		res, err := client.SyncTarget(ctx, tgt, opts, sink)
+		close(ch)
+		return syncDoneMsg{res: res, err: err}
+	}
+	return m, tea.Batch(runCmd, waitProgressCmd(ch))
+}
+
+type chanSink struct {
+	ch chan instagram.ProgressEvent
+}
+
+func (s chanSink) OnProgress(ev instagram.ProgressEvent) {
+	select {
+	case s.ch <- ev:
+	default:
+		// Drop intermediate frame if UI channel is full; never block download workers.
+	}
+}
+
+func waitProgressCmd(ch <-chan instagram.ProgressEvent) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return syncProgressMsg{ev: ev}
+	}
+}
+
+func (m Model) runAuditCmd(cleanTemp bool) tea.Cmd {
+	root := m.manageRoot
+	return func() tea.Msg {
+		folders, err := layout.FindArchiveFolders(root)
+		if err != nil {
+			return auditDoneMsg{err: err}
+		}
+		var reports []layout.AuditReport
+		for _, f := range folders {
+			rep, err := layout.AuditFolder(f, cleanTemp)
+			if err != nil {
+				return auditDoneMsg{err: err}
+			}
+			reports = append(reports, rep)
+		}
+		return auditDoneMsg{reports: reports}
+	}
+}
+
+func (m Model) runOrganizeCmd() tea.Cmd {
+	root := m.manageRoot
+	return func() tea.Msg {
+		folders, err := layout.FindArchiveFolders(root)
+		if err != nil {
+			return organizeDoneMsg{err: err}
+		}
+		totalMoved := 0
+		for _, f := range folders {
+			n, err := layout.OrganizeFlatFiles(f, "posts")
+			if err != nil {
+				return organizeDoneMsg{err: err}
+			}
+			totalMoved += n
+		}
+		return organizeDoneMsg{moved: totalMoved, folders: len(folders)}
+	}
+}
+
+func (m Model) runDoctorChecks() []doctor.Check {
+	sum := m.jar.Summary(time.Now())
+	drives := fsutil.ListDrives()
+	dLabels := make([]string, 0, len(drives))
+	for _, d := range drives {
+		if d.TotalBytes > 0 {
+			dLabels = append(dLabels, fmt.Sprintf("%s (%s free)", d.Root, fsutil.FormatBytesUint(d.FreeBytes)))
+		} else {
+			dLabels = append(dLabels, d.Root)
+		}
+	}
+	return doctor.Run(doctor.Options{
+		Version:        m.version,
+		OutputDir:      m.destDir,
+		CookiesSummary: m.jar.String(),
+		HasSessionID:   sum.HasSessionID && !sum.Expired,
+		AuthSource:     sum.SourceKind,
+		FFmpegPath:     m.ffmpeg,
+		IsTTY:          true,
+		ColorEnabled:   !m.theme.NoColor,
+		Drives:         dLabels,
+	})
+}
+
+func (m Model) View() tea.View {
+	authBadge := m.theme.BadgePublic.Render(" PUBLIC MODE ")
+	if m.jar.IsAuthenticated() {
+		authBadge = m.theme.BadgeAuth.Render(" AUTHENTICATED ")
+	}
+	ffLabel := "Zero-Dep Progressive MP4"
+	if m.ffmpeg != "" {
+		ffLabel = "FFmpeg DASH Ready"
+	}
+
+	var b strings.Builder
+	b.WriteString(m.theme.RenderVaultBanner(m.width, m.version, authBadge, ffLabel))
+	b.WriteString("\n\n")
+
+	switch m.scr {
+	case screenMenu:
+		b.WriteString(m.viewMenu())
+	case screenTargetInput:
+		b.WriteString(m.viewTargetInput())
+	case screenLookup:
+		b.WriteString(m.theme.PanelActive.Render(m.spin.View() + "  Inspecting " + m.activeTgt.Raw + " ..."))
+	case screenPreview:
+		b.WriteString(m.viewPreview())
+	case screenSections:
+		b.WriteString(m.viewSections())
+	case screenDriveBrowser, screenCookieBrowser:
+		b.WriteString(m.browser.View(m.theme, m.width))
+	case screenCookies:
+		b.WriteString(RenderCookiesVault(m.theme, m.jar, m.cookiesCursor, m.rememberCookie, m.cookieStatus, m.cookieErr, m.width))
+	case screenSyncing:
+		b.WriteString(RenderContextualProgress(m.theme, m.overallBar, m.fileBar, m.syncEv, m.width))
+		b.WriteString("\n\n" + m.theme.RenderHelpBar("Esc", "pause safely (keeps .part files)", "Ctrl+C", "cancel & exit"))
+	case screenSummary:
+		b.WriteString(m.viewSummary())
+	case screenArchives:
+		b.WriteString(m.viewArchives())
+	case screenDoctor:
+		b.WriteString(m.viewDoctor())
+	case screenSettings:
+		b.WriteString(m.viewSettings())
+	}
+
+	v := tea.NewView(b.String())
+	v.AltScreen = true
+	v.WindowTitle = "ReelVault — Instagram Vault Archiver"
+	if m.scr == screenSyncing {
+		donePct, _ := m.syncEv.RemainingPercent()
+		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarDefault, int(donePct))
+	}
+	return v
+}
+
+func (m Model) viewMenu() string {
+	var b strings.Builder
+	b.WriteString(m.theme.Title.Render("◈ VAULT COMMAND CENTER") + "\n")
+	b.WriteString(m.theme.Muted.Render("Save Location: ") + m.theme.Value.Render(m.destDir) + "\n\n")
+
+	items := []struct {
+		key, title, desc string
+	}{
+		{"1", "Archive Profile / Post / Reel", "Lookup details, pick sections, choose drive & download"},
+		{"2", "Manage Archives", "Audit health, clean .part/.temp files, organize folders"},
+		{"3", "Cookies Vault (Auth Setup)", "Attach cookies.txt or 1-click Firefox import for stories"},
+		{"4", "Choose Drive & Folder", "Browse C:\\, D:\\, V:\\ & create subfolders"},
+		{"5", "System Diagnostics (Doctor)", "Zero-network health check (SQLite, drives, auth, FFmpeg)"},
+		{"6", "Settings", "ZIP, manifest, dedupe reels, workers & pacing"},
+	}
+
+	for i, it := range items {
+		line := fmt.Sprintf("%s  %-30s  %s", m.theme.MenuKey.Render("["+it.key+"]"), it.title, m.theme.Muted.Render(it.desc))
+		if i == m.menuCursor {
+			b.WriteString(m.theme.MenuSelected.Render("▸ "+line) + "\n")
+		} else {
+			b.WriteString(m.theme.MenuItem.Render("  "+line) + "\n")
+		}
+	}
+
+	if m.toastMsg != "" {
+		b.WriteString("\n" + m.theme.StatusOK.Render("✓ "+m.toastMsg))
+	}
+	if m.toastErr != "" {
+		b.WriteString("\n" + m.theme.StatusErr.Render("✕ "+m.toastErr))
+	}
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("↑/↓", "navigate", "Enter / 1–6", "open", "Ctrl+C", "seal & exit Vault"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) viewTargetInput() string {
+	var b strings.Builder
+	b.WriteString(m.theme.Title.Render("◈ ENTER INSTAGRAM TARGET") + "\n\n")
+	b.WriteString(m.theme.Label.Render("Accepts: @username, username, profile URL, /reel/, /p/, /tv/, /stories/, or numeric ID\n\n"))
+	b.WriteString(m.targetInput.View() + "\n")
+	if m.targetErr != "" {
+		b.WriteString("\n" + m.theme.StatusErr.Render("✕ "+m.targetErr))
+	}
+	if len(m.cfg.RecentTargets) > 0 {
+		b.WriteString("\n\n" + m.theme.Muted.Render("Recent: "+strings.Join(m.cfg.RecentTargets[:minInt(len(m.cfg.RecentTargets), 5)], ", ")+"  (Tab fills latest)"))
+	}
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "lookup & preview", "Tab", "fill recent", "Esc", "back to Vault"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) viewPreview() string {
+	var b strings.Builder
+	if m.preview.SingleMedia != nil {
+		sm := m.preview.SingleMedia
+		b.WriteString(m.theme.Title.Render("◈ SINGLE MEDIA PREVIEW") + "\n\n")
+		b.WriteString(fmt.Sprintf("%s @%s  •  ID: %s  •  Slides: %d\n", m.theme.Value.Render(string(m.activeTgt.MediaKind)), sm.OwnerUser, sm.PostID, len(sm.Slides)))
+		if sm.Caption != "" {
+			b.WriteString(m.theme.Muted.Render(fsutil.MiddleEllipsis(strings.ReplaceAll(sm.Caption, "\n", " "), 72)) + "\n")
+		}
+	} else if p := m.preview.Profile; p != nil {
+		badge := "Public"
+		if p.IsPrivate {
+			badge = "Private"
+		}
+		ver := ""
+		if p.IsVerified {
+			ver = " ✓"
+		}
+		b.WriteString(m.theme.Title.Render(fmt.Sprintf("◈ @%s%s (%s)", p.Username, ver, p.FullName)) + "\n")
+		b.WriteString(m.theme.Muted.Render(fmt.Sprintf("ID: %d  •  %s  •  Followers: %d  •  Following: %d  •  Reported Media: %d",
+			p.ID, badge, p.FollowerCount, p.FollowingCount, p.MediaCount)) + "\n\n")
+
+		b.WriteString(fmt.Sprintf("Posts scanned:   %s\n", formatEstimate(m.preview.PostsCount)))
+		b.WriteString(fmt.Sprintf("Reels count:     %s\n", formatEstimate(m.preview.ReelsCount)))
+		b.WriteString(fmt.Sprintf("Videos seen:     %s  (Carousels: %d)\n", formatEstimate(m.preview.VideosCount), m.preview.CarouselCount))
+	}
+
+	var chosen []string
+	for _, s := range target.AllSections {
+		if m.selectedSec[s] {
+			chosen = append(chosen, s)
+		}
+	}
+	b.WriteString("\n" + m.theme.Label.Render("Sections: ") + m.theme.Value.Render(strings.Join(chosen, " • ")) + "\n")
+	b.WriteString(m.theme.Label.Render("Default Dest: ") + m.theme.Value.Render(m.destDir) + "\n")
+
+	for _, w := range m.preview.Warnings {
+		b.WriteString("\n" + m.theme.StatusWarn.Render("⚠ "+w))
+	}
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "choose drive & start", "s", "pick sections", "f", "full scan", "c", "cookies", "Esc", "menu"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func formatEstimate(e instagram.CountEstimate) string {
+	if !e.Known {
+		if e.Note != "" {
+			return "unknown (" + e.Note + ")"
+		}
+		return "unknown"
+	}
+	if e.Partial {
+		return fmt.Sprintf("%d+ (quick preview)", e.Count)
+	}
+	return fmt.Sprintf("%d (exact)", e.Count)
+}
+
+func (m Model) viewSections() string {
+	var b strings.Builder
+	b.WriteString(m.theme.Title.Render("◈ SELECT SECTIONS TO ARCHIVE") + "\n\n")
+	for i, s := range target.AllSections {
+		box := "[ ]"
+		if m.selectedSec[s] {
+			box = "[x]"
+		}
+		note := ""
+		if target.IsAuthOnly(s) && !m.jar.IsAuthenticated() {
+			note = " (requires cookies.txt)"
+		}
+		line := fmt.Sprintf("%s  %-12s%s", box, s, m.theme.Muted.Render(note))
+		if i == m.secCursor {
+			b.WriteString(m.theme.MenuSelected.Render("▸ "+line) + "\n")
+		} else {
+			b.WriteString(m.theme.MenuItem.Render("  "+line) + "\n")
+		}
+	}
+	b.WriteString("\n" + m.theme.RenderHelpBar("↑/↓", "move", "Space", "toggle", "a", "all", "p", "public defaults", "Enter", "done"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) viewSummary() string {
+	var b strings.Builder
+	if m.syncErr != nil {
+		b.WriteString(m.theme.StatusErr.Render("✕ ARCHIVE STOPPED: "+m.syncErr.Error()) + "\n\n")
+	} else if m.syncRes.Complete {
+		b.WriteString(m.theme.StatusOK.Render("✓ ARCHIVE COMPLETE — We have 0% of 100% remaining") + "\n\n")
+	} else {
+		b.WriteString(m.theme.StatusWarn.Render("⚠ ARCHIVE PARTIAL / PAUSED") + "\n\n")
+	}
+	r := m.syncRes
+	b.WriteString(fmt.Sprintf("Folder:      %s\n", r.ArchiveDir))
+	if r.ZipPath != "" {
+		b.WriteString(fmt.Sprintf("ZIP Archive: %s\n", r.ZipPath))
+	}
+	if r.ManifestPath != "" {
+		b.WriteString(fmt.Sprintf("Manifest:    %s\n", r.ManifestPath))
+	}
+	b.WriteString(fmt.Sprintf("Downloaded:  %d   Skipped: %d   Failed: %d   Data: %s   Elapsed: %s\n",
+		r.Downloaded, r.Skipped, r.Failed, fsutil.FormatBytes(r.BytesDownloaded), fsutil.FormatDuration(r.Elapsed)))
+	if r.StoppedReason != "" {
+		b.WriteString("\n" + m.theme.StatusWarn.Render("Reason: "+r.StoppedReason))
+	}
+	for sec, msg := range r.SectionErrors {
+		b.WriteString("\n" + m.theme.StatusWarn.Render(fmt.Sprintf("  • %s: %s", sec, msg)))
+	}
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter / Esc", "return to Vault Menu", "Ctrl+C", "exit"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) viewArchives() string {
+	var b strings.Builder
+	b.WriteString(m.theme.Title.Render("◈ ARCHIVE MANAGER") + "\n")
+	b.WriteString(m.theme.Muted.Render("Root: ") + m.theme.Value.Render(m.manageRoot) + "\n\n")
+	opts := []string{
+		"Audit All Archives (check 0-byte, temp, corrupt JSON)",
+		"Audit & Clean Leftover .part/.temp/.ytdl Files",
+		"Organize Flat Files into Numbered Folders",
+		"Change Archives Root Folder (Drive Browser)",
+	}
+	for i, o := range opts {
+		if i == m.archiveCursor {
+			b.WriteString(m.theme.MenuSelected.Render("▸ "+o) + "\n")
+		} else {
+			b.WriteString(m.theme.MenuItem.Render("  "+o) + "\n")
+		}
+	}
+	if m.toastMsg != "" {
+		b.WriteString("\n" + m.theme.StatusOK.Render("✓ "+m.toastMsg))
+	}
+	if m.toastErr != "" {
+		b.WriteString("\n" + m.theme.StatusErr.Render("✕ "+m.toastErr))
+	}
+	if len(m.auditReports) > 0 {
+		b.WriteString("\n\n")
+		for _, rep := range m.auditReports {
+			status := m.theme.StatusOK.Render("OK")
+			if !rep.Healthy() {
+				status = m.theme.StatusWarn.Render("WARN")
+			}
+			b.WriteString(fmt.Sprintf("  %s  %-22s  %d media  %s  (0b:%d temp:%d badJSON:%d cleaned:%d)\n",
+				status, filepath.Base(rep.Folder), rep.MediaFiles, fsutil.FormatBytes(rep.TotalBytes),
+				len(rep.ZeroByteFiles), len(rep.TempFiles), len(rep.CorruptJSON), rep.CleanedFiles))
+		}
+	}
+	b.WriteString("\n" + m.theme.RenderHelpBar("↑/↓", "move", "Enter", "run", "Esc", "back to Vault"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) viewDoctor() string {
+	var b strings.Builder
+	b.WriteString(m.theme.Title.Render("◈ SYSTEM DIAGNOSTICS (ZERO-NETWORK)") + "\n\n")
+	b.WriteString(doctor.FormatReport(m.doctorChecks))
+	b.WriteString("\n" + m.theme.RenderHelpBar("r", "re-run", "Esc / Enter", "back to Vault"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) viewSettings() string {
+	var b strings.Builder
+	b.WriteString(m.theme.Title.Render("◈ VAULT SETTINGS") + "\n\n")
+	rows := []string{
+		fmt.Sprintf("Create ZIP Archive:    %v", !m.cfg.NoZip),
+		fmt.Sprintf("Write Manifest JSON:   %v", m.cfg.WriteManifest),
+		fmt.Sprintf("Deduplicate Reels:     %v", m.cfg.DedupeReels),
+		fmt.Sprintf("Download Workers:      %d", m.cfg.MaxWorkers),
+		fmt.Sprintf("API Polite Delay:      %.1fs", m.cfg.DelaySeconds),
+	}
+	for i, r := range rows {
+		if i == m.settingsCursor {
+			b.WriteString(m.theme.MenuSelected.Render("▸ "+r) + "\n")
+		} else {
+			b.WriteString(m.theme.MenuItem.Render("  "+r) + "\n")
+		}
+	}
+	b.WriteString("\n" + m.theme.RenderHelpBar("↑/↓", "move", "Enter / Space", "toggle/cycle", "Esc", "save & back"))
+	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
