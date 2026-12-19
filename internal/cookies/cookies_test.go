@@ -104,6 +104,25 @@ func TestLoadFileTrimsQuotes(t *testing.T) {
 	}
 }
 
+func TestParseNetscapeAllDomainsWithEmptyValueAndBadOtherLine(t *testing.T) {
+	future := time.Now().Add(24 * time.Hour).Unix()
+	content := fmt.Sprintf(`# Netscape HTTP Cookie File
+.other.example	TRUE	/	FALSE	%d	emptyval	
+malformed_non_ig_line_without_tabs
+.instagram.com	TRUE	/	TRUE	%d	sessionid	sess_val_ok
+.instagram.com	TRUE	/	TRUE	%d	csrftoken	csrf_val_ok
+.instagram.com	TRUE	/	TRUE	%d	ds_user_id	123456
+`, future, future, future, future)
+
+	jar, err := ParseNetscape(strings.NewReader(content), "all-domains.txt")
+	if err != nil {
+		t.Fatalf("ParseNetscape failed on all-domains export: %v", err)
+	}
+	if len(jar.Cookies) != 3 || !jar.IsAuthenticated() {
+		t.Fatalf("expected 3 authenticated IG cookies, got %+v", jar.Summary(time.Now()))
+	}
+}
+
 func TestLoadFromFirefoxProfiles(t *testing.T) {
 	root := t.TempDir()
 	oldProf := filepath.Join(root, "old.default")

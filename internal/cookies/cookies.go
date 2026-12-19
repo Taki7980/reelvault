@@ -232,20 +232,26 @@ func ParseNetscape(r io.Reader, source string) (*Jar, error) {
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		raw := strings.TrimRight(scanner.Text(), "\r\n")
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			continue
 		}
 		httpOnly := false
-		if strings.HasPrefix(line, "#HttpOnly_") {
+		line := raw
+		if strings.HasPrefix(trimmed, "#HttpOnly_") {
 			httpOnly = true
-			line = strings.TrimPrefix(line, "#HttpOnly_")
-		} else if strings.HasPrefix(line, "#") {
+			line = strings.TrimPrefix(strings.TrimLeft(raw, " "), "#HttpOnly_")
+		} else if strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 
 		fields := strings.Split(line, "\t")
 		if len(fields) < 7 {
+			// Skip malformed lines for unrelated domains in all-domains browser exports.
+			if !strings.Contains(strings.ToLower(line), "instagram.com") {
+				continue
+			}
 			return nil, fmt.Errorf("cookies: malformed line %d in %s (details redacted to protect credentials)", lineNum, source)
 		}
 
