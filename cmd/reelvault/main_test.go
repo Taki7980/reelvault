@@ -68,3 +68,30 @@ func TestParseDateBound(t *testing.T) {
 		t.Fatal("expected error for invalid date")
 	}
 }
+
+func TestApplyModePreset(t *testing.T) {
+	f := cliFlags{mode: "safe", workers: 4, delay: 1.5, retries: 2}
+	if err := applyModePreset(&f, map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	if f.workers != 2 || f.delay != 2.5 || f.retries != 3 {
+		t.Fatalf("unexpected safe preset: %+v", f)
+	}
+
+	// Explicit --workers overrides preset value while other fields follow preset.
+	f2 := cliFlags{mode: "fast", workers: 6, delay: 1.5, retries: 2}
+	if err := applyModePreset(&f2, map[string]bool{"workers": true}); err != nil {
+		t.Fatal(err)
+	}
+	if f2.workers != 6 || f2.delay != 0.8 || f2.retries != 2 {
+		t.Fatalf("unexpected fast preset with override: %+v", f2)
+	}
+
+	f3 := cliFlags{mode: "turbo"}
+	if err := applyModePreset(&f3, map[string]bool{}); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+	if code := run([]string{"--mode", "invalid", "@demo"}); code != 2 {
+		t.Fatalf("invalid --mode exit=%d, want 2", code)
+	}
+}

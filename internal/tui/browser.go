@@ -307,70 +307,70 @@ func pathPlaceholder(mode BrowserMode) string {
 
 func (m BrowserModel) View(th Theme, width int) string {
 	var b strings.Builder
-	b.WriteString(th.Title.Render("◈ "+m.Title) + "\n\n")
+	b.WriteString(th.RenderBreadcrumb("Vault", m.Title) + "\n\n")
 
 	if m.Stage == stageNewFolder {
-		b.WriteString(th.Label.Render("Parent folder: ") + th.Value.Render(m.Current) + "\n\n")
-		b.WriteString(th.Label.Render("New subfolder name:\n"))
+		b.WriteString(th.Label.Render("Parent  ") + th.Value.Render(m.Current) + "\n\n")
+		b.WriteString(th.Label.Render("New subfolder name\n"))
 		b.WriteString(m.input.View() + "\n")
 		if m.ErrMsg != "" {
-			b.WriteString("\n" + th.StatusErr.Render("✕ "+m.ErrMsg))
+			b.WriteString("\n" + th.StatusErr.Render("● "+m.ErrMsg))
 		}
 		b.WriteString("\n\n" + th.RenderHelpBar("Enter", "create & open", "Esc", "cancel"))
-		return th.PanelActive.Width(minInt(width-4, 88)).Render(b.String())
+		return th.PanelActive.Width(minInt(width-4, 92)).Render(b.String())
 	}
 
 	if m.Stage == stagePastePath {
-		b.WriteString(th.Label.Render("Paste or type path (quotes auto-stripped):\n\n"))
+		b.WriteString(th.Label.Render("Paste or type a path (surrounding quotes are stripped automatically):\n\n"))
 		b.WriteString(m.input.View() + "\n")
 		if m.ErrMsg != "" {
-			b.WriteString("\n" + th.StatusErr.Render("✕ "+m.ErrMsg))
+			b.WriteString("\n" + th.StatusErr.Render("● "+m.ErrMsg))
 		}
-		b.WriteString("\n\n" + th.RenderHelpBar("Enter", "confirm path", "Esc", "cancel"))
-		return th.PanelActive.Width(minInt(width-4, 88)).Render(b.String())
+		b.WriteString("\n\n" + th.RenderHelpBar("Enter", "confirm", "Esc", "cancel"))
+		return th.PanelActive.Width(minInt(width-4, 92)).Render(b.String())
 	}
 
 	if m.Stage == stageDrives {
-		b.WriteString(th.Label.Render("Select a drive to browse:") + "\n\n")
+		b.WriteString(th.Label.Render("Select a drive") + "\n\n")
 		if len(m.Drives) == 0 {
-			b.WriteString(th.Muted.Render("  (No drives detected — press p to type a path directly)") + "\n")
+			b.WriteString(th.Muted.Render("  No drives detected — press p to enter a path.") + "\n")
 		}
 		for i, d := range m.Drives {
 			label := d.Root
 			if d.Label != "" {
-				label += fmt.Sprintf("  [%s]", d.Label)
+				label += "  " + th.Muted.Render(d.Label)
 			}
 			if d.TotalBytes > 0 {
-				label += fmt.Sprintf("  —  %s free / %s", fsutil.FormatBytesUint(d.FreeBytes), fsutil.FormatBytesUint(d.TotalBytes))
+				label += fmt.Sprintf("   ·   %s free of %s", fsutil.FormatBytesUint(d.FreeBytes), fsutil.FormatBytesUint(d.TotalBytes))
 			}
 			if i == m.Cursor {
-				b.WriteString(th.MenuSelected.Render("▸ "+label) + "\n")
+				b.WriteString(th.MenuSelected.Render("▎ "+label) + "\n")
 			} else {
 				b.WriteString(th.MenuItem.Render("  "+label) + "\n")
 			}
 		}
 		if m.ErrMsg != "" {
-			b.WriteString("\n" + th.StatusErr.Render("✕ "+m.ErrMsg) + "\n")
+			b.WriteString("\n" + th.StatusErr.Render("● "+m.ErrMsg) + "\n")
 		}
-		b.WriteString("\n" + th.RenderHelpBar("↑/↓", "move", "Enter", "open drive", "p", "type path", "Esc", "back"))
-		return th.PanelActive.Width(minInt(width-4, 88)).Render(b.String())
+		b.WriteString("\n" + th.RenderHelpBar("↑↓", "move", "Enter", "open drive", "p", "type path", "Esc", "back"))
+		return th.PanelActive.Width(minInt(width-4, 92)).Render(b.String())
 	}
 
 	// stageEntries
-	b.WriteString(th.Label.Render("Path: ") + th.Value.Render(m.Current) + "\n")
+	b.WriteString(th.Label.Render("Location  ") + th.Value.Render(m.Current) + "\n")
 	if m.InfoMsg != "" {
-		b.WriteString(th.StatusOK.Render("✓ "+m.InfoMsg) + "\n")
+		b.WriteString(th.StatusOK.Render("● "+m.InfoMsg) + "\n")
 	}
 	if m.ErrMsg != "" {
-		b.WriteString(th.StatusErr.Render("✕ "+m.ErrMsg) + "\n")
+		b.WriteString(th.StatusErr.Render("● "+m.ErrMsg) + "\n")
 	}
-	b.WriteString("\n")
+	b.WriteString(th.RenderDivider(minInt(width-12, 82)) + "\n")
 
 	if len(m.Entries) == 0 {
 		if m.Mode == BrowserSelectCookieFile {
-			b.WriteString(th.Muted.Render("  (No subfolders or .txt files here)") + "\n")
+			b.WriteString(th.Muted.Render("  No subfolders or .txt files here.") + "\n")
 		} else {
-			b.WriteString(th.Muted.Render("  (Empty folder — press s to save here, or n to create a subfolder)") + "\n")
+			b.WriteString(th.Muted.Render("  Empty folder — press s to select here, or n to create a subfolder.") + "\n")
 		}
 	} else {
 		rows := m.visibleRows()
@@ -380,32 +380,33 @@ func (m BrowserModel) View(th Theme, width int) string {
 		}
 		for i := m.Scroll; i < end; i++ {
 			e := m.Entries[i]
-			icon := "📁 "
+			icon := "▸ "
 			suffix := ""
 			if !e.IsDir {
-				icon = "📄 "
-				suffix = fmt.Sprintf("  (%s)", fsutil.FormatBytes(e.Size))
+				icon = "  "
+				suffix = "  " + th.Muted.Render(fsutil.FormatBytes(e.Size))
 			}
-			line := icon + e.Name + suffix
-			if len(line) > 74 {
-				line = fsutil.MiddleEllipsis(line, 74)
+			name := e.Name
+			if len(name) > 62 {
+				name = fsutil.MiddleEllipsis(name, 62)
 			}
+			line := icon + name + suffix
 			if i == m.Cursor {
-				b.WriteString(th.MenuSelected.Render("▸ "+line) + "\n")
+				b.WriteString(th.MenuSelected.Render("▎ "+line) + "\n")
 			} else {
 				b.WriteString(th.MenuItem.Render("  "+line) + "\n")
 			}
 		}
 		if len(m.Entries) > rows {
-			b.WriteString(th.Muted.Render(fmt.Sprintf("  ... showing %d–%d of %d items", m.Scroll+1, end, len(m.Entries))) + "\n")
+			b.WriteString(th.Muted.Render(fmt.Sprintf("  %d–%d of %d items", m.Scroll+1, end, len(m.Entries))) + "\n")
 		}
 	}
 
 	b.WriteString("\n")
 	if m.Mode == BrowserSelectFolder {
-		b.WriteString(th.RenderHelpBar("↑/↓", "move", "Enter", "open", "s/Space", "select THIS folder", "n", "new folder", "←", "up", "d", "drives", "p", "paste path", "Esc", "back"))
+		b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "open", "s", "select", "n", "new folder", "←", "up", "d", "drives", "p", "path", "Esc", "back"))
 	} else {
-		b.WriteString(th.RenderHelpBar("↑/↓", "move", "Enter", "open/pick", "←", "up", "d", "drives", "p", "paste path", "Esc", "back"))
+		b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "open / pick", "←", "up", "d", "drives", "p", "path", "Esc", "back"))
 	}
-	return th.PanelActive.Width(minInt(width-4, 88)).Render(b.String())
+	return th.PanelActive.Width(minInt(width-4, 92)).Render(b.String())
 }

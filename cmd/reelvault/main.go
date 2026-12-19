@@ -62,6 +62,7 @@ type cliFlags struct {
 	retryWait          float64
 	delay              float64
 	workers            int
+	mode               string
 }
 
 func main() {
@@ -135,6 +136,7 @@ func run(args []string) int {
 	fs.Float64Var(&f.retryWait, "retry-wait", 20.0, "Base retry backoff wait in seconds")
 	fs.Float64Var(&f.delay, "delay", 1.5, "Minimum jittered delay between API calls in seconds")
 	fs.IntVar(&f.workers, "workers", 4, "Concurrent CDN media download workers (1..8)")
+	fs.StringVar(&f.mode, "mode", "balanced", "Throughput preset: safe (2w/2.5s/3r), balanced (4w/1.5s/2r), fast (8w/0.8s/2r)")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -142,6 +144,14 @@ func run(args []string) int {
 	if f.version {
 		fmt.Printf("reelvault %s (pure-go)\n", version.Version)
 		return 0
+	}
+	setFlags := make(map[string]bool)
+	fs.Visit(func(fl *flag.Flag) {
+		setFlags[fl.Name] = true
+	})
+	if err := applyModePreset(&f, setFlags); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
 	}
 	if f.onlyVideos && f.onlyPhotos {
 		fmt.Fprintln(os.Stderr, "error: --only-videos and --only-photos are mutually exclusive")
@@ -436,6 +446,38 @@ func run(args []string) int {
 		}
 	}
 	return exitCode
+}
+
+func applyModePreset(f *cliFlags, explicit map[string]bool) error {
+	switch strings.ToLower(strings.TrimSpace(f.mode)) {
+	case "", "balanced":
+		// Defaults already match balanced (4 workers, 1.5s delay, 2 retries).
+		return nil
+	case "safe":
+		if !explicit["workers"] {
+			f.workers = 2
+		}
+		if !explicit["delay"] {
+			f.delay = 2.5
+		}
+		if !explicit["retries"] {
+			f.retries = 3
+		}
+		return nil
+	case "fast":
+		if !explicit["workers"] {
+			f.workers = 8
+		}
+		if !explicit["delay"] {
+			f.delay = 0.8
+		}
+		if !explicit["retries"] {
+			f.retries = 2
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid --mode %q (expected safe, balanced, or fast)", f.mode)
+	}
 }
 
 func parseDateBound(raw string, endOfDay bool) (*time.Time, error) {

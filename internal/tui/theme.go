@@ -6,20 +6,20 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-// Vault palette — forged titanium, brushed gold/amber, emerald seal, cyber cyan, crimson alert.
+// Apple-inspired dark palette: quiet graphite neutrals, alabaster text,
+// single signature SF Blue accent, and restrained semantic indicators.
 var (
-	colorGold     = lipgloss.Color("#F5C451")
-	colorAmber    = lipgloss.Color("#D99B26")
-	colorCyan     = lipgloss.Color("#38BDF8")
-	colorEmerald  = lipgloss.Color("#34D399")
-	colorCrimson  = lipgloss.Color("#F87171")
-	colorSteel    = lipgloss.Color("#94A3B8")
-	colorDim      = lipgloss.Color("#64748B")
-	colorBright   = lipgloss.Color("#F1F5F9")
-	colorBorder   = lipgloss.Color("#334155")
-	colorBorderHi = lipgloss.Color("#F5C451")
-	colorBgPanel  = lipgloss.Color("#0F172A")
-	colorBgActive = lipgloss.Color("#1E293B")
+	colorAccent   = lipgloss.Color("#0A84FF") // SF Blue — active focus & progress
+	colorAccent2  = lipgloss.Color("#5AC8FA") // Soft sky tint — gradient tail
+	colorSuccess  = lipgloss.Color("#30D158") // Semantic green — active / OK
+	colorCaution  = lipgloss.Color("#FF9F0A") // Semantic amber — warnings
+	colorDanger   = lipgloss.Color("#FF453A") // Semantic coral — errors
+	colorPrimary  = lipgloss.Color("#F5F5F7") // Alabaster — primary text
+	colorSecond   = lipgloss.Color("#A1A1A6") // Cool silver — secondary labels
+	colorTertiary = lipgloss.Color("#6E6E73") // Muted graphite — hints & chrome
+	colorHairline = lipgloss.Color("#2C2C2E") // Quiet 1px-equivalent hairline
+	colorSurface  = lipgloss.Color("#1C1C1E") // Elevated dark card surface
+	colorSelected = lipgloss.Color("#2A2A2E") // Soft selection pill surface
 )
 
 type Theme struct {
@@ -63,8 +63,8 @@ func NewTheme(noColor bool) Theme {
 			BadgeWarn:    bold,
 			BadgeOK:      bold,
 			BadgeErr:     bold,
-			Panel:        plain.Border(lipgloss.NormalBorder()).Padding(0, 1),
-			PanelActive:  plain.Border(lipgloss.DoubleBorder()).Padding(0, 1),
+			Panel:        plain.Border(lipgloss.NormalBorder()).Padding(1, 2),
+			PanelActive:  plain.Border(lipgloss.RoundedBorder()).Padding(1, 2),
 			Title:        bold,
 			Label:        plain,
 			Value:        bold,
@@ -84,97 +84,119 @@ func NewTheme(noColor bool) Theme {
 	}
 
 	return Theme{
-		VaultDoor:    lipgloss.NewStyle().Foreground(colorGold).Bold(true),
-		Logo:         lipgloss.NewStyle().Foreground(colorBright).Bold(true),
-		Subtitle:     lipgloss.NewStyle().Foreground(colorCyan),
-		BadgeAuth:    lipgloss.NewStyle().Foreground(lipgloss.Color("#052E16")).Background(colorEmerald).Bold(true).Padding(0, 1),
-		BadgePublic:  lipgloss.NewStyle().Foreground(lipgloss.Color("#082F49")).Background(colorCyan).Bold(true).Padding(0, 1),
-		BadgeWarn:    lipgloss.NewStyle().Foreground(lipgloss.Color("#451A03")).Background(colorGold).Bold(true).Padding(0, 1),
-		BadgeOK:      lipgloss.NewStyle().Foreground(colorEmerald).Bold(true),
-		BadgeErr:     lipgloss.NewStyle().Foreground(colorCrimson).Bold(true),
-		Panel:        lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorBorder).Background(colorBgPanel).Padding(0, 2),
-		PanelActive:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorBorderHi).Background(colorBgPanel).Padding(0, 2),
-		Title:        lipgloss.NewStyle().Foreground(colorGold).Bold(true),
-		Label:        lipgloss.NewStyle().Foreground(colorSteel),
-		Value:        lipgloss.NewStyle().Foreground(colorBright).Bold(true),
-		Muted:        lipgloss.NewStyle().Foreground(colorDim),
-		MenuItem:     lipgloss.NewStyle().Foreground(colorSteel).Padding(0, 2),
-		MenuSelected: lipgloss.NewStyle().Foreground(colorBright).Background(colorBgActive).Bold(true).Padding(0, 2),
-		MenuKey:      lipgloss.NewStyle().Foreground(colorGold).Bold(true),
-		HelpBar:      lipgloss.NewStyle().Foreground(colorDim),
-		HelpKey:      lipgloss.NewStyle().Foreground(colorAmber).Bold(true),
-		StatusOK:     lipgloss.NewStyle().Foreground(colorEmerald).Bold(true),
-		StatusWarn:   lipgloss.NewStyle().Foreground(colorGold).Bold(true),
-		StatusErr:    lipgloss.NewStyle().Foreground(colorCrimson).Bold(true),
-		StatusInfo:   lipgloss.NewStyle().Foreground(colorCyan),
-		RemainText:   lipgloss.NewStyle().Foreground(colorCyan).Bold(true),
+		VaultDoor:    lipgloss.NewStyle().Foreground(colorSecond),
+		Logo:         lipgloss.NewStyle().Foreground(colorPrimary).Bold(true),
+		Subtitle:     lipgloss.NewStyle().Foreground(colorSecond),
+		BadgeAuth:    lipgloss.NewStyle().Foreground(colorSuccess).Bold(true),
+		BadgePublic:  lipgloss.NewStyle().Foreground(colorAccent2).Bold(true),
+		BadgeWarn:    lipgloss.NewStyle().Foreground(colorCaution).Bold(true),
+		BadgeOK:      lipgloss.NewStyle().Foreground(colorSuccess).Bold(true),
+		BadgeErr:     lipgloss.NewStyle().Foreground(colorDanger).Bold(true),
+		Panel:        lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorHairline).Background(colorSurface).Padding(1, 3),
+		PanelActive:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorHairline).Background(colorSurface).Padding(1, 3),
+		Title:        lipgloss.NewStyle().Foreground(colorPrimary).Bold(true),
+		Label:        lipgloss.NewStyle().Foreground(colorSecond),
+		Value:        lipgloss.NewStyle().Foreground(colorPrimary).Bold(true),
+		Muted:        lipgloss.NewStyle().Foreground(colorTertiary),
+		MenuItem:     lipgloss.NewStyle().Foreground(colorSecond).Padding(0, 2),
+		MenuSelected: lipgloss.NewStyle().Foreground(colorPrimary).Background(colorSelected).Bold(true).Padding(0, 2),
+		MenuKey:      lipgloss.NewStyle().Foreground(colorAccent).Bold(true),
+		HelpBar:      lipgloss.NewStyle().Foreground(colorTertiary),
+		HelpKey:      lipgloss.NewStyle().Foreground(colorSecond).Bold(true),
+		StatusOK:     lipgloss.NewStyle().Foreground(colorSuccess).Bold(true),
+		StatusWarn:   lipgloss.NewStyle().Foreground(colorCaution).Bold(true),
+		StatusErr:    lipgloss.NewStyle().Foreground(colorDanger).Bold(true),
+		StatusInfo:   lipgloss.NewStyle().Foreground(colorAccent2),
+		RemainText:   lipgloss.NewStyle().Foreground(colorAccent).Bold(true),
 	}
 }
 
-// VaultDoorArt is our mechanical bank-vault centerpiece (compact enough for 80-col terminals).
-const VaultDoorArt = `
-   ╔══════════════════════╗
-   ║  ┌────────────────┐  ║
-   ║  │   ░▒▓█▀▀█▓▒░   │  ║
-   ║  │  ▒▓  ╱│╲   ▓▒  │  ║
-   ║  │  █ ──(◈)──  █  │  ║
-   ║  │  ▒▓  ╲│╱   ▓▒  │  ║
-   ║  │   ░▒▓█▄▄█▓▒░   │  ║
-   ║  └────────────────┘  ║
-   ║  ◈ ══[ SEALED ]══ ◈  ║
-   ╚══════════════════════╝`
+// VaultDoorArt is a refined, minimalist precision-machined vault dial emblem.
+const VaultDoorArt = `╭──────────────────╮
+│   ╭──────────╮   │
+│   │  ╲ │ ╱   │   │
+│   │ ── ◈ ──  │   │
+│   │  ╱ │ ╲   │   │
+│   ╰──────────╯   │
+│    REELVAULT     │
+╰──────────────────╯`
 
-const VaultLogoArt = `
- ____            ___     __          ____  __
-|  _ \ ___  ___ | \ \   / /_ _ _   _| |_ \| |_
-| |_) / _ \/ _ \| |\ \ / / _' | | | | |_) | __|
-|  _ <  __/  __/| | \ V / (_| | |_| |  __/| |_
-|_| \_\___|\___||_|  \_/ \__,_|\__,_|_|    \__|
-`
-
-// RenderVaultBanner renders the wide side-by-side vault door + logo or compact stacked banner.
+// RenderVaultBanner renders a calm, balanced header with generous breathing room
+// and a subtle hairline rule separating chrome from workspace content.
 func (t Theme) RenderVaultBanner(width int, version string, authBadge string, ffmpegLabel string) string {
-	door := strings.TrimPrefix(VaultDoorArt, "\n")
+	ruleWidth := minInt(maxInt(width-4, 48), 92)
+	divider := t.Muted.Render(strings.Repeat("─", ruleWidth))
+
 	if width < 76 {
 		var b strings.Builder
-		b.WriteString(t.VaultDoor.Render("╔══ ◈ REELVAULT ◈ ══╗") + "\n")
-		b.WriteString(t.Subtitle.Render("  Instagram Archiver  v"+version) + "  " + authBadge + "\n")
-		b.WriteString(t.Muted.Render("  Pure-Go Engine • " + ffmpegLabel + " • Ctrl+C to exit"))
+		b.WriteString(t.Logo.Render("◈ ReelVault") + "  " + t.Muted.Render("v"+version) + "  " + authBadge + "\n")
+		b.WriteString(t.Muted.Render(ffmpegLabel+" · Ctrl+C to quit") + "\n")
+		b.WriteString(divider)
 		return b.String()
 	}
 
-	titleBlock := strings.Join([]string{
-		t.Title.Render("  ██████╗ ███████╗███████╗██╗     ██╗   ██╗ █████╗ ██╗   ██╗██╗  ████████╗"),
-		t.Title.Render("  ██╔══██╗██╔════╝██╔════╝██║     ██║   ██║██╔══██╗██║   ██║██║  ╚══██╔══╝"),
-		t.Logo.Render("  ██████╔╝█████╗  █████╗  ██║     ██║   ██║███████║██║   ██║██║     ██║   "),
-		t.Logo.Render("  ██╔══██╗██╔══╝  ██╔══╝  ██║     ╚██╗ ██╔╝██╔══██║██║   ██║██║     ██║   "),
-		t.Subtitle.Render("  ██║  ██║███████╗███████╗███████╗ ╚████╔╝ ██║  ██║╚██████╔╝███████╗██║   "),
-		t.Subtitle.Render("  ╚═╝  ╚═╝╚══════╝╚══════╝╚══════╝  ╚═══╝  ╚═╝  ╚═╝ ╚═════╝ ╚══════╝╚═╝   "),
-		"",
-		"  " + authBadge + "  " + t.Muted.Render("v"+version+" • Single-Binary Go Engine • "+ffmpegLabel),
-		"  " + t.Muted.Render("Persistent Vault Session — Press ") + t.HelpKey.Render("Ctrl+C") + t.Muted.Render(" anytime to seal & exit"),
-	}, "\n")
+	door := t.VaultDoor.Render(VaultDoorArt)
 
-	if width < 106 {
-		// Medium width: vault door above compact header
-		compactTitle := strings.Join([]string{
-			t.Title.Render("◈  R E E L V A U L T  ◈"),
-			t.Subtitle.Render("Instagram Archiver  v" + version),
-			authBadge,
-			t.Muted.Render("Single-Binary Go • " + ffmpegLabel),
-			t.Muted.Render("Press Ctrl+C anytime to exit"),
+	if width < 102 {
+		meta := strings.Join([]string{
+			t.Logo.Render("ReelVault") + "  " + t.Muted.Render("v"+version),
+			t.Subtitle.Render("Private Instagram Archiver"),
+			"",
+			authBadge + t.Muted.Render("  ·  "+ffmpegLabel),
+			t.Muted.Render("Press ") + t.HelpKey.Render("Ctrl+C") + t.Muted.Render(" anytime to seal & exit"),
 		}, "\n")
-		return lipgloss.JoinHorizontal(lipgloss.Center, t.VaultDoor.Render(door), "   ", compactTitle)
+		return lipgloss.JoinHorizontal(lipgloss.Center, door, "   ", meta) + "\n" + divider
 	}
 
-	return lipgloss.JoinHorizontal(lipgloss.Center, t.VaultDoor.Render(door), "  ", titleBlock)
+	titleBlock := strings.Join([]string{
+		t.Logo.Render("  ╦═╗┌─┐┌─┐┬ ┬  ┬┌─┐┬ ┬┬ ┌┬┐"),
+		t.Logo.Render("  ╠╦╝├┤ ├┤ │ └┐┌┘├─┤│ ││  │ "),
+		t.Subtitle.Render("  ╩╚═└─┘└─┘┴─┘└┘ ┴ ┴└─┘┴─┘┴ "),
+		"",
+		"  " + authBadge + t.Muted.Render("  ·  v"+version+"  ·  Go Static Binary  ·  "+ffmpegLabel),
+		"  " + t.Muted.Render("Quiet, durable archiving. Press ") + t.HelpKey.Render("Ctrl+C") + t.Muted.Render(" anytime to seal & exit."),
+	}, "\n")
+
+	return lipgloss.JoinHorizontal(lipgloss.Center, door, "   ", titleBlock) + "\n" + divider
 }
 
-// RenderHelpBar renders a crisp bottom keybinding bar.
+// RenderBreadcrumb renders subtle wayfinding chrome (e.g. "Vault › Archive › Target").
+func (t Theme) RenderBreadcrumb(parts ...string) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	var out []string
+	for i, p := range parts {
+		if i == len(parts)-1 {
+			out = append(out, t.Value.Render(p))
+		} else {
+			out = append(out, t.Muted.Render(p))
+		}
+	}
+	return strings.Join(out, t.Muted.Render("  ›  "))
+}
+
+// RenderDivider returns a soft hairline rule matching the panel interior width.
+func (t Theme) RenderDivider(width int) string {
+	if width < 16 {
+		width = 16
+	}
+	return t.Muted.Render(strings.Repeat("─", width))
+}
+
+// RenderToggle renders a refined semantic on/off pill instead of raw booleans.
+func (t Theme) RenderToggle(on bool, labelOn, labelOff string) string {
+	if on {
+		return t.StatusOK.Render("● " + labelOn)
+	}
+	return t.Muted.Render("○ " + labelOff)
+}
+
+// RenderHelpBar renders a calm, low-noise shortcut footer.
 func (t Theme) RenderHelpBar(pairs ...string) string {
 	var parts []string
 	for i := 0; i+1 < len(pairs); i += 2 {
 		parts = append(parts, t.HelpKey.Render(pairs[i])+" "+t.HelpBar.Render(pairs[i+1]))
 	}
-	return strings.Join(parts, t.Muted.Render("  •  "))
+	return strings.Join(parts, t.Muted.Render("   ·   "))
 }

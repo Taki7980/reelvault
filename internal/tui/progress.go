@@ -14,7 +14,7 @@ import (
 )
 
 // FormatRemainingText returns the user-requested contextual phrasing:
-// e.g. "We have 42% of 100% remaining (58% complete)"
+// e.g. "We have 42% of 100% remaining (58.0% complete)"
 func FormatRemainingText(donePct float64) string {
 	if math.IsNaN(donePct) || math.IsInf(donePct, 0) {
 		donePct = 0
@@ -32,17 +32,16 @@ func FormatRemainingText(donePct float64) string {
 	return fmt.Sprintf("We have %.0f%% of 100%% remaining (%.1f%% complete)", math.Ceil(remPct-0.05), donePct)
 }
 
-// RenderContextualProgress renders a rich dual-bar download panel inside the Vault UI.
+// RenderContextualProgress renders a calm, high-clarity dual-bar progress card.
 func RenderContextualProgress(th Theme, overallBar, fileBar progress.Model, ev instagram.ProgressEvent, width int) string {
-	if width < 50 {
-		width = 50
+	cardWidth := minInt(maxInt(width-4, 54), 92)
+	innerWidth := cardWidth - 8
+	if innerWidth < 28 {
+		innerWidth = 28
 	}
-	barWidth := width - 14
-	if barWidth > 68 {
-		barWidth = 68
-	}
-	if barWidth < 20 {
-		barWidth = 20
+	barWidth := innerWidth
+	if barWidth > 72 {
+		barWidth = 72
 	}
 	overallBar.SetWidth(barWidth)
 	fileBar.SetWidth(barWidth)
@@ -71,55 +70,65 @@ func RenderContextualProgress(th Theme, overallBar, fileBar progress.Model, ev i
 		secLabel = "initializing"
 	}
 
-	b.WriteString(th.Title.Render(fmt.Sprintf("◈ %s", phaseLabel)))
+	b.WriteString(th.RenderBreadcrumb("Vault", "Progress", phaseLabel))
 	if ev.SectionTotal > 0 {
-		b.WriteString(th.Muted.Render(fmt.Sprintf("  •  Section %d/%d (%s)", maxInt(ev.SectionIndex, 1), ev.SectionTotal, secLabel)))
-	} else {
-		b.WriteString(th.Muted.Render("  •  " + secLabel))
+		b.WriteString(th.Muted.Render(fmt.Sprintf("   ·   Section %d of %d (%s)", maxInt(ev.SectionIndex, 1), ev.SectionTotal, secLabel)))
 	}
 	b.WriteString("\n\n")
 
-	// Exact requested contextual progress message
+	// Hero contextual progress line
 	b.WriteString(th.RemainText.Render(FormatRemainingText(donePct)))
 	b.WriteString("\n")
 	b.WriteString(overallBar.ViewAs(donePct / 100.0))
-	b.WriteString("\n")
-
-	// Item counters line
-	itemsText := fmt.Sprintf("Items: %d", ev.DoneItems)
-	if ev.TotalItems > 0 {
-		itemsText = fmt.Sprintf("Items: %d/%d", ev.DoneItems, ev.TotalItems)
-	}
-	statsLine := fmt.Sprintf("%s  •  ↓ %d saved  •  ↷ %d skipped  •  ✕ %d failed  •  Elapsed %s",
-		itemsText, ev.Downloaded, ev.Skipped, ev.Failed, formatDur(ev.Elapsed))
-	b.WriteString(th.Muted.Render(statsLine))
 	b.WriteString("\n\n")
 
-	// Active file transfer row
+	// Quiet tabular stats row
+	itemsText := fmt.Sprintf("%d", ev.DoneItems)
+	if ev.TotalItems > 0 {
+		itemsText = fmt.Sprintf("%d / %d", ev.DoneItems, ev.TotalItems)
+	}
+	b.WriteString(fmt.Sprintf("%s %s    %s %s    %s %s    %s %s    %s %s",
+		th.Muted.Render("Items"), th.Value.Render(itemsText),
+		th.Muted.Render("Saved"), th.StatusOK.Render(fmt.Sprintf("%d", ev.Downloaded)),
+		th.Muted.Render("Skipped"), th.Value.Render(fmt.Sprintf("%d", ev.Skipped)),
+		th.Muted.Render("Failed"), failedStyle(th, ev.Failed),
+		th.Muted.Render("Elapsed"), th.Value.Render(formatDur(ev.Elapsed)),
+	))
+
+	// Active transfer section separated by a hairline rule
 	fileName := ev.CurrentFile
 	if fileName == "" {
 		fileName = ev.Message
 	}
-	if len(fileName) > barWidth {
-		fileName = fileName[:barWidth-3] + "..."
+	if len(fileName) > barWidth-10 && barWidth > 14 {
+		fileName = fileName[:barWidth-13] + "..."
 	}
 	if fileName != "" {
-		b.WriteString(th.Label.Render("Active: ") + th.Value.Render(fileName) + "\n")
+		b.WriteString("\n\n" + th.RenderDivider(barWidth) + "\n")
+		b.WriteString(th.Label.Render("Transfer  ") + th.Value.Render(fileName) + "\n")
 		b.WriteString(fileBar.ViewAs(filePct) + "\n")
-		meta := fmt.Sprintf("%s / %s", formatSizeHuman(ev.FileDoneBytes), formatSizeOrUnknown(ev.FileTotalBytes))
+		meta := fmt.Sprintf("%s of %s", formatSizeHuman(ev.FileDoneBytes), formatSizeOrUnknown(ev.FileTotalBytes))
 		if ev.SpeedBPS > 0 {
-			meta += fmt.Sprintf("  •  %s/s", formatSizeHuman(int64(ev.SpeedBPS)))
+			meta += fmt.Sprintf("  ·  %s/s", formatSizeHuman(int64(ev.SpeedBPS)))
 		}
 		if ev.ETA > 0 {
-			meta += fmt.Sprintf("  •  ETA %s", formatDur(ev.ETA))
+			meta += fmt.Sprintf("  ·  %s remaining", formatDur(ev.ETA))
 		}
-		b.WriteString(th.Muted.Render(meta) + "\n")
+		b.WriteString(th.Muted.Render(meta))
 	}
 	if ev.Message != "" && ev.CurrentFile != "" {
-		b.WriteString("\n" + th.StatusInfo.Render(ev.Message))
+		b.WriteString("\n\n" + th.StatusInfo.Render(ev.Message))
 	}
 
-	return th.PanelActive.Width(minInt(width-4, 86)).Render(b.String())
+	return th.PanelActive.Width(cardWidth).Render(b.String())
+}
+
+func failedStyle(th Theme, n int64) string {
+	s := fmt.Sprintf("%d", n)
+	if n > 0 {
+		return th.StatusErr.Render(s)
+	}
+	return th.Muted.Render(s)
 }
 
 // PlainProgressSink writes line-buffered progress updates for non-TTY pipes or --json mode.

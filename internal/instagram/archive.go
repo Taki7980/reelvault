@@ -251,6 +251,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 
 	// Open pure-Go SQLite resume DB + atomic state.json
 	var st *store.Store
+	var archiveSet map[string]struct{}
 	statePath := filepath.Join(opts.OutputDir, folderName+".reelvault.state.json")
 	dbPath := filepath.Join(opts.OutputDir, folderName+".reelvault.sqlite3")
 	res.DBPath = dbPath
@@ -262,6 +263,9 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			return res, fmt.Errorf("open sqlite store: %w", err)
 		}
 		defer st.Close()
+		if opts.FastUpdate {
+			archiveSet, _ = st.LoadEntrySet(ctx)
+		}
 		if loaded, err := store.LoadState(statePath); err == nil && loaded.Cursors != nil {
 			resumeState = loaded
 		}
@@ -340,7 +344,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 
 		switch sec {
 		case "posts":
-			items, fetchErr = c.collectPosts(ctx, prof.ID, initialPosts, initialCursor, initialHasNext, cursor, opts, st, func(nc string) {
+			items, fetchErr = c.collectPosts(ctx, prof.ID, initialPosts, initialCursor, initialHasNext, cursor, opts, st, archiveSet, func(nc string) {
 				resumeState.Cursors[sec] = nc
 				_ = store.SaveState(statePath, resumeState)
 			}, func(n int) {
@@ -350,7 +354,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				postIDsForDedupe[it.PostID] = true
 			}
 		case "reels":
-			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, archiveSet, func(cur string) (map[string]any, error) {
 				return c.FetchClipsPage(ctx, prof.ID, cur)
 			}, func(nc string) {
 				resumeState.Cursors[sec] = nc
@@ -399,7 +403,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive tagged posts"
 				continue
 			}
-			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, archiveSet, func(cur string) (map[string]any, error) {
 				return c.FetchTaggedPage(ctx, prof.ID, cur)
 			}, func(nc string) {
 				resumeState.Cursors[sec] = nc
@@ -410,14 +414,14 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive saved posts"
 				continue
 			}
-			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, archiveSet, func(cur string) (map[string]any, error) {
 				return c.FetchSavedPage(ctx, cur)
 			}, func(nc string) {
 				resumeState.Cursors[sec] = nc
 				_ = store.SaveState(statePath, resumeState)
 			}, nil)
 		case "reposts":
-			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, archiveSet, func(cur string) (map[string]any, error) {
 				return c.FetchRepostsPage(ctx, prof.ID, cur)
 			}, func(nc string) {
 				resumeState.Cursors[sec] = nc
@@ -753,6 +757,7 @@ func (c *Client) collectPosts(
 	resumeCursor string,
 	opts SyncOptions,
 	st *store.Store,
+	archiveSet map[string]struct{},
 	onCursor func(string),
 	onCount func(int),
 ) ([]MediaItem, error) {
@@ -800,8 +805,8 @@ func (c *Client) collectPosts(
 		batch, next, more := ParseFeedResponse(doc, "posts")
 		stopFast := false
 		for _, it := range batch {
-			if opts.FastUpdate && st != nil && !it.IsPinned {
-				if hasArchivedItem(ctx, st, "posts", it, opts.DedupeReels) {
+			if opts.FastUpdate && (archiveSet != nil || st != nil) && !it.IsPinned {
+				if hasArchivedItem(ctx, st, archiveSet, "posts", it, opts.DedupeReels) {
 					stopFast = true
 					break
 				}
@@ -828,6 +833,7 @@ func (c *Client) collectPagedSection(
 	resumeCursor string,
 	opts SyncOptions,
 	st *store.Store,
+	archiveSet map[string]struct{},
 	fetch func(cursor string) (map[string]any, error),
 	onCursor func(string),
 	onCount func(int),
@@ -853,8 +859,8 @@ func (c *Client) collectPagedSection(
 			if seen[it.PostID] {
 				continue
 			}
-			if opts.FastUpdate && st != nil && !it.IsPinned {
-				if hasArchivedItem(ctx, st, section, it, opts.DedupeReels) {
+			if opts.FastUpdate && (archiveSet != nil || st != nil) && !it.IsPinned {
+				if hasArchivedItem(ctx, st, archiveSet, section, it, opts.DedupeReels) {
 					stopFast = true
 					break
 				}
@@ -891,91 +897,132 @@ func (c *Client) downloadSectionItems(
 	if len(items) == 0 {
 		return nil
 	}
+	type slideJob struct {
+		item       MediaItem
+		slide      Slide
+		slideCount int
+		hlDir      string
+		remaining  *atomic.Int32
+	}
+
+	jobs := make([]slideJob, 0, len(items))
+	var batchMu sync.Mutex
+	records := make([]store.MediaRecord, 0, len(items))
+	notify := func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
+		if emit != nil {
+			emit(phase, sec, secIdx, file, fDone, fTotal, speed, msg)
+		}
+	}
+
+	for _, item := range items {
+		hlDir := ""
+		if section == "highlights" && hlDirs != nil {
+			hlDir = hlDirs[item.HighlightID]
+		}
+		if !opts.NoMetadata && item.Raw != nil {
+			metaPath := layout.MetadataPath(archiveDir, section, opts.Flat, item.TakenAt, item.PostID, hlDir)
+			// Skip redundant JSON marshal + atomic temp write when sidecar already exists.
+			if fi, err := os.Stat(metaPath); err != nil || fi.Size() == 0 {
+				if rawBytes, err := json.MarshalIndent(item.Raw, "", "  "); err == nil {
+					_ = fsutil.AtomicWriteFile(metaPath, rawBytes, 0o644)
+				}
+			}
+		}
+		sc := len(item.Slides)
+		if sc == 0 {
+			atomic.AddInt64(totalDone, 1)
+			notify(PhaseDownload, section, secIdx, "", 0, 0, 0, "")
+			continue
+		}
+		rem := &atomic.Int32{}
+		rem.Store(int32(sc))
+		for _, sl := range item.Slides {
+			jobs = append(jobs, slideJob{
+				item:       item,
+				slide:      sl,
+				slideCount: sc,
+				hlDir:      hlDir,
+				remaining:  rem,
+			})
+		}
+	}
+
+	if len(jobs) == 0 {
+		return nil
+	}
+
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(opts.MaxWorkers)
 
-	var batchMu sync.Mutex
-	records := make([]store.MediaRecord, 0, len(items))
-
-	for _, item := range items {
-		it := item
+	for _, job := range jobs {
+		j := job
 		g.Go(func() error {
 			if gctx.Err() != nil {
 				return gctx.Err()
 			}
-			hlDir := ""
-			if section == "highlights" && hlDirs != nil {
-				hlDir = hlDirs[it.HighlightID]
-			}
-			if !opts.NoMetadata && it.Raw != nil {
-				metaPath := layout.MetadataPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, hlDir)
-				if rawBytes, err := json.MarshalIndent(it.Raw, "", "  "); err == nil {
-					_ = fsutil.AtomicWriteFile(metaPath, rawBytes, 0o644)
+			it := j.item
+			sl := j.slide
+			defer func() {
+				if j.remaining.Add(-1) == 0 {
+					atomic.AddInt64(totalDone, 1)
+					notify(PhaseDownload, section, secIdx, "", 0, 0, 0, "")
 				}
+			}()
+
+			entryKey := store.ArchiveKey(section, it.PostID, sl.MediaID, opts.DedupeReels)
+			dest := layout.MediaDestPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, sl.MediaID, sl.Index, j.slideCount, sl.Primary.Ext, false, j.hlDir)
+
+			// Skip if already present and non-empty
+			if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
+				atomic.AddInt64(totalSkipped, 1)
+				return nil
 			}
 
-			slideCount := len(it.Slides)
-			for _, sl := range it.Slides {
+			fileName := filepath.Base(dest)
+			dr, err := c.DownloadFile(gctx, sl.Primary.URL, dest, func(done, total int64, speed float64) {
+				notify(PhaseDownload, section, secIdx, fileName, done, total, speed, "Downloading "+fileName)
+			})
+			if err != nil {
 				if gctx.Err() != nil {
 					return gctx.Err()
 				}
-				entryKey := store.ArchiveKey(section, it.PostID, sl.MediaID, opts.DedupeReels)
-				dest := layout.MediaDestPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, sl.MediaID, sl.Index, slideCount, sl.Primary.Ext, false, hlDir)
-
-				// Skip if already present and non-empty
-				if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
-					atomic.AddInt64(totalSkipped, 1)
-					continue
-				}
-
-				fileName := filepath.Base(dest)
-				dr, err := c.DownloadFile(gctx, sl.Primary.URL, dest, func(done, total int64, speed float64) {
-					emit(PhaseDownload, section, secIdx, fileName, done, total, speed, "Downloading "+fileName)
-				})
-				if err != nil {
-					if gctx.Err() != nil {
-						return gctx.Err()
-					}
-					atomic.AddInt64(totalFailed, 1)
-					emit(PhaseDownload, section, secIdx, fileName, 0, 0, 0, "Failed: "+err.Error())
-					continue
-				}
-				atomic.AddInt64(totalDownloaded, 1)
-				atomic.AddInt64(totalBytes, dr.Bytes)
-
-				// Optional video thumbnail
-				if !opts.NoThumbnails && sl.IsVideo && sl.Thumbnail.URL != "" {
-					thumbDest := layout.MediaDestPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, sl.MediaID, sl.Index, slideCount, sl.Thumbnail.Ext, true, hlDir)
-					if fi, err := os.Stat(thumbDest); err != nil || fi.Size() == 0 {
-						if tdr, tErr := c.DownloadFile(gctx, sl.Thumbnail.URL, thumbDest, nil); tErr == nil {
-							atomic.AddInt64(totalBytes, tdr.Bytes)
-						}
-					}
-				}
-
-				rel, _ := filepath.Rel(archiveDir, dest)
-				mtype := "image"
-				if sl.IsVideo {
-					mtype = "video"
-				}
-				batchMu.Lock()
-				records = append(records, store.MediaRecord{
-					Entry:      entryKey,
-					Section:    section,
-					PostID:     it.PostID,
-					MediaID:    sl.MediaID,
-					Shortcode:  it.Shortcode,
-					RelPath:    filepath.ToSlash(rel),
-					SHA256:     dr.SHA256,
-					SizeBytes:  dr.Bytes,
-					MediaType:  mtype,
-					TakenAt:    it.TakenAt.Unix(),
-					ArchivedAt: time.Now().UTC().Unix(),
-				})
-				batchMu.Unlock()
+				atomic.AddInt64(totalFailed, 1)
+				notify(PhaseDownload, section, secIdx, fileName, 0, 0, 0, "Failed: "+err.Error())
+				return nil
 			}
-			atomic.AddInt64(totalDone, 1)
-			emit(PhaseDownload, section, secIdx, "", 0, 0, 0, "")
+			atomic.AddInt64(totalDownloaded, 1)
+			atomic.AddInt64(totalBytes, dr.Bytes)
+
+			// Optional video thumbnail
+			if !opts.NoThumbnails && sl.IsVideo && sl.Thumbnail.URL != "" {
+				thumbDest := layout.MediaDestPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, sl.MediaID, sl.Index, j.slideCount, sl.Thumbnail.Ext, true, j.hlDir)
+				if fi, err := os.Stat(thumbDest); err != nil || fi.Size() == 0 {
+					if tdr, tErr := c.DownloadFile(gctx, sl.Thumbnail.URL, thumbDest, nil); tErr == nil {
+						atomic.AddInt64(totalBytes, tdr.Bytes)
+					}
+				}
+			}
+
+			rel, _ := filepath.Rel(archiveDir, dest)
+			mtype := "image"
+			if sl.IsVideo {
+				mtype = "video"
+			}
+			batchMu.Lock()
+			records = append(records, store.MediaRecord{
+				Entry:      entryKey,
+				Section:    section,
+				PostID:     it.PostID,
+				MediaID:    sl.MediaID,
+				Shortcode:  it.Shortcode,
+				RelPath:    filepath.ToSlash(rel),
+				SHA256:     dr.SHA256,
+				SizeBytes:  dr.Bytes,
+				MediaType:  mtype,
+				TakenAt:    it.TakenAt.Unix(),
+				ArchivedAt: time.Now().UTC().Unix(),
+			})
+			batchMu.Unlock()
 			return nil
 		})
 	}
@@ -1017,7 +1064,20 @@ func filterItems(items []MediaItem, opts SyncOptions, section string, postIDs ma
 	return out
 }
 
-func hasArchivedItem(ctx context.Context, st *store.Store, section string, it MediaItem, dedupeReels bool) bool {
+func hasArchivedItem(ctx context.Context, st *store.Store, archiveSet map[string]struct{}, section string, it MediaItem, dedupeReels bool) bool {
+	if archiveSet != nil {
+		if len(it.Slides) > 0 {
+			for _, sl := range it.Slides {
+				key := store.ArchiveKey(section, it.PostID, sl.MediaID, dedupeReels)
+				if _, ok := archiveSet[key]; ok {
+					return true
+				}
+			}
+		}
+		key := store.ArchiveKey(section, it.PostID, it.MediaID, dedupeReels)
+		_, ok := archiveSet[key]
+		return ok
+	}
 	if len(it.Slides) > 0 {
 		for _, sl := range it.Slides {
 			key := store.ArchiveKey(section, it.PostID, sl.MediaID, dedupeReels)

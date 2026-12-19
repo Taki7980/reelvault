@@ -32,11 +32,11 @@ func TestFormatRemainingText(t *testing.T) {
 func TestRenderVaultBannerResponsive(t *testing.T) {
 	th := NewTheme(true)
 	wide := th.RenderVaultBanner(120, "1.0.0", "[AUTH]", "FFmpeg OK")
-	if !strings.Contains(wide, "SEALED") || !strings.Contains(wide, "Ctrl+C") {
+	if !strings.Contains(wide, "REELVAULT") || !strings.Contains(wide, "Ctrl+C") {
 		t.Fatalf("wide banner missing expected vault art/text:\n%s", wide)
 	}
 	narrow := th.RenderVaultBanner(60, "1.0.0", "[PUBLIC]", "No FFmpeg")
-	if !strings.Contains(narrow, "REELVAULT") || !strings.Contains(narrow, "Ctrl+C") {
+	if !strings.Contains(narrow, "ReelVault") || !strings.Contains(narrow, "Ctrl+C") {
 		t.Fatalf("narrow banner missing expected text:\n%s", narrow)
 	}
 }
@@ -65,7 +65,7 @@ func TestRenderContextualProgress(t *testing.T) {
 	if !strings.Contains(out, "We have 42% of 100% remaining") {
 		t.Fatalf("missing remaining text:\n%s", out)
 	}
-	if !strings.Contains(out, "2026-12-19_reel.mp4") || !strings.Contains(out, "saved") {
+	if !strings.Contains(out, "2026-12-19_reel.mp4") || !strings.Contains(out, "Saved") {
 		t.Fatalf("missing active file/stats:\n%s", out)
 	}
 }

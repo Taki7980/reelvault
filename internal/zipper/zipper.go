@@ -2,6 +2,7 @@ package zipper
 
 import (
 	"archive/zip"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -16,7 +17,8 @@ import (
 )
 
 const (
-	copyBufSize      = 64 * 1024
+	copyBufSize      = 256 * 1024
+	zipWriteBufSize  = 512 * 1024
 	progressInterval = 75 * time.Millisecond
 )
 
@@ -24,6 +26,12 @@ var bufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, copyBufSize)
 		return &b
+	},
+}
+
+var zipWriterBufPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, zipWriteBufSize)
 	},
 }
 
@@ -138,7 +146,14 @@ func CreateArchive(ctx context.Context, srcDir, destZip string, onProgress Progr
 		}
 	}()
 
-	zw := zip.NewWriter(outFile)
+	bw := zipWriterBufPool.Get().(*bufio.Writer)
+	bw.Reset(outFile)
+	defer func() {
+		bw.Reset(nil)
+		zipWriterBufPool.Put(bw)
+	}()
+
+	zw := zip.NewWriter(bw)
 	prog := Progress{
 		TotalBytes: totalBytes,
 		TotalFiles: len(entries),
@@ -199,6 +214,9 @@ func CreateArchive(ctx context.Context, srcDir, destZip string, onProgress Progr
 
 	if err := zw.Close(); err != nil {
 		return prog, fmt.Errorf("zipper: close zip writer: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return prog, fmt.Errorf("zipper: flush zip buffer: %w", err)
 	}
 	if err := outFile.Close(); err != nil {
 		return prog, fmt.Errorf("zipper: close part file: %w", err)

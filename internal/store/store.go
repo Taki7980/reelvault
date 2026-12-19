@@ -90,7 +90,7 @@ func Open(dbPath string) (*Store, error) {
 }
 
 func buildDSN(dbPath string) string {
-	pragmas := "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
+	pragmas := "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)"
 	if dbPath == ":memory:" {
 		return "file::memory:?cache=shared&" + pragmas
 	}
@@ -116,6 +116,30 @@ func (s *Store) HasEntry(ctx context.Context, entry string) (bool, error) {
 		return false, fmt.Errorf("store: has entry: %w", err)
 	}
 	return true, nil
+}
+
+// LoadEntrySet loads all archive entry keys into an in-memory set in a single sequential scan,
+// avoiding N+1 SQLite round-trips during incremental fast-update runs.
+func (s *Store) LoadEntrySet(ctx context.Context) (map[string]struct{}, error) {
+	var n int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM archive`).Scan(&n)
+	set := make(map[string]struct{}, n)
+	rows, err := s.db.QueryContext(ctx, `SELECT entry FROM archive`)
+	if err != nil {
+		return nil, fmt.Errorf("store: load entry set: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var entry string
+		if err := rows.Scan(&entry); err != nil {
+			return nil, fmt.Errorf("store: scan entry set: %w", err)
+		}
+		set[entry] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate entry set: %w", err)
+	}
+	return set, nil
 }
 
 // MarkEntry inserts entry into the archive table if not already present.

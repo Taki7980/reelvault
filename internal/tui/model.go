@@ -125,8 +125,14 @@ func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool)
 	ti.SetWidth(58)
 
 	sp := spinner.New(spinner.WithSpinner(spinner.Dot))
-	ob := progress.New(progress.WithDefaultBlend())
-	fb := progress.New(progress.WithDefaultBlend())
+	ob := progress.New(
+		progress.WithColors(colorAccent, colorAccent2),
+		progress.WithFillCharacters('━', '─'),
+	)
+	fb := progress.New(
+		progress.WithColors(colorAccent2, colorSuccess),
+		progress.WithFillCharacters('━', '─'),
+	)
 
 	if jar == nil {
 		jar = &cookies.Jar{SourceKind: cookies.SourceNone}
@@ -836,13 +842,13 @@ func (m Model) runDoctorChecks() []doctor.Check {
 }
 
 func (m Model) View() tea.View {
-	authBadge := m.theme.BadgePublic.Render(" PUBLIC MODE ")
+	authBadge := m.theme.BadgePublic.Render("○ PUBLIC MODE")
 	if m.jar.IsAuthenticated() {
-		authBadge = m.theme.BadgeAuth.Render(" AUTHENTICATED ")
+		authBadge = m.theme.BadgeAuth.Render("● AUTHENTICATED")
 	}
-	ffLabel := "Zero-Dep Progressive MP4"
+	ffLabel := "Zero-Dep MP4"
 	if m.ffmpeg != "" {
-		ffLabel = "FFmpeg DASH Ready"
+		ffLabel = "FFmpeg Ready"
 	}
 
 	var b strings.Builder
@@ -855,7 +861,11 @@ func (m Model) View() tea.View {
 	case screenTargetInput:
 		b.WriteString(m.viewTargetInput())
 	case screenLookup:
-		b.WriteString(m.theme.PanelActive.Render(m.spin.View() + "  Inspecting " + m.activeTgt.Raw + " ..."))
+		b.WriteString(m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(
+			m.theme.RenderBreadcrumb("Vault", "Archive", "Lookup") + "\n\n" +
+				m.spin.View() + "  " + m.theme.Value.Render("Inspecting "+m.activeTgt.Raw) + "\n" +
+				m.theme.Muted.Render("Fetching profile metadata and inventory…"),
+		))
 	case screenPreview:
 		b.WriteString(m.viewPreview())
 	case screenSections:
@@ -879,7 +889,7 @@ func (m Model) View() tea.View {
 
 	v := tea.NewView(b.String())
 	v.AltScreen = true
-	v.WindowTitle = "ReelVault — Instagram Vault Archiver"
+	v.WindowTitle = "ReelVault"
 	if m.scr == screenSyncing {
 		donePct, _ := m.syncEv.RemainingPercent()
 		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarDefault, int(donePct))
@@ -889,62 +899,63 @@ func (m Model) View() tea.View {
 
 func (m Model) viewMenu() string {
 	var b strings.Builder
-	b.WriteString(m.theme.Title.Render("◈ VAULT COMMAND CENTER") + "\n")
-	b.WriteString(m.theme.Muted.Render("Save Location: ") + m.theme.Value.Render(m.destDir) + "\n\n")
+	b.WriteString(m.theme.RenderBreadcrumb("Vault") + "\n")
+	b.WriteString(m.theme.Muted.Render("Destination  ") + m.theme.Value.Render(m.destDir) + "\n\n")
 
 	items := []struct {
 		key, title, desc string
 	}{
-		{"1", "Archive Profile / Post / Reel", "Lookup details, pick sections, choose drive & download"},
-		{"2", "Manage Archives", "Audit health, clean .part/.temp files, organize folders"},
-		{"3", "Cookies Vault (Auth Setup)", "Attach cookies.txt or 1-click Firefox import for stories"},
-		{"4", "Choose Drive & Folder", "Browse C:\\, D:\\, V:\\ & create subfolders"},
-		{"5", "System Diagnostics (Doctor)", "Zero-network health check (SQLite, drives, auth, FFmpeg)"},
-		{"6", "Settings", "ZIP, manifest, dedupe reels, workers & pacing"},
+		{"1", "Archive Profile or Post", "Preview counts, choose sections & save"},
+		{"2", "Library & Cleanup", "Audit health, clear temp files, organize"},
+		{"3", "Cookies Vault", "Attach cookies.txt or import Firefox"},
+		{"4", "Destination Folder", "Browse drives and create subfolders"},
+		{"5", "System Diagnostics", "Zero-network health & drive check"},
+		{"6", "Preferences", "ZIP, manifest, dedupe, workers & pacing"},
 	}
 
 	for i, it := range items {
-		line := fmt.Sprintf("%s  %-30s  %s", m.theme.MenuKey.Render("["+it.key+"]"), it.title, m.theme.Muted.Render(it.desc))
+		row := fmt.Sprintf("%s   %-26s  %s", m.theme.MenuKey.Render(it.key), it.title, m.theme.Muted.Render(it.desc))
 		if i == m.menuCursor {
-			b.WriteString(m.theme.MenuSelected.Render("▸ "+line) + "\n")
+			b.WriteString(m.theme.MenuSelected.Render("▎ "+row) + "\n")
 		} else {
-			b.WriteString(m.theme.MenuItem.Render("  "+line) + "\n")
+			b.WriteString(m.theme.MenuItem.Render("  "+row) + "\n")
 		}
 	}
 
 	if m.toastMsg != "" {
-		b.WriteString("\n" + m.theme.StatusOK.Render("✓ "+m.toastMsg))
+		b.WriteString("\n" + m.theme.StatusOK.Render("● "+m.toastMsg))
 	}
 	if m.toastErr != "" {
-		b.WriteString("\n" + m.theme.StatusErr.Render("✕ "+m.toastErr))
+		b.WriteString("\n" + m.theme.StatusErr.Render("● "+m.toastErr))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("↑/↓", "navigate", "Enter / 1–6", "open", "Ctrl+C", "seal & exit Vault"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter / 1–6", "open", "Ctrl+C", "quit"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
 func (m Model) viewTargetInput() string {
 	var b strings.Builder
-	b.WriteString(m.theme.Title.Render("◈ ENTER INSTAGRAM TARGET") + "\n\n")
-	b.WriteString(m.theme.Label.Render("Accepts: @username, username, profile URL, /reel/, /p/, /tv/, /stories/, or numeric ID\n\n"))
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Archive", "Target") + "\n\n")
+	b.WriteString(m.theme.Label.Render("Enter an Instagram handle, profile URL, post, Reel, story, or numeric ID.") + "\n\n")
 	b.WriteString(m.targetInput.View() + "\n")
 	if m.targetErr != "" {
-		b.WriteString("\n" + m.theme.StatusErr.Render("✕ "+m.targetErr))
+		b.WriteString("\n" + m.theme.StatusErr.Render("● "+m.targetErr))
 	}
 	if len(m.cfg.RecentTargets) > 0 {
-		b.WriteString("\n\n" + m.theme.Muted.Render("Recent: "+strings.Join(m.cfg.RecentTargets[:minInt(len(m.cfg.RecentTargets), 5)], ", ")+"  (Tab fills latest)"))
+		b.WriteString("\n\n" + m.theme.Muted.Render("Recent  "+strings.Join(m.cfg.RecentTargets[:minInt(len(m.cfg.RecentTargets), 5)], " · ")+"  (Tab fills latest)"))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "lookup & preview", "Tab", "fill recent", "Esc", "back to Vault"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "preview", "Tab", "fill recent", "Esc", "back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
 func (m Model) viewPreview() string {
 	var b strings.Builder
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Archive", "Preview") + "\n\n")
 	if m.preview.SingleMedia != nil {
 		sm := m.preview.SingleMedia
-		b.WriteString(m.theme.Title.Render("◈ SINGLE MEDIA PREVIEW") + "\n\n")
-		b.WriteString(fmt.Sprintf("%s @%s  •  ID: %s  •  Slides: %d\n", m.theme.Value.Render(string(m.activeTgt.MediaKind)), sm.OwnerUser, sm.PostID, len(sm.Slides)))
+		b.WriteString(m.theme.Value.Render(fmt.Sprintf("%s  @%s", strings.ToUpper(string(m.activeTgt.MediaKind)), sm.OwnerUser)) + "\n")
+		b.WriteString(m.theme.Muted.Render(fmt.Sprintf("ID %s  ·  %d slide(s)", sm.PostID, len(sm.Slides))) + "\n")
 		if sm.Caption != "" {
-			b.WriteString(m.theme.Muted.Render(fsutil.MiddleEllipsis(strings.ReplaceAll(sm.Caption, "\n", " "), 72)) + "\n")
+			b.WriteString("\n" + m.theme.Label.Render(fsutil.MiddleEllipsis(strings.ReplaceAll(sm.Caption, "\n", " "), 72)) + "\n")
 		}
 	} else if p := m.preview.Profile; p != nil {
 		badge := "Public"
@@ -953,15 +964,15 @@ func (m Model) viewPreview() string {
 		}
 		ver := ""
 		if p.IsVerified {
-			ver = " ✓"
+			ver = " " + m.theme.StatusInfo.Render("✓")
 		}
-		b.WriteString(m.theme.Title.Render(fmt.Sprintf("◈ @%s%s (%s)", p.Username, ver, p.FullName)) + "\n")
-		b.WriteString(m.theme.Muted.Render(fmt.Sprintf("ID: %d  •  %s  •  Followers: %d  •  Following: %d  •  Reported Media: %d",
+		b.WriteString(m.theme.Title.Render("@"+p.Username) + ver + m.theme.Label.Render("  "+p.FullName) + "\n")
+		b.WriteString(m.theme.Muted.Render(fmt.Sprintf("ID %d  ·  %s  ·  %d followers  ·  %d following  ·  %d media",
 			p.ID, badge, p.FollowerCount, p.FollowingCount, p.MediaCount)) + "\n\n")
 
-		b.WriteString(fmt.Sprintf("Posts scanned:   %s\n", formatEstimate(m.preview.PostsCount)))
-		b.WriteString(fmt.Sprintf("Reels count:     %s\n", formatEstimate(m.preview.ReelsCount)))
-		b.WriteString(fmt.Sprintf("Videos seen:     %s  (Carousels: %d)\n", formatEstimate(m.preview.VideosCount), m.preview.CarouselCount))
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Posts scanned")), m.theme.Value.Render(formatEstimate(m.preview.PostsCount))))
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Reels count")), m.theme.Value.Render(formatEstimate(m.preview.ReelsCount))))
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Videos seen")), m.theme.Value.Render(fmt.Sprintf("%s  (%d carousels)", formatEstimate(m.preview.VideosCount), m.preview.CarouselCount))))
 	}
 
 	var chosen []string
@@ -970,13 +981,14 @@ func (m Model) viewPreview() string {
 			chosen = append(chosen, s)
 		}
 	}
-	b.WriteString("\n" + m.theme.Label.Render("Sections: ") + m.theme.Value.Render(strings.Join(chosen, " • ")) + "\n")
-	b.WriteString(m.theme.Label.Render("Default Dest: ") + m.theme.Value.Render(m.destDir) + "\n")
+	b.WriteString("\n" + m.theme.RenderDivider(minInt(m.width-12, 82)) + "\n")
+	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Sections")), m.theme.Value.Render(strings.Join(chosen, " · "))))
+	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Destination")), m.theme.Value.Render(m.destDir)))
 
 	for _, w := range m.preview.Warnings {
-		b.WriteString("\n" + m.theme.StatusWarn.Render("⚠ "+w))
+		b.WriteString("\n" + m.theme.StatusWarn.Render("● "+w))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "choose drive & start", "s", "pick sections", "f", "full scan", "c", "cookies", "Esc", "menu"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "choose folder & start", "s", "sections", "f", "full scan", "c", "cookies", "Esc", "back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
@@ -995,120 +1007,140 @@ func formatEstimate(e instagram.CountEstimate) string {
 
 func (m Model) viewSections() string {
 	var b strings.Builder
-	b.WriteString(m.theme.Title.Render("◈ SELECT SECTIONS TO ARCHIVE") + "\n\n")
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Archive", "Sections") + "\n\n")
 	for i, s := range target.AllSections {
-		box := "[ ]"
-		if m.selectedSec[s] {
-			box = "[x]"
-		}
+		pill := m.theme.RenderToggle(m.selectedSec[s], "On ", "Off")
 		note := ""
 		if target.IsAuthOnly(s) && !m.jar.IsAuthenticated() {
-			note = " (requires cookies.txt)"
+			note = "  ·  requires cookies.txt"
 		}
-		line := fmt.Sprintf("%s  %-12s%s", box, s, m.theme.Muted.Render(note))
+		line := fmt.Sprintf("%s   %-12s%s", pill, s, m.theme.Muted.Render(note))
 		if i == m.secCursor {
-			b.WriteString(m.theme.MenuSelected.Render("▸ "+line) + "\n")
+			b.WriteString(m.theme.MenuSelected.Render("▎ "+line) + "\n")
 		} else {
 			b.WriteString(m.theme.MenuItem.Render("  "+line) + "\n")
 		}
 	}
-	b.WriteString("\n" + m.theme.RenderHelpBar("↑/↓", "move", "Space", "toggle", "a", "all", "p", "public defaults", "Enter", "done"))
+	b.WriteString("\n" + m.theme.RenderHelpBar("↑↓", "move", "Space", "toggle", "a", "all", "p", "public", "Enter", "done"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
 func (m Model) viewSummary() string {
 	var b strings.Builder
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Archive", "Summary") + "\n\n")
 	if m.syncErr != nil {
-		b.WriteString(m.theme.StatusErr.Render("✕ ARCHIVE STOPPED: "+m.syncErr.Error()) + "\n\n")
+		b.WriteString(m.theme.StatusErr.Render("● Stopped — "+m.syncErr.Error()) + "\n\n")
 	} else if m.syncRes.Complete {
-		b.WriteString(m.theme.StatusOK.Render("✓ ARCHIVE COMPLETE — We have 0% of 100% remaining") + "\n\n")
+		b.WriteString(m.theme.StatusOK.Render("● Complete — We have 0% of 100% remaining") + "\n\n")
 	} else {
-		b.WriteString(m.theme.StatusWarn.Render("⚠ ARCHIVE PARTIAL / PAUSED") + "\n\n")
+		b.WriteString(m.theme.StatusWarn.Render("● Partial / Paused") + "\n\n")
 	}
 	r := m.syncRes
-	b.WriteString(fmt.Sprintf("Folder:      %s\n", r.ArchiveDir))
+	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Folder")), m.theme.Value.Render(r.ArchiveDir)))
 	if r.ZipPath != "" {
-		b.WriteString(fmt.Sprintf("ZIP Archive: %s\n", r.ZipPath))
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "ZIP Archive")), m.theme.Value.Render(r.ZipPath)))
 	}
 	if r.ManifestPath != "" {
-		b.WriteString(fmt.Sprintf("Manifest:    %s\n", r.ManifestPath))
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Manifest")), m.theme.Value.Render(r.ManifestPath)))
 	}
-	b.WriteString(fmt.Sprintf("Downloaded:  %d   Skipped: %d   Failed: %d   Data: %s   Elapsed: %s\n",
-		r.Downloaded, r.Skipped, r.Failed, fsutil.FormatBytes(r.BytesDownloaded), fsutil.FormatDuration(r.Elapsed)))
+	b.WriteString("\n" + fmt.Sprintf("%s %s    %s %s    %s %s    %s %s    %s %s\n",
+		m.theme.Muted.Render("Saved"), m.theme.StatusOK.Render(fmt.Sprintf("%d", r.Downloaded)),
+		m.theme.Muted.Render("Skipped"), m.theme.Value.Render(fmt.Sprintf("%d", r.Skipped)),
+		m.theme.Muted.Render("Failed"), failedStyle(m.theme, r.Failed),
+		m.theme.Muted.Render("Data"), m.theme.Value.Render(fsutil.FormatBytes(r.BytesDownloaded)),
+		m.theme.Muted.Render("Elapsed"), m.theme.Value.Render(fsutil.FormatDuration(r.Elapsed)),
+	))
 	if r.StoppedReason != "" {
-		b.WriteString("\n" + m.theme.StatusWarn.Render("Reason: "+r.StoppedReason))
+		b.WriteString("\n" + m.theme.StatusWarn.Render("● "+r.StoppedReason))
 	}
 	for sec, msg := range r.SectionErrors {
-		b.WriteString("\n" + m.theme.StatusWarn.Render(fmt.Sprintf("  • %s: %s", sec, msg)))
+		b.WriteString("\n" + m.theme.StatusWarn.Render(fmt.Sprintf("  ·  %s: %s", sec, msg)))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter / Esc", "return to Vault Menu", "Ctrl+C", "exit"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter / Esc", "back to Vault", "Ctrl+C", "quit"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
 func (m Model) viewArchives() string {
 	var b strings.Builder
-	b.WriteString(m.theme.Title.Render("◈ ARCHIVE MANAGER") + "\n")
-	b.WriteString(m.theme.Muted.Render("Root: ") + m.theme.Value.Render(m.manageRoot) + "\n\n")
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Library") + "\n")
+	b.WriteString(m.theme.Muted.Render("Root  ") + m.theme.Value.Render(m.manageRoot) + "\n\n")
 	opts := []string{
-		"Audit All Archives (check 0-byte, temp, corrupt JSON)",
-		"Audit & Clean Leftover .part/.temp/.ytdl Files",
+		"Audit All Archives (check 0-byte, temp & JSON)",
+		"Clean Leftover .part / .temp / .ytdl Files",
 		"Organize Flat Files into Numbered Folders",
-		"Change Archives Root Folder (Drive Browser)",
+		"Change Library Root Folder",
 	}
 	for i, o := range opts {
 		if i == m.archiveCursor {
-			b.WriteString(m.theme.MenuSelected.Render("▸ "+o) + "\n")
+			b.WriteString(m.theme.MenuSelected.Render("▎ "+o) + "\n")
 		} else {
 			b.WriteString(m.theme.MenuItem.Render("  "+o) + "\n")
 		}
 	}
 	if m.toastMsg != "" {
-		b.WriteString("\n" + m.theme.StatusOK.Render("✓ "+m.toastMsg))
+		b.WriteString("\n" + m.theme.StatusOK.Render("● "+m.toastMsg))
 	}
 	if m.toastErr != "" {
-		b.WriteString("\n" + m.theme.StatusErr.Render("✕ "+m.toastErr))
+		b.WriteString("\n" + m.theme.StatusErr.Render("● "+m.toastErr))
 	}
 	if len(m.auditReports) > 0 {
-		b.WriteString("\n\n")
+		b.WriteString("\n\n" + m.theme.RenderDivider(minInt(m.width-12, 82)) + "\n")
 		for _, rep := range m.auditReports {
-			status := m.theme.StatusOK.Render("OK")
+			status := m.theme.StatusOK.Render("● OK  ")
 			if !rep.Healthy() {
-				status = m.theme.StatusWarn.Render("WARN")
+				status = m.theme.StatusWarn.Render("● WARN")
 			}
-			b.WriteString(fmt.Sprintf("  %s  %-22s  %d media  %s  (0b:%d temp:%d badJSON:%d cleaned:%d)\n",
+			b.WriteString(fmt.Sprintf("  %s  %-22s  %4d media   %9s   %s\n",
 				status, filepath.Base(rep.Folder), rep.MediaFiles, fsutil.FormatBytes(rep.TotalBytes),
-				len(rep.ZeroByteFiles), len(rep.TempFiles), len(rep.CorruptJSON), rep.CleanedFiles))
+				m.theme.Muted.Render(fmt.Sprintf("0b:%d temp:%d bad:%d cleaned:%d",
+					len(rep.ZeroByteFiles), len(rep.TempFiles), len(rep.CorruptJSON), rep.CleanedFiles))))
 		}
 	}
-	b.WriteString("\n" + m.theme.RenderHelpBar("↑/↓", "move", "Enter", "run", "Esc", "back to Vault"))
+	b.WriteString("\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter", "run", "Esc", "back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
 func (m Model) viewDoctor() string {
 	var b strings.Builder
-	b.WriteString(m.theme.Title.Render("◈ SYSTEM DIAGNOSTICS (ZERO-NETWORK)") + "\n\n")
-	b.WriteString(doctor.FormatReport(m.doctorChecks))
-	b.WriteString("\n" + m.theme.RenderHelpBar("r", "re-run", "Esc / Enter", "back to Vault"))
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Diagnostics") + "\n\n")
+	for _, c := range m.doctorChecks {
+		var badge string
+		switch c.Status {
+		case doctor.StatusOK:
+			badge = m.theme.StatusOK.Render("● OK  ")
+		case doctor.StatusWarn:
+			badge = m.theme.StatusWarn.Render("● WARN")
+		case doctor.StatusFail:
+			badge = m.theme.StatusErr.Render("● FAIL")
+		default:
+			badge = m.theme.StatusInfo.Render("● INFO")
+		}
+		b.WriteString(fmt.Sprintf("  %s   %-18s  %s\n", badge, m.theme.Label.Render(c.Name), m.theme.Value.Render(c.Detail)))
+	}
+	b.WriteString("\n" + m.theme.RenderHelpBar("r", "re-run", "Esc / Enter", "back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
 func (m Model) viewSettings() string {
 	var b strings.Builder
-	b.WriteString(m.theme.Title.Render("◈ VAULT SETTINGS") + "\n\n")
-	rows := []string{
-		fmt.Sprintf("Create ZIP Archive:    %v", !m.cfg.NoZip),
-		fmt.Sprintf("Write Manifest JSON:   %v", m.cfg.WriteManifest),
-		fmt.Sprintf("Deduplicate Reels:     %v", m.cfg.DedupeReels),
-		fmt.Sprintf("Download Workers:      %d", m.cfg.MaxWorkers),
-		fmt.Sprintf("API Polite Delay:      %.1fs", m.cfg.DelaySeconds),
+	b.WriteString(m.theme.RenderBreadcrumb("Vault", "Preferences") + "\n\n")
+	rows := []struct {
+		label, val string
+	}{
+		{"Create ZIP Archive", m.theme.RenderToggle(!m.cfg.NoZip, "On", "Off")},
+		{"Write Manifest JSON", m.theme.RenderToggle(m.cfg.WriteManifest, "On", "Off")},
+		{"Deduplicate Reels", m.theme.RenderToggle(m.cfg.DedupeReels, "On", "Off")},
+		{"Download Workers", m.theme.Value.Render(fmt.Sprintf("%d concurrent", m.cfg.MaxWorkers))},
+		{"API Polite Delay", m.theme.Value.Render(fmt.Sprintf("%.1fs", m.cfg.DelaySeconds))},
 	}
 	for i, r := range rows {
+		line := fmt.Sprintf("%-22s  %s", r.label, r.val)
 		if i == m.settingsCursor {
-			b.WriteString(m.theme.MenuSelected.Render("▸ "+r) + "\n")
+			b.WriteString(m.theme.MenuSelected.Render("▎ "+line) + "\n")
 		} else {
-			b.WriteString(m.theme.MenuItem.Render("  "+r) + "\n")
+			b.WriteString(m.theme.MenuItem.Render("  "+line) + "\n")
 		}
 	}
-	b.WriteString("\n" + m.theme.RenderHelpBar("↑/↓", "move", "Enter / Space", "toggle/cycle", "Esc", "save & back"))
+	b.WriteString("\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter / Space", "change", "Esc", "save & back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }

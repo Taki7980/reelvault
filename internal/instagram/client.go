@@ -1,6 +1,7 @@
 package instagram
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -32,8 +33,14 @@ const (
 
 var copyBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, 64*1024)
+		b := make([]byte, 256*1024)
 		return &b
+	},
+}
+
+var fileWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, 256*1024)
 	},
 }
 
@@ -60,8 +67,9 @@ type Client struct {
 	retryWait  time.Duration
 	httpClient *http.Client
 
-	rateMu  sync.Mutex
-	lastReq time.Time
+	rateMu   sync.Mutex
+	lastReq  time.Time
+	dirCache sync.Map // avoids repeated os.MkdirAll syscalls for shared section dirs
 }
 
 // NewClient constructs a Client with tuned HTTP/2 pooling and no short body timeout
@@ -403,15 +411,26 @@ type DownloadResult struct {
 	Resumed bool
 }
 
+func (c *Client) ensureDir(dir string) error {
+	if _, ok := c.dirCache.Load(dir); ok {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	c.dirCache.Store(dir, struct{}{})
+	return nil
+}
+
 // DownloadFile downloads rawURL to destPath atomically via destPath+".part", supporting HTTP Range
-// resume, sync.Pool 64KB buffers, streaming SHA-256, and throttled progress callbacks.
+// resume, sync.Pool 256KB buffers, cached mkdir, streaming SHA-256, and throttled progress callbacks.
 func (c *Client) DownloadFile(
 	ctx context.Context,
 	rawURL string,
 	destPath string,
 	onChunk func(doneBytes, totalBytes int64, speedBPS float64),
 ) (DownloadResult, error) {
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
+	if err := c.ensureDir(filepath.Dir(destPath)); err != nil {
 		return DownloadResult{}, fmt.Errorf("mkdir for %s: %w", destPath, err)
 	}
 	partPath := destPath + ".part"
@@ -468,6 +487,13 @@ func (c *Client) DownloadFile(
 			return fmt.Errorf("open part file %s: %w", partPath, err)
 		}
 
+		bw := fileWriterPool.Get().(*bufio.Writer)
+		bw.Reset(f)
+		releaseWriter := func() {
+			bw.Reset(nil)
+			fileWriterPool.Put(bw)
+		}
+
 		hasher := sha256.New()
 		bufPtr := copyBufPool.Get().(*[]byte)
 		defer copyBufPool.Put(bufPtr)
@@ -479,12 +505,15 @@ func (c *Client) DownloadFile(
 
 		for {
 			if ctx.Err() != nil {
+				_ = bw.Flush()
+				releaseWriter()
 				_ = f.Close()
 				return ctx.Err() // preserve .part on Ctrl+C cancel!
 			}
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
-				if _, wErr := f.Write(buf[:n]); wErr != nil {
+				if _, wErr := bw.Write(buf[:n]); wErr != nil {
+					releaseWriter()
 					_ = f.Close()
 					return fmt.Errorf("write part file %s: %w", partPath, wErr)
 				}
@@ -508,6 +537,8 @@ func (c *Client) DownloadFile(
 				break
 			}
 			if readErr != nil {
+				_ = bw.Flush()
+				releaseWriter()
 				_ = f.Close()
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -516,6 +547,12 @@ func (c *Client) DownloadFile(
 			}
 		}
 
+		flushErr := bw.Flush()
+		releaseWriter()
+		if flushErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("flush part file %s: %w", partPath, flushErr)
+		}
 		if err := f.Sync(); err != nil {
 			_ = f.Close()
 			return err

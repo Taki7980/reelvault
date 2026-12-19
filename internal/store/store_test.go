@@ -89,6 +89,14 @@ func TestStoreCRUDAndBatch(t *testing.T) {
 		t.Fatalf("ListEntriesByPrefix = (%v, %v), want 3 entries", prefixed, err)
 	}
 
+	entrySet, err := st.LoadEntrySet(ctx)
+	if err != nil || len(entrySet) != 4 {
+		t.Fatalf("LoadEntrySet = (%d, %v), want 4 entries", len(entrySet), err)
+	}
+	if _, ok := entrySet["instagramposts_100_200"]; !ok {
+		t.Error("expected instagramposts_100_200 in LoadEntrySet")
+	}
+
 	// ReconcileSection
 	valid := map[string]bool{rec1.Entry: true}
 	pruned, err := st.ReconcileSection(ctx, "posts", valid)
