@@ -61,6 +61,7 @@ type MediaItem struct {
 	Location    string         `json:"location,omitempty"`
 	Slides      []Slide        `json:"slides"`
 	HighlightID string         `json:"highlight_id,omitempty"`
+	NeedsDetail bool           `json:"needs_detail,omitempty"`
 	Raw         map[string]any `json:"raw,omitempty"`
 }
 

@@ -70,6 +70,14 @@ type Client struct {
 	rateMu   sync.Mutex
 	lastReq  time.Time
 	dirCache sync.Map // avoids repeated os.MkdirAll syscalls for shared section dirs
+
+	// Dynamic public web session tokens extracted from Instagram SSR HTML (no hardcoded doc_ids).
+	webCSRF         string
+	webLSD          string
+	webCookies      map[string]string
+	postsDocID      string
+	reelsDocID      string
+	postDetailDocID string
 }
 
 // NewClient constructs a Client with tuned HTTP/2 pooling and no short body timeout
@@ -318,10 +326,44 @@ func summarizeErrorBody(raw []byte) string {
 		}
 	}
 	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return "empty error response from Instagram"
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<html") || strings.Contains(lower, "<head") {
+		if strings.Contains(lower, "login") {
+			return "Instagram returned an HTML login page — attach valid cookies.txt or try again"
+		}
+		if title := extractHTMLTitle(s); title != "" && !strings.EqualFold(title, "instagram") && !strings.Contains(strings.ToLower(title), "page not found") {
+			return title
+		}
+		return "Instagram returned an HTML error page (account may not exist, or may require login)"
+	}
 	if len(s) > 180 {
 		s = s[:180] + "..."
 	}
 	return s
+}
+
+func extractHTMLTitle(s string) string {
+	lower := strings.ToLower(s)
+	start := strings.Index(lower, "<title")
+	if start < 0 {
+		return ""
+	}
+	gt := strings.Index(s[start:], ">")
+	if gt < 0 {
+		return ""
+	}
+	contentStart := start + gt + 1
+	end := strings.Index(lower[contentStart:], "</title>")
+	if end < 0 {
+		return ""
+	}
+	t := strings.TrimSpace(s[contentStart : contentStart+end])
+	t = strings.ReplaceAll(t, "\n", " ")
+	t = strings.ReplaceAll(t, "\r", " ")
+	return strings.TrimSpace(t)
 }
 
 // FetchWebProfile fetches /api/v1/users/web_profile_info/?username=...

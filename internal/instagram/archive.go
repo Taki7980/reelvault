@@ -40,15 +40,37 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 		if err != nil {
 			return summary, rverrors.New(rverrors.CatValidation, fmt.Sprintf("invalid shortcode %q", t.Shortcode), err)
 		}
-		doc, err := c.FetchMediaInfo(ctx, mid)
+		if c.IsAuthenticated() {
+			if doc, err := c.FetchMediaInfo(ctx, mid); err == nil {
+				items, _, _ := ParseFeedResponse(doc, "posts")
+				if len(items) > 0 {
+					summary.SingleMedia = &items[0]
+					summary.PostsCount = CountEstimate{Known: true, Exact: true, Count: 1}
+					return summary, nil
+				}
+			}
+			it, err := c.FetchPublicMediaDetail(ctx, fmt.Sprintf("%d", mid), t.Shortcode, "posts")
+			if err != nil {
+				return summary, err
+			}
+			summary.SingleMedia = &it
+			summary.PostsCount = CountEstimate{Known: true, Exact: true, Count: 1}
+			return summary, nil
+		}
+		it, err := c.FetchPublicMediaDetail(ctx, fmt.Sprintf("%d", mid), t.Shortcode, "posts")
 		if err != nil {
-			return summary, err
+			// Fallback to REST v1 endpoint (e.g. mock test servers or public REST access).
+			doc, rErr := c.FetchMediaInfo(ctx, mid)
+			if rErr != nil {
+				return summary, err
+			}
+			items, _, _ := ParseFeedResponse(doc, "posts")
+			if len(items) == 0 {
+				return summary, err
+			}
+			it = items[0]
 		}
-		items, _, _ := ParseFeedResponse(doc, "posts")
-		if len(items) == 0 {
-			return summary, rverrors.New(rverrors.CatNotFound, "media item not found or inaccessible", nil)
-		}
-		summary.SingleMedia = &items[0]
+		summary.SingleMedia = &it
 		summary.PostsCount = CountEstimate{Known: true, Exact: true, Count: 1}
 		return summary, nil
 	}
@@ -56,6 +78,7 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 	var prof *ProfileInfo
 	var initialPosts []MediaItem
 	var hasNext bool
+	var usedPublicWeb bool
 
 	if t.Kind == target.KindUserID {
 		if !c.IsAuthenticated() {
@@ -67,11 +90,11 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 		}
 		prof, initialPosts, _, hasNext = ParseProfileFromWebInfo(doc)
 	} else {
-		doc, err := c.FetchWebProfile(ctx, t.Username)
+		var err error
+		prof, initialPosts, _, hasNext, usedPublicWeb, err = c.fetchProfileAuto(ctx, t.Username)
 		if err != nil {
 			return summary, err
 		}
-		prof, initialPosts, _, hasNext = ParseProfileFromWebInfo(doc)
 	}
 
 	if prof == nil {
@@ -100,13 +123,27 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 	}
 
 	// Optional paginated scan for preview counts.
-	// Note: web_profile_info returns a GraphQL end_cursor, whereas REST v1 /api/v1/feed/user/
-	// expects "" or "<media_id>_<user_id>". Start from "" and deduplicate by PostID.
+	// When using public web SSR with a known og:description MediaCount, return it immediately
+	// in quick preview mode to avoid burning extra requests before the user confirms download.
+	if usedPublicWeb && !fullPreview && prof.MediaCount > 0 {
+		summary.PostsCount = CountEstimate{
+			Known: true,
+			Exact: true,
+			Count: prof.MediaCount,
+			Note:  "reported by Instagram",
+		}
+		if prof.HasClips {
+			summary.ReelsCount = CountEstimate{Known: false, Note: "available (public reels tab)"}
+		}
+		summary.VideosCount = CountEstimate{Known: videoCount > 0, Partial: hasNext, Count: videoCount}
+		summary.CarouselCount = carouselCount
+		return summary, nil
+	}
 	limit := quickPreviewMaxItems
 	if fullPreview {
 		limit = 0 // unlimited
 	}
-	if hasNext && (fullPreview || postsCount < int64(limit)) && prof.ID > 0 {
+	if hasNext && (fullPreview || postsCount < int64(limit)) && (prof.ID > 0 || usedPublicWeb) {
 		emitProgress(sink, ProgressEvent{
 			Phase:   PhaseScanning,
 			Section: "posts",
@@ -121,7 +158,13 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 			if ctx.Err() != nil {
 				break
 			}
-			doc, err := c.FetchUserFeedPage(ctx, prof.ID, cur)
+			var doc map[string]any
+			var err error
+			if usedPublicWeb {
+				doc, err = c.FetchPublicPostsPage(ctx, prof.Username, cur)
+			} else {
+				doc, err = c.FetchUserFeedPage(ctx, prof.ID, cur)
+			}
 			if err != nil {
 				summary.Warnings = append(summary.Warnings, "Posts preview stopped early: "+err.Error())
 				break
@@ -204,6 +247,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 	var initialPosts []MediaItem
 	var initialCursor string
 	var initialHasNext bool
+	var usedPublicWeb bool
 
 	if t.Kind == target.KindUserID {
 		if !c.IsAuthenticated() {
@@ -215,11 +259,11 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		}
 		prof, initialPosts, initialCursor, initialHasNext = ParseProfileFromWebInfo(doc)
 	} else {
-		doc, err := c.FetchWebProfile(ctx, t.Username)
+		var err error
+		prof, initialPosts, initialCursor, initialHasNext, usedPublicWeb, err = c.fetchProfileAuto(ctx, t.Username)
 		if err != nil {
 			return res, err
 		}
-		prof, initialPosts, initialCursor, initialHasNext = ParseProfileFromWebInfo(doc)
 	}
 	if prof == nil {
 		return res, rverrors.New(rverrors.CatNotFound, fmt.Sprintf("profile %q not found", t.Raw), nil)
@@ -344,7 +388,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 
 		switch sec {
 		case "posts":
-			items, fetchErr = c.collectPosts(ctx, prof.ID, initialPosts, initialCursor, initialHasNext, cursor, opts, st, archiveSet, func(nc string) {
+			items, fetchErr = c.collectPosts(ctx, prof.ID, prof.Username, usedPublicWeb, initialPosts, initialCursor, initialHasNext, cursor, opts, st, archiveSet, func(nc string) {
 				resumeState.Cursors[sec] = nc
 				_ = store.SaveState(statePath, resumeState)
 			}, func(n int) {
@@ -355,6 +399,9 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 		case "reels":
 			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, archiveSet, func(cur string) (map[string]any, error) {
+				if usedPublicWeb {
+					return c.FetchPublicReelsPage(ctx, prof.Username, cur)
+				}
 				return c.FetchClipsPage(ctx, prof.ID, cur)
 			}, func(nc string) {
 				resumeState.Cursors[sec] = nc
@@ -460,13 +507,41 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		// Filter items (date bounds, only-videos/only-photos, dedupe-reels, max-count)
 		filtered := filterItems(items, opts, sec, postIDsForDedupe)
 
+		// On --fast-update, skip GraphQL detail hydration for posts already recorded in SQLite.
+		var skipHydrate map[string]bool
+		if opts.FastUpdate && st != nil && !opts.NoResume {
+			if recs, err := st.ListMediaBySection(ctx, sec); err == nil && len(recs) > 0 {
+				skipHydrate = make(map[string]bool, len(recs))
+				for _, r := range recs {
+					skipHydrate[r.PostID] = true
+				}
+			}
+		}
+
+		// Hydrate any Polaris grid stubs so every photo is original high-res, every carousel
+		// includes ALL slides, and every video/reel uses the highest-quality progressive MP4.
+		var toDownload []MediaItem
+		if len(skipHydrate) > 0 {
+			for _, it := range filtered {
+				if it.NeedsDetail && skipHydrate[it.PostID] {
+					atomic.AddInt64(&totalSkipped, 1)
+					atomic.AddInt64(&totalDone, 1)
+					continue
+				}
+				toDownload = append(toDownload, it)
+			}
+		} else {
+			toDownload = filtered
+		}
+		c.hydrateMediaDetails(ctx, sec, toDownload, secIdx+1, emit)
+
 		// Adjust total expected dynamically as real counts are discovered
-		if curExp := atomic.LoadInt64(&totalExpected); atomic.LoadInt64(&totalDone)+int64(len(filtered)) > curExp {
-			atomic.StoreInt64(&totalExpected, atomic.LoadInt64(&totalDone)+int64(len(filtered)))
+		if curExp := atomic.LoadInt64(&totalExpected); atomic.LoadInt64(&totalDone)+int64(len(toDownload)) > curExp {
+			atomic.StoreInt64(&totalExpected, atomic.LoadInt64(&totalDone)+int64(len(toDownload)))
 		}
 
 		// Download section media concurrently with bounded errgroup
-		dlErr := c.downloadSectionItems(ctx, sec, filtered, archiveDir, hlDirs, opts, st, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit)
+		dlErr := c.downloadSectionItems(ctx, sec, toDownload, archiveDir, hlDirs, opts, st, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit)
 
 		if fetchErr != nil {
 			res.SectionErrors[sec] = fetchErr.Error()
@@ -580,6 +655,10 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 	if res.Complete && doneItems > 0 {
 		totalExpected = doneItems
 	}
+	if usedPublicWeb && !opts.FastUpdate && prof.MediaCount > 0 && res.Downloaded+res.Skipped < prof.MediaCount && res.Complete {
+		finalMsg = fmt.Sprintf("Archive complete: %d saved, %d skipped, %d failed (Instagram caps logged-out pagination; attach cookies.txt for all %d+ items, stories & highlights)",
+			res.Downloaded, res.Skipped, res.Failed, prof.MediaCount)
+	}
 	emitProgress(sink, ProgressEvent{
 		Phase:        finalPhase,
 		Section:      "complete",
@@ -602,11 +681,30 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	if err != nil {
 		return res, rverrors.New(rverrors.CatValidation, fmt.Sprintf("invalid shortcode %q", t.Shortcode), err)
 	}
-	doc, err := c.FetchMediaInfo(ctx, mid)
-	if err != nil {
-		return res, err
+	var items []MediaItem
+	if c.IsAuthenticated() {
+		if doc, rErr := c.FetchMediaInfo(ctx, mid); rErr == nil {
+			items, _, _ = ParseFeedResponse(doc, "posts")
+		}
+		if len(items) == 0 {
+			it, pErr := c.FetchPublicMediaDetail(ctx, fmt.Sprintf("%d", mid), t.Shortcode, "posts")
+			if pErr != nil {
+				return res, pErr
+			}
+			items = []MediaItem{it}
+		}
+	} else {
+		it, pErr := c.FetchPublicMediaDetail(ctx, fmt.Sprintf("%d", mid), t.Shortcode, "posts")
+		if pErr == nil {
+			items = []MediaItem{it}
+		} else {
+			doc, rErr := c.FetchMediaInfo(ctx, mid)
+			if rErr != nil {
+				return res, pErr
+			}
+			items, _, _ = ParseFeedResponse(doc, "posts")
+		}
 	}
-	items, _, _ := ParseFeedResponse(doc, "posts")
 	if len(items) == 0 {
 		return res, rverrors.New(rverrors.CatNotFound, "media item not found", nil)
 	}
@@ -748,9 +846,100 @@ func (c *Client) saveProfileAssets(ctx context.Context, prof *ProfileInfo, archi
 	return nil
 }
 
+func (c *Client) fetchProfileAuto(ctx context.Context, username string) (*ProfileInfo, []MediaItem, string, bool, bool, error) {
+	if c.IsAuthenticated() {
+		doc, err := c.FetchWebProfile(ctx, username)
+		if err == nil {
+			prof, items, cursor, hasNext := ParseProfileFromWebInfo(doc)
+			if prof != nil {
+				return prof, items, cursor, hasNext, false, nil
+			}
+		}
+		// Fallback to public SSR web profile if REST web_profile_info fails (404/429/HTML).
+		prof, items, cursor, hasNext, pErr := c.FetchPublicProfilePage(ctx, username)
+		if pErr == nil && prof != nil {
+			return prof, items, cursor, hasNext, true, nil
+		}
+		if err != nil {
+			return nil, nil, "", false, false, err
+		}
+		return nil, nil, "", false, false, pErr
+	}
+
+	// Unauthenticated: prefer public SSR HTML + dynamic GraphQL (works without 429/404).
+	prof, items, cursor, hasNext, pErr := c.FetchPublicProfilePage(ctx, username)
+	if pErr == nil && prof != nil {
+		return prof, items, cursor, hasNext, true, nil
+	}
+	// Fallback to web_profile_info (preserves compatibility with REST mocks and public REST responses).
+	doc, err := c.FetchWebProfile(ctx, username)
+	if err == nil {
+		prof, items, cursor, hasNext := ParseProfileFromWebInfo(doc)
+		if prof != nil {
+			return prof, items, cursor, hasNext, false, nil
+		}
+	}
+	return nil, nil, "", false, false, pErr
+}
+
+func (c *Client) hydrateMediaDetails(
+	ctx context.Context,
+	sec string,
+	items []MediaItem,
+	secIdx int,
+	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
+) {
+	need := 0
+	for i := range items {
+		if items[i].NeedsDetail {
+			need++
+		}
+	}
+	if need == 0 {
+		return
+	}
+	done := 0
+	for i := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		if !items[i].NeedsDetail {
+			continue
+		}
+		done++
+		if emit != nil {
+			emit(PhaseScanning, sec, secIdx, items[i].Shortcode, int64(done), int64(need), 0,
+				fmt.Sprintf("Loading full-resolution details (%d/%d)...", done, need))
+		}
+		full, err := c.FetchPublicMediaDetail(ctx, items[i].MediaID, items[i].Shortcode, sec)
+		if err != nil {
+			continue
+		}
+		// Preserve section and any grid metadata omitted by detail response.
+		if full.Caption == "" {
+			full.Caption = items[i].Caption
+		}
+		if full.PlayCount == 0 {
+			full.PlayCount = items[i].PlayCount
+		}
+		if full.LikeCount == 0 {
+			full.LikeCount = items[i].LikeCount
+		}
+		if full.CommentCnt == 0 {
+			full.CommentCnt = items[i].CommentCnt
+		}
+		if full.TakenAt.IsZero() {
+			full.TakenAt = items[i].TakenAt
+		}
+		items[i] = full
+	}
+}
+
 func (c *Client) collectPosts(
 	ctx context.Context,
 	userID int64,
+	username string,
+	usedPublicWeb bool,
 	initial []MediaItem,
 	initialCursor string,
 	initialHasNext bool,
@@ -783,11 +972,15 @@ func (c *Client) collectPosts(
 		if !initialHasNext {
 			return items, nil
 		}
-		// Start REST v1 /api/v1/feed/user/ from "" (deduped via seen) rather than GraphQL end_cursor.
-		cursor = ""
+		if usedPublicWeb {
+			cursor = initialCursor
+		} else {
+			// Start REST v1 /api/v1/feed/user/ from "" (deduped via seen) rather than GraphQL end_cursor.
+			cursor = ""
+		}
 	}
 
-	if userID <= 0 {
+	if !usedPublicWeb && userID <= 0 {
 		return items, nil
 	}
 
@@ -798,7 +991,13 @@ func (c *Client) collectPosts(
 		if ctx.Err() != nil {
 			return items, ctx.Err()
 		}
-		doc, err := c.FetchUserFeedPage(ctx, userID, cursor)
+		var doc map[string]any
+		var err error
+		if usedPublicWeb {
+			doc, err = c.FetchPublicPostsPage(ctx, username, cursor)
+		} else {
+			doc, err = c.FetchUserFeedPage(ctx, userID, cursor)
+		}
 		if err != nil {
 			return items, err
 		}

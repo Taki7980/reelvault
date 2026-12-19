@@ -4,15 +4,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+)
+
+var (
+	reStpSize = regexp.MustCompile(`(?:^|[_&])s(\d+)x(\d+)`)
+	reStpCrop = regexp.MustCompile(`(?:^|[_&])c\d+\.\d+\.\d+\.\d+`)
 )
 
 // ParseProfileFromWebInfo parses /api/v1/users/web_profile_info/?username=... JSON
 // and returns the profile plus any embedded initial timeline/clips items.
 func ParseProfileFromWebInfo(doc map[string]any) (*ProfileInfo, []MediaItem, string, bool) {
 	user := nestedMap(doc, "data", "user")
+	if user == nil {
+		user = nestedMap(doc, "data", "xig_user_by_username")
+	}
 	if user == nil {
 		user = nestedMap(doc, "user")
 	}
@@ -21,7 +30,7 @@ func ParseProfileFromWebInfo(doc map[string]any) (*ProfileInfo, []MediaItem, str
 	}
 
 	p := &ProfileInfo{
-		ID:             asInt64(user["id"], user["pk"]),
+		ID:             asInt64(user["pk"], user["id"]),
 		Username:       strings.ToLower(asString(user["username"])),
 		FullName:       asString(user["full_name"]),
 		Biography:      asString(user["biography"]),
@@ -32,9 +41,9 @@ func ParseProfileFromWebInfo(doc map[string]any) (*ProfileInfo, []MediaItem, str
 		FollowedByUser: asBool(user["followed_by_viewer"]),
 		FollowerCount:  firstNonZero(asInt64(nestedVal(user, "edge_followed_by", "count")), asInt64(user["follower_count"])),
 		FollowingCount: firstNonZero(asInt64(nestedVal(user, "edge_follow", "count")), asInt64(user["following_count"])),
-		MediaCount:     firstNonZero(asInt64(nestedVal(user, "edge_owner_to_timeline_media", "count")), asInt64(user["media_count"])),
+		MediaCount:     firstNonZero(asInt64(nestedVal(user, "edge_owner_to_timeline_media", "count")), asInt64(user["media_count"]), asInt64(user["all_media_count"])),
 		ClipsCount:     firstNonZero(asInt64(user["total_clips_count"]), asInt64(user["clips_count"])),
-		HasClips:       asBool(user["has_clips"]),
+		HasClips:       asBool(user["has_clips"]) || asBool(user["has_any_clips"]),
 		ProfilePicURL:  stripSEParam(firstNonEmpty(asString(user["profile_pic_url_hd"]), asString(user["profile_pic_url"]))),
 		Raw:            user,
 	}
@@ -107,6 +116,8 @@ func ParseFeedResponse(doc map[string]any, section string) (items []MediaItem, n
 			{"data", "user", "edge_owner_to_timeline_media"},
 			{"data", "user", "edge_felix_video_timeline"},
 			{"data", "user", "edge_media_collections"},
+			{"data", "xig_user_by_username", "polaris_ordered_timeline_connection"},
+			{"data", "xig_user_by_username", "polaris_clips_connection"},
 			{"data", "xdt_api__v1__feed__user_timeline_graphql_connection"},
 			{"data", "xdt_api__v1__clips__user__connection_v2"},
 			{"data", "xdt_api__v1__feed__user_reposts_graphql_connection"},
@@ -217,6 +228,7 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 		return MediaItem{}, false
 	}
 	postID := firstNonEmpty(idString(m["pk"]), idString(m["id"]))
+	postID = strings.TrimPrefix(postID, "POLARIS_")
 	if idx := strings.Index(postID, "_"); idx > 0 {
 		postID = postID[:idx]
 	}
@@ -321,7 +333,36 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 	}
 
 	if len(item.Slides) == 0 {
+		// Polaris grid stubs only expose display_uri + pk + code + media_type; mark NeedsDetail so
+		// the archiver hydrates full-res image_versions2 / carousel_media / video_versions.
+		if disp := stripSEParam(asString(m["display_uri"])); disp != "" {
+			mt := asInt64(m["media_type"])
+			tn := asString(m["__typename"])
+			isVid := mt == 2 || strings.Contains(tn, "Video") || asString(m["product_type"]) == "clips"
+			item.IsVideo = isVid
+			item.NeedsDetail = true
+			item.Slides = []Slide{{
+				Index:     1,
+				MediaID:   postID,
+				IsVideo:   isVid,
+				Primary:   MediaVariant{URL: disp, Ext: inferExt(disp, ".jpg"), IsVideo: false},
+				Thumbnail: MediaVariant{URL: disp, Ext: inferExt(disp, ".jpg"), IsVideo: false},
+			}}
+			return item, true
+		}
 		return MediaItem{}, false
+	}
+	// If a Polaris stub had media_type=8 (carousel) or video without full media arrays, hydrate it.
+	mt := asInt64(m["media_type"])
+	hasCarousel := len(asSlice(m["carousel_media"])) > 0 || len(asSlice(nestedVal(m, "edge_sidecar_to_children", "edges"))) > 0
+	hasVideoURLs := len(asSlice(m["video_versions"])) > 0 || asString(m["video_url"]) != ""
+	hasFullImages := nestedMap(m, "image_versions2") != nil || asString(m["display_url"]) != ""
+	if !hasCarousel && (mt == 8 || asInt64(m["carousel_media_count"]) > 1) {
+		item.NeedsDetail = true
+	} else if mt == 2 && !hasVideoURLs {
+		item.NeedsDetail = true
+	} else if !hasFullImages && !hasVideoURLs {
+		item.NeedsDetail = true
 	}
 	return item, true
 }
@@ -360,6 +401,7 @@ func parseSingleSlide(m map[string]any, idx int) Slide {
 
 func bestVideoVariant(m map[string]any) MediaVariant {
 	var best MediaVariant
+	bestType := 0
 	for _, entry := range asSlice(m["video_versions"]) {
 		vm := asMap(entry)
 		if vm == nil {
@@ -369,6 +411,7 @@ func bestVideoVariant(m map[string]any) MediaVariant {
 		if rawURL == "" {
 			continue
 		}
+		vType := int(asInt64(vm["type"]))
 		cand := MediaVariant{
 			URL:     rawURL,
 			Width:   int(asInt64(vm["width"])),
@@ -377,8 +420,31 @@ func bestVideoVariant(m map[string]any) MediaVariant {
 			Ext:     inferExt(rawURL, ".mp4"),
 			IsVideo: true,
 		}
-		if betterVariant(cand, best) {
+		if best.URL == "" {
 			best = cand
+			bestType = vType
+			continue
+		}
+		areaA := int64(cand.Width) * int64(cand.Height)
+		areaB := int64(best.Width) * int64(best.Height)
+		if areaA != areaB {
+			if areaA > areaB {
+				best = cand
+				bestType = vType
+			}
+			continue
+		}
+		if cand.Bitrate != best.Bitrate {
+			if cand.Bitrate > best.Bitrate {
+				best = cand
+				bestType = vType
+			}
+			continue
+		}
+		// In Polaris video_versions where width/height are omitted, type=101 is the highest-quality MP4.
+		if vType == 101 && bestType != 101 {
+			best = cand
+			bestType = vType
 		}
 	}
 	if best.URL == "" {
@@ -398,6 +464,7 @@ func bestVideoVariant(m map[string]any) MediaVariant {
 
 func bestImageVariant(m map[string]any) MediaVariant {
 	var best MediaVariant
+	bestScore := -1
 	if iv := nestedMap(m, "image_versions2"); iv != nil {
 		for _, entry := range asSlice(iv["candidates"]) {
 			cm := asMap(entry)
@@ -415,8 +482,10 @@ func bestImageVariant(m map[string]any) MediaVariant {
 				Ext:     inferExt(rawURL, ".jpg"),
 				IsVideo: false,
 			}
-			if betterVariant(cand, best) {
+			score := imageQualityScore(cand)
+			if best.URL == "" || score > bestScore {
 				best = cand
+				bestScore = score
 			}
 		}
 	}
@@ -436,16 +505,32 @@ func bestImageVariant(m map[string]any) MediaVariant {
 	return best
 }
 
-func betterVariant(a, b MediaVariant) bool {
-	if b.URL == "" {
-		return a.URL != ""
+// imageQualityScore ranks image candidates so full-resolution uncropped originals always win
+// even when Polaris GraphQL omits explicit width/height fields.
+func imageQualityScore(v MediaVariant) int {
+	if v.Width > 0 && v.Height > 0 {
+		return v.Width * v.Height
 	}
-	areaA := int64(a.Width) * int64(a.Height)
-	areaB := int64(b.Width) * int64(b.Height)
-	if areaA != areaB {
-		return areaA > areaB
+	lower := strings.ToLower(v.URL)
+	// Strongly penalize square-cropped thumbnails (e.g. stp=c512.0.3072.3072a_...)
+	cropPenalty := 0
+	if stpIdx := strings.Index(lower, "stp="); stpIdx >= 0 {
+		stp := lower[stpIdx+4:]
+		if amp := strings.IndexByte(stp, '&'); amp >= 0 {
+			stp = stp[:amp]
+		}
+		if reStpCrop.MatchString(stp) {
+			cropPenalty = 100_000_000
+		}
+		if m := reStpSize.FindStringSubmatch(stp); len(m) == 3 {
+			w, _ := strconv.Atoi(m[1])
+			h, _ := strconv.Atoi(m[2])
+			return w*h - cropPenalty
+		}
+		// No sWxH cap in stp (e.g. dst-jpg_e35_tt6) = full original resolution (up to 4K)!
+		return 50_000_000 - cropPenalty
 	}
-	return a.Bitrate > b.Bitrate
+	return 60_000_000
 }
 
 // stripSEParam removes Instagram's `se` quality-cap query parameter when present.

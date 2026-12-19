@@ -12,7 +12,11 @@ A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a pe
 - **Contextual Progress Bar:** Shows live dual-row progress including **`We have X% of 100% remaining (Y% complete)`**, active file bytes/speed/ETA, downloaded/skipped/failed counts, elapsed time, and native terminal taskbar progress (`tea.ProgressBar`).
 - **Interactive Drive & Folder Browser:** Lists all local drives with free disk space (`C:\`, `D:\`, `V:\`, etc. on Windows; `/` & home on macOS/Linux). Browse folders, jump up/back, create new subfolders inline (`n`), or paste any path directly (`p`).
 - **Easy Cookies Vault (Authorized Sessions):** Attach a Netscape `cookies.txt` file via the interactive file picker or 1-click **Firefox** import (`cookies.sqlite` copied to a temporary directory and deleted immediately). Cookie **values are never logged, printed, or modified**.
-- **Full Profile & Media Archiving:** Pure-Go HTTP/2 client supporting profiles (`00_profile`), posts & multi-slide carousels (`01_posts`), Reels (`02_reels`), active stories (`03_stories`), highlights with covers & titles (`04_highlights`), tagged posts (`05_tagged`), IGTV (`06_igtv`), saved posts (`07_saved`), reposts (`08_reposts`), and single post/Reel/TV URLs.
+- **Resilient Dual-Path Engine (Public SSR + Dynamic GraphQL + REST v1):**
+  - Works **out of the box without cookies** on public profiles, posts, multi-slide carousels, and Reels — extracting session tokens & rotating GraphQL `doc_id`s dynamically from Instagram SSR HTML (no hardcoded `doc_id`s, zero headless browser).
+  - Automatically picks **full original uncropped photos** (up to 4K `4096×3072` when available) and highest-quality progressive MP4 videos (`type=101`).
+  - Automatically switches to REST v1 endpoints with **unlimited cursor pagination** when authenticated via `cookies.txt` or Firefox — capturing posts, Reels (including Reels hidden from the main grid), visible Trial Reels, stories, highlights, tagged posts, reposts, and saved posts.
+  - Cleanly summarizes HTML error pages (never dumps raw `<!DOCTYPE html>` into the terminal).
 - **Resumable & Race-Free:**
   - Pure-Go embedded SQLite (`modernc.org/sqlite`, WAL mode, 32 MiB page cache, in-memory temp store, compatible with existing `.reelvault.sqlite3` `archive` tables) + preloaded O(1) archive set for `--fast-update` + atomic `state.json` cursors.
   - Exact 64-bit Instagram `pk`/media ID preservation (`json.Number` decoding).

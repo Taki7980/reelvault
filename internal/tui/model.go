@@ -938,7 +938,11 @@ func (m Model) viewTargetInput() string {
 	b.WriteString(m.theme.Label.Render("Enter an Instagram handle, profile URL, post, Reel, story, or numeric ID.") + "\n\n")
 	b.WriteString(m.targetInput.View() + "\n")
 	if m.targetErr != "" {
-		b.WriteString("\n" + m.theme.StatusErr.Render("● "+m.targetErr))
+		msg := strings.Join(strings.Fields(m.targetErr), " ")
+		if len(msg) > 140 {
+			msg = msg[:137] + "..."
+		}
+		b.WriteString("\n" + m.theme.StatusErr.Render("● "+msg))
 	}
 	if len(m.cfg.RecentTargets) > 0 {
 		b.WriteString("\n\n" + m.theme.Muted.Render("Recent  "+strings.Join(m.cfg.RecentTargets[:minInt(len(m.cfg.RecentTargets), 5)], " · ")+"  (Tab fills latest)"))
