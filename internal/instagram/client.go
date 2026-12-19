@@ -70,6 +70,7 @@ type Client struct {
 	rateMu   sync.Mutex
 	lastReq  time.Time
 	dirCache sync.Map // avoids repeated os.MkdirAll syscalls for shared section dirs
+	onRetry  func(wait time.Duration, err error)
 
 	// Dynamic public web session tokens extracted from Instagram SSR HTML (no hardcoded doc_ids).
 	webCSRF         string
@@ -165,6 +166,22 @@ func (c *Client) OwnUserID() int64 {
 	return asInt64(jar.DSUserID())
 }
 
+// SetOnRetry registers an optional callback invoked before each retry backoff sleep.
+func (c *Client) SetOnRetry(fn func(wait time.Duration, err error)) {
+	c.rateMu.Lock()
+	c.onRetry = fn
+	c.rateMu.Unlock()
+}
+
+func (c *Client) notifyRetry(attempt int, wait time.Duration, err error) {
+	c.rateMu.Lock()
+	fn := c.onRetry
+	c.rateMu.Unlock()
+	if fn != nil {
+		fn(wait, err)
+	}
+}
+
 func (c *Client) waitRateLimit(ctx context.Context) error {
 	c.rateMu.Lock()
 	delay := c.delay
@@ -200,8 +217,13 @@ func (c *Client) applyHeaders(req *http.Request, isAPI bool) {
 	if isAPI {
 		req.Header.Set("Accept", "application/json, text/plain, */*")
 		req.Header.Set("X-IG-App-ID", IGWebAppID)
+		req.Header.Set("X-ASBD-ID", "359341")
 		req.Header.Set("X-Requested-With", "XMLHttpRequest")
+		req.Header.Set("Origin", c.baseURL)
 		req.Header.Set("Referer", c.baseURL+"/")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Sec-Fetch-Mode", "cors")
+		req.Header.Set("Sec-Fetch-Dest", "empty")
 	} else {
 		req.Header.Set("Accept", "*/*")
 		req.Header.Set("Referer", DefaultBaseURL+"/")
@@ -294,7 +316,7 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 		}
 		out = doc
 		return nil
-	}, nil)
+	}, c.notifyRetry)
 
 	if err != nil {
 		return nil, err
@@ -331,11 +353,22 @@ func summarizeErrorBody(raw []byte) string {
 	}
 	lower := strings.ToLower(s)
 	if strings.Contains(lower, "<!doctype") || strings.Contains(lower, "<html") || strings.Contains(lower, "<head") {
-		if strings.Contains(lower, "login") {
+		title := extractHTMLTitle(s)
+		titleLower := strings.ToLower(title)
+		if strings.Contains(titleLower, "page not found") {
+			return "Instagram returned Page Not Found (endpoint may be gated/moved or profile does not exist)"
+		}
+		if strings.Contains(titleLower, "log in") || strings.Contains(titleLower, "login") {
 			return "Instagram returned an HTML login page — attach valid cookies.txt or try again"
 		}
-		if title := extractHTMLTitle(s); title != "" && !strings.EqualFold(title, "instagram") && !strings.Contains(strings.ToLower(title), "page not found") {
+		if strings.Contains(titleLower, "challenge") || strings.Contains(titleLower, "checkpoint") {
+			return "Instagram requires a browser verification challenge — complete it in your browser"
+		}
+		if title != "" && !strings.EqualFold(title, "instagram") {
 			return title
+		}
+		if strings.Contains(lower, "login_required") || strings.Contains(lower, `"require_login":true`) {
+			return "Instagram returned an HTML login page — attach valid cookies.txt or try again"
 		}
 		return "Instagram returned an HTML error page (account may not exist, or may require login)"
 	}
@@ -639,7 +672,7 @@ func (c *Client) DownloadFile(
 
 		res = DownloadResult{Bytes: written, SHA256: sum, Resumed: resumed}
 		return nil
-	}, nil)
+	}, c.notifyRetry)
 
 	return res, err
 }

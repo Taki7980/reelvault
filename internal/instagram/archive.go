@@ -357,12 +357,32 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 	}
 
 	stoppedByRestriction := false
+	// Surface live retry/rate-limit backoff countdowns to the user instead of pausing silently.
+	var retrySec atomic.Value
+	retrySec.Store("api")
+	c.SetOnRetry(func(wait time.Duration, rErr error) {
+		sec, _ := retrySec.Load().(string)
+		cat := rverrors.CategoryOf(rErr)
+		label := "Retrying"
+		if cat == rverrors.CatRateLimited {
+			label = "Rate limited"
+		}
+		emitProgress(sink, ProgressEvent{
+			Phase:   PhaseScanning,
+			Section: sec,
+			Message: fmt.Sprintf("%s — waiting %s before retry (%v)", label, wait.Round(time.Second), rErr),
+		})
+	})
+	defer c.SetOnRetry(nil)
+
+	var cachedPosts []MediaItem
 	for secIdx, sec := range sections {
 		if ctx.Err() != nil {
 			res.StoppedReason = "cancelled by user (Ctrl+C)"
 			res.ErrorCategory = "cancelled"
 			break
 		}
+		retrySec.Store(sec)
 
 		emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("Processing section %s...", sec))
 
@@ -397,6 +417,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			for _, it := range items {
 				postIDsForDedupe[it.PostID] = true
 			}
+			cachedPosts = items
 		case "reels":
 			items, fetchErr = c.collectPagedSection(ctx, sec, cursor, opts, st, archiveSet, func(cur string) (map[string]any, error) {
 				if usedPublicWeb {
@@ -475,9 +496,48 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				_ = store.SaveState(statePath, resumeState)
 			}, nil)
 		case "igtv":
-			// IGTV items are typically served via feed/user or clips; filter long-form videos cleanly.
-			res.SectionsCompleted = append(res.SectionsCompleted, sec)
-			continue
+			// Collect IGTV / long-form video items from embedded profile timeline and cached posts.
+			seenIGTV := make(map[string]bool)
+			if prof.Raw != nil {
+				if felix := nestedMap(prof.Raw, "edge_felix_video_timeline"); felix != nil {
+					for _, e := range asSlice(felix["edges"]) {
+						if node := nestedMap(asMap(e), "node"); node != nil {
+							if it, ok := ParseMediaNode(node, "igtv"); ok && !seenIGTV[it.PostID] {
+								seenIGTV[it.PostID] = true
+								items = append(items, it)
+							}
+						}
+					}
+				}
+			}
+			for _, it := range cachedPosts {
+				if it.ProductType == "igtv" && !seenIGTV[it.PostID] {
+					seenIGTV[it.PostID] = true
+					copyIt := it
+					copyIt.Section = "igtv"
+					items = append(items, copyIt)
+				}
+			}
+			if len(items) == 0 && len(cachedPosts) == 0 && !usedPublicWeb && c.IsAuthenticated() && prof.ID > 0 {
+				// No cached posts yet (e.g. user ran --include igtv alone): fetch feed once and filter.
+				allPosts, pErr := c.collectPosts(ctx, prof.ID, prof.Username, false, initialPosts, initialCursor, initialHasNext, "", opts, st, archiveSet, nil, nil)
+				if pErr != nil {
+					fetchErr = pErr
+				} else {
+					for _, it := range allPosts {
+						if it.ProductType == "igtv" && !seenIGTV[it.PostID] {
+							seenIGTV[it.PostID] = true
+							copyIt := it
+							copyIt.Section = "igtv"
+							items = append(items, copyIt)
+						}
+					}
+				}
+			}
+			if len(items) == 0 && fetchErr == nil {
+				res.SectionsCompleted = append(res.SectionsCompleted, sec)
+				continue
+			}
 		default:
 			continue
 		}
@@ -533,7 +593,10 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		} else {
 			toDownload = filtered
 		}
-		c.hydrateMediaDetails(ctx, sec, toDownload, secIdx+1, emit)
+		if hydrateFailed := c.hydrateMediaDetails(ctx, sec, toDownload, secIdx+1, opts.MaxWorkers, emit); hydrateFailed > 0 {
+			emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0,
+				fmt.Sprintf("Warning: %d item(s) could not be upgraded to full resolution (kept grid preview)", hydrateFailed))
+		}
 
 		// Adjust total expected dynamically as real counts are discovered
 		if curExp := atomic.LoadInt64(&totalExpected); atomic.LoadInt64(&totalDone)+int64(len(toDownload)) > curExp {
@@ -855,7 +918,9 @@ func (c *Client) fetchProfileAuto(ctx context.Context, username string) (*Profil
 				return prof, items, cursor, hasNext, false, nil
 			}
 		}
-		// Fallback to public SSR web profile if REST web_profile_info fails (404/429/HTML).
+		// Fallback to guest SSR web profile if REST web_profile_info fails (404/429/HTML).
+		// Note: PolarisLoggedOutDesktopWWW* uses isolated guest cookies, so this succeeds even
+		// when authenticated cookies are attached and Instagram gates /api/v1/users/web_profile_info/.
 		prof, items, cursor, hasNext, pErr := c.FetchPublicProfilePage(ctx, username)
 		if pErr == nil && prof != nil {
 			return prof, items, cursor, hasNext, true, nil
@@ -887,52 +952,92 @@ func (c *Client) hydrateMediaDetails(
 	sec string,
 	items []MediaItem,
 	secIdx int,
+	maxWorkers int,
 	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
-) {
-	need := 0
+) int {
+	var indices []int
 	for i := range items {
 		if items[i].NeedsDetail {
-			need++
+			indices = append(indices, i)
 		}
 	}
+	need := len(indices)
 	if need == 0 {
-		return
+		return 0
 	}
-	done := 0
-	for i := range items {
+
+	// Cap concurrent detail hydration at 3 workers to stay polite while eliminating serial latency.
+	workers := maxWorkers
+	if workers <= 0 || workers > 3 {
+		workers = 3
+	}
+	// If we have not yet bootstrapped postDetailDocID/LSD, hydrate the first item serially so
+	// all remaining workers can reuse the lightweight GraphQL POST path.
+	c.rateMu.Lock()
+	warmed := c.postDetailDocID != "" && c.webLSD != ""
+	c.rateMu.Unlock()
+
+	var done, failed atomic.Int64
+	hydrateOne := func(idx int) {
 		if ctx.Err() != nil {
 			return
 		}
-		if !items[i].NeedsDetail {
-			continue
-		}
-		done++
+		d := done.Add(1)
+		orig := items[idx]
 		if emit != nil {
-			emit(PhaseScanning, sec, secIdx, items[i].Shortcode, int64(done), int64(need), 0,
-				fmt.Sprintf("Loading full-resolution details (%d/%d)...", done, need))
+			emit(PhaseScanning, sec, secIdx, orig.Shortcode, d, int64(need), 0,
+				fmt.Sprintf("Loading full-resolution details (%d/%d)...", d, need))
 		}
-		full, err := c.FetchPublicMediaDetail(ctx, items[i].MediaID, items[i].Shortcode, sec)
+		full, err := c.FetchPublicMediaDetail(ctx, orig.MediaID, orig.Shortcode, sec)
 		if err != nil {
-			continue
+			failed.Add(1)
+			return
 		}
 		// Preserve section and any grid metadata omitted by detail response.
 		if full.Caption == "" {
-			full.Caption = items[i].Caption
+			full.Caption = orig.Caption
 		}
 		if full.PlayCount == 0 {
-			full.PlayCount = items[i].PlayCount
+			full.PlayCount = orig.PlayCount
 		}
 		if full.LikeCount == 0 {
-			full.LikeCount = items[i].LikeCount
+			full.LikeCount = orig.LikeCount
 		}
 		if full.CommentCnt == 0 {
-			full.CommentCnt = items[i].CommentCnt
+			full.CommentCnt = orig.CommentCnt
 		}
 		if full.TakenAt.IsZero() {
-			full.TakenAt = items[i].TakenAt
+			full.TakenAt = orig.TakenAt
 		}
-		items[i] = full
+		if full.ProductType == "" {
+			full.ProductType = orig.ProductType
+		}
+		items[idx] = full
 	}
+
+	start := 0
+	if !warmed && len(indices) > 0 {
+		hydrateOne(indices[0])
+		start = 1
+	}
+	if start >= len(indices) {
+		return int(failed.Load())
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(workers)
+	for _, idx := range indices[start:] {
+		i := idx
+		g.Go(func() error {
+			if gctx.Err() != nil {
+				return gctx.Err()
+			}
+			hydrateOne(i)
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return int(failed.Load())
 }
 
 func (c *Client) collectPosts(
@@ -1178,9 +1283,20 @@ func (c *Client) downloadSectionItems(
 			}
 
 			fileName := filepath.Base(dest)
-			dr, err := c.DownloadFile(gctx, sl.Primary.URL, dest, func(done, total int64, speed float64) {
+			chunkCB := func(done, total int64, speed float64) {
 				notify(PhaseDownload, section, secIdx, fileName, done, total, speed, "Downloading "+fileName)
-			})
+			}
+			var dr DownloadResult
+			var err error
+			if dv, da, useDASH := shouldPreferDASH(sl, opts.FFmpegPath); useDASH {
+				dr, err = c.downloadAndMuxDASH(gctx, opts.FFmpegPath, dv, da, dest, chunkCB)
+				if err != nil && gctx.Err() == nil && sl.Primary.URL != "" {
+					// Graceful fallback to progressive MP4 if FFmpeg remux fails.
+					dr, err = c.DownloadFile(gctx, sl.Primary.URL, dest, chunkCB)
+				}
+			} else {
+				dr, err = c.DownloadFile(gctx, sl.Primary.URL, dest, chunkCB)
+			}
 			if err != nil {
 				if gctx.Err() != nil {
 					return gctx.Err()

@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Taki7980/reelvault/internal/cookies"
 )
 
 func TestSummarizeErrorBodyStripsHTML(t *testing.T) {
@@ -134,5 +136,86 @@ func TestPublicWebSSRAndDynamicGraphQL(t *testing.T) {
 	}
 	if full.NeedsDetail || len(full.Slides) != 2 {
 		t.Fatalf("expected hydrated 2-slide carousel, got needs=%v slides=%d", full.NeedsDetail, len(full.Slides))
+	}
+}
+
+func TestSummarizeErrorBodyPageNotFoundNotMislabeledAsLogin(t *testing.T) {
+	raw := []byte(`<!DOCTYPE html><html><head><title>Page Not Found &bull; Instagram</title></head><body><script>var x="login";</script></body></html>`)
+	got := summarizeErrorBody(raw)
+	if !strings.Contains(strings.ToLower(got), "page not found") {
+		t.Fatalf("expected Page Not Found summary, got %q", got)
+	}
+	if strings.Contains(strings.ToLower(got), "html login page") {
+		t.Fatalf("must not mislabel 404 page as login page, got %q", got)
+	}
+}
+
+func TestPublicWebIsolatesGuestCookiesFromAuthSession(t *testing.T) {
+	var sawAuthCookie bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "sessionid=secret") {
+			sawAuthCookie = true
+		}
+		if r.URL.Path == "/demo/" {
+			http.SetCookie(w, &http.Cookie{Name: "csrftoken", Value: "guest_csrf"})
+			_, _ = w.Write([]byte(`<html><body>
+<script>var x = ["LSD",[],{"token":"guest_lsd"}]; var q = {"queryID":"555","variables":{},"queryName":"PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery"};</script>
+<script type="application/json">{"result":{"data":{"xig_user_by_username":{"pk":"7","username":"demo","full_name":"Demo"}}}}</script>
+</body></html>`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{}})
+	}))
+	defer srv.Close()
+
+	jar, err := cookies.ParseNetscape(strings.NewReader(".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\tsecret\n.instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tauth_csrf\n"), "test")
+	if err != nil {
+		t.Fatalf("ParseNetscape: %v", err)
+	}
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, Cookies: jar, MaxRetries: 0})
+	if _, _, _, _, err := cl.FetchPublicProfilePage(context.Background(), "demo"); err != nil {
+		t.Fatalf("FetchPublicProfilePage: %v", err)
+	}
+	if _, err := cl.FetchPublicPostsPage(context.Background(), "demo", "CUR"); err != nil {
+		t.Fatalf("FetchPublicPostsPage: %v", err)
+	}
+	if sawAuthCookie {
+		t.Fatal("authenticated sessionid cookie leaked into logged-out Polaris SSR/GraphQL request")
+	}
+}
+
+func TestEmbedCaptionedFallbackAndParallelHydrationCount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/p/EMB1/embed/captioned/":
+			_, _ = w.Write([]byte(`<html><body><script>window.__additionalDataLoaded('extra',{"shortcode_media":{"id":"2001","shortcode":"EMB1","__typename":"GraphImage","display_url":"https://cdn.example/emb1.jpg"}});</script></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
+	it, err := cl.FetchPublicMediaDetail(context.Background(), "2001", "EMB1", "posts")
+	if err != nil {
+		t.Fatalf("expected embed fallback success, got %v", err)
+	}
+	if it.PostID != "2001" || len(it.Slides) != 1 || !strings.Contains(it.Slides[0].Primary.URL, "emb1.jpg") {
+		t.Fatalf("unexpected embed item: %+v", it)
+	}
+
+	items := []MediaItem{
+		{MediaID: "2001", Shortcode: "EMB1", NeedsDetail: true},
+		{MediaID: "9999", Shortcode: "MISS", NeedsDetail: true},
+	}
+	failed := cl.hydrateMediaDetails(context.Background(), "posts", items, 1, 3, nil)
+	if failed != 1 {
+		t.Fatalf("expected failed=1, got %d", failed)
+	}
+	if items[0].NeedsDetail {
+		t.Fatal("expected first item to be hydrated")
+	}
+	if !items[1].NeedsDetail {
+		t.Fatal("expected second item to remain NeedsDetail on failure")
 	}
 }

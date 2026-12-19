@@ -17,6 +17,7 @@ const (
 	defaultOutputDir   = "reelvault-archives"
 	defaultMaxWorkers  = 4
 	defaultDelaySecond = 1.5
+	defaultMode        = "balanced"
 )
 
 // Config stores persistent user preferences for ReelVault.
@@ -25,6 +26,7 @@ type Config struct {
 	DefaultOutput string   `json:"default_output"`
 	CookiesFile   string   `json:"cookies_file,omitempty"`
 	RecentTargets []string `json:"recent_targets,omitempty"`
+	Mode          string   `json:"mode,omitempty"`
 	MaxWorkers    int      `json:"max_workers"`
 	DelaySeconds  float64  `json:"delay_seconds"`
 	NoZip         bool     `json:"no_zip"`
@@ -37,8 +39,31 @@ type Config struct {
 func Defaults() Config {
 	return Config{
 		DefaultOutput: defaultOutputDir,
+		Mode:          defaultMode,
 		MaxWorkers:    defaultMaxWorkers,
 		DelaySeconds:  defaultDelaySecond,
+	}
+}
+
+// NormalizeMode validates a preset name and falls back to "balanced".
+func NormalizeMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "safe", "balanced", "fast":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return defaultMode
+	}
+}
+
+// ModePreset returns (workers, delaySeconds, maxRetries) for a named preset.
+func ModePreset(mode string) (workers int, delay float64, retries int) {
+	switch NormalizeMode(mode) {
+	case "safe":
+		return 2, 2.5, 3
+	case "fast":
+		return 8, 0.8, 2
+	default:
+		return 4, 1.5, 2
 	}
 }
 
@@ -108,6 +133,7 @@ func LoadFrom(path string) (Config, error) {
 	if cfg.DefaultOutput == "" {
 		cfg.DefaultOutput = defaultOutputDir
 	}
+	cfg.Mode = NormalizeMode(cfg.Mode)
 	if cfg.MaxWorkers <= 0 {
 		cfg.MaxWorkers = defaultMaxWorkers
 	}

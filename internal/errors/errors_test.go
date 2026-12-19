@@ -15,6 +15,8 @@ func TestClassifyHTTP(t *testing.T) {
 		want   Category
 	}{
 		{name: "404 not found", status: 404, body: "", want: CatNotFound},
+		{name: "404 html login page", status: 404, body: "Instagram returned an HTML login page", want: CatAuthRequired},
+		{name: "404 challenge", status: 404, body: "checkpoint_required", want: CatBlocked},
 		{name: "429 rate limited", status: 429, body: "", want: CatRateLimited},
 		{name: "401 login", status: 401, body: "login required", want: CatAuthRequired},
 		{name: "403 session", status: 403, body: "invalid session", want: CatAuthRequired},

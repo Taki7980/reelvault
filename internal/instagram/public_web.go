@@ -26,8 +26,10 @@ var (
 	reLSDToken   = regexp.MustCompile(`"LSD",\[\],\{"token":"([^"]+)"`)
 	reQueryID    = regexp.MustCompile(`"queryID":"(\d+)","variables":\{[^}]*\},"queryName":"([^"]+)"`)
 	reScriptJSON = regexp.MustCompile(`(?is)<script[^>]*type="application/json"[^>]*>(.*?)</script>`)
-	reOGDesc     = regexp.MustCompile(`(?i)property="og:description"\s+content="([^"]*)"`)
-	rePostsCount = regexp.MustCompile(`(?i)([\d,]+)\s+Posts?\b`)
+	reOGDesc       = regexp.MustCompile(`(?i)property="og:description"\s+content="([^"]*)"`)
+	rePostsCount   = regexp.MustCompile(`(?i)([\d,]+)\s+Posts?\b`)
+	reEmbedJSON    = regexp.MustCompile(`(?is)gql_data\s*:\s*(\{.*?\})\s*[,}]|window\.__additionalDataLoaded\([^,]+,\s*(\{.*?\})\s*\)`)
+	reEmbedContext = regexp.MustCompile(`(?is)"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"`)
 )
 
 // fetchPublicHTML performs a browser-like navigation GET and stores bootstrap Set-Cookie values
@@ -49,7 +51,7 @@ func (c *Client) fetchPublicHTML(ctx context.Context, pathAndQuery string) (stri
 	req.Header.Set("Sec-Fetch-Dest", "document")
 
 	c.rateMu.Lock()
-	cookieHdr := c.publicCookieHeaderLocked()
+	cookieHdr := c.guestCookieHeaderLocked()
 	c.rateMu.Unlock()
 	if cookieHdr != "" {
 		req.Header.Set("Cookie", cookieHdr)
@@ -104,12 +106,9 @@ func (c *Client) captureWebSession(cs []*http.Cookie) {
 	}
 }
 
-func (c *Client) publicCookieHeaderLocked() string {
-	if c.cookies != nil {
-		if hdr := c.cookies.CookieHeader(); hdr != "" {
-			return hdr
-		}
-	}
+// guestCookieHeaderLocked returns only bootstrap guest cookies (never logged-in session cookies),
+// because Instagram's PolarisLoggedOutDesktopWWW* SSR and GraphQL endpoints require a logged-out session.
+func (c *Client) guestCookieHeaderLocked() string {
 	if len(c.webCookies) == 0 {
 		return ""
 	}
@@ -160,10 +159,7 @@ func (c *Client) postPublicGraphQL(ctx context.Context, friendlyName, docID, ref
 		c.rateMu.Lock()
 		lsd := c.webLSD
 		csrf := c.webCSRF
-		if c.cookies != nil && c.cookies.CSRFToken() != "" {
-			csrf = c.cookies.CSRFToken()
-		}
-		cookieHdr := c.publicCookieHeaderLocked()
+		cookieHdr := c.guestCookieHeaderLocked()
 		c.rateMu.Unlock()
 
 		form := url.Values{}
@@ -241,7 +237,7 @@ func (c *Client) postPublicGraphQL(ctx context.Context, friendlyName, docID, ref
 		}
 		out = doc
 		return nil
-	}, nil)
+	}, c.notifyRetry)
 	return out, err
 }
 
@@ -410,9 +406,67 @@ func (c *Client) FetchPublicMediaDetail(ctx context.Context, mediaID, shortcode,
 				}
 			}
 		}
+
+		// Third path: /p/{shortcode}/embed/captioned/ fallback when GraphQL and SSR both miss.
+		if it, ok := c.fetchEmbedMedia(ctx, shortcode, section); ok {
+			return it, nil
+		}
 	}
 
 	return MediaItem{}, rverrors.New(rverrors.CatNotFound, fmt.Sprintf("could not load full-resolution details for media %s", firstNonEmpty(shortcode, mediaID)), nil)
+}
+
+func (c *Client) fetchEmbedMedia(ctx context.Context, shortcode, section string) (MediaItem, bool) {
+	pageHTML, err := c.fetchPublicHTML(ctx, "/p/"+url.PathEscape(shortcode)+"/embed/captioned/")
+	if err != nil {
+		return MediaItem{}, false
+	}
+	return parseEmbedHTML(pageHTML, section)
+}
+
+func parseEmbedHTML(pageHTML, section string) (MediaItem, bool) {
+	// Primary embed format: escaped JSON inside "contextJSON":"{...}"
+	if m := reEmbedContext.FindStringSubmatch(pageHTML); len(m) == 2 {
+		if unescaped, err := strconv.Unquote(`"` + m[1] + `"`); err == nil {
+			var doc map[string]any
+			dec := json.NewDecoder(strings.NewReader(unescaped))
+			dec.UseNumber()
+			if dec.Decode(&doc) == nil {
+				if g := nestedMap(doc, "gql_data", "shortcode_media"); g != nil {
+					if it, ok := ParseMediaNode(g, section); ok {
+						it.NeedsDetail = false
+						return it, true
+					}
+				}
+			}
+		}
+	}
+	// Fallback embed format: inline window.__additionalDataLoaded(..., {...}) or gql_data: {...}
+	for _, m := range reEmbedJSON.FindAllStringSubmatch(pageHTML, -1) {
+		raw := firstNonEmpty(m[1], m[2])
+		if raw == "" {
+			continue
+		}
+		var doc map[string]any
+		dec := json.NewDecoder(strings.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&doc) != nil {
+			continue
+		}
+		if g := nestedMap(doc, "shortcode_media"); g != nil {
+			if it, ok := ParseMediaNode(g, section); ok {
+				it.NeedsDetail = false
+				return it, true
+			}
+		}
+		if g := nestedMap(doc, "gql_data", "shortcode_media"); g != nil {
+			if it, ok := ParseMediaNode(g, section); ok {
+				it.NeedsDetail = false
+				return it, true
+			}
+		}
+	}
+	return MediaItem{}, false
 }
 
 func parsePolarisMediaDetail(doc map[string]any, section string) (MediaItem, bool) {

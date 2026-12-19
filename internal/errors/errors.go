@@ -91,6 +91,13 @@ func NewHTTP(status int, bodySnippet string) *ClassifiedError {
 func ClassifyHTTP(status int, body string) Category {
 	switch status {
 	case 404:
+		lower := strings.ToLower(body)
+		if containsAny(lower, "challenge", "checkpoint") {
+			return CatBlocked
+		}
+		if containsAny(lower, "login_required", "require_login", "not logged in", "html login page", "redirect to login") {
+			return CatAuthRequired
+		}
 		return CatNotFound
 	case 429:
 		return CatRateLimited

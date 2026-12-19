@@ -149,6 +149,10 @@ func run(args []string) int {
 	fs.Visit(func(fl *flag.Flag) {
 		setFlags[fl.Name] = true
 	})
+	cfg, _ := config.Load()
+	if !setFlags["mode"] && cfg.Mode != "" {
+		f.mode = cfg.Mode
+	}
 	if err := applyModePreset(&f, setFlags); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
@@ -170,7 +174,6 @@ func run(args []string) int {
 		return 2
 	}
 
-	cfg, _ := config.Load()
 	if f.output == "" {
 		if cfg.DefaultOutput != "" {
 			f.output = cfg.DefaultOutput

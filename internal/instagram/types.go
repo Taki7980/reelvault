@@ -54,6 +54,7 @@ type MediaItem struct {
 	TakenAt     time.Time      `json:"taken_at"`
 	IsVideo     bool           `json:"is_video"`
 	IsPinned    bool           `json:"is_pinned,omitempty"`
+	ProductType string         `json:"product_type,omitempty"`
 	LikeCount   int64          `json:"like_count,omitempty"`
 	CommentCnt  int64          `json:"comment_count,omitempty"`
 	ViewCount   int64          `json:"view_count,omitempty"`

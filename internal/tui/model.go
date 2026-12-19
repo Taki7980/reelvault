@@ -137,10 +137,11 @@ func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool)
 	if jar == nil {
 		jar = &cookies.Jar{SourceKind: cookies.SourceNone}
 	}
+	_, _, retries := config.ModePreset(cfg.Mode)
 	client := instagram.NewClient(instagram.ClientOptions{
 		Cookies:      jar,
 		DelaySeconds: cfg.DelaySeconds,
-		MaxRetries:   2,
+		MaxRetries:   retries,
 		RetryWait:    20 * time.Second,
 	})
 
@@ -614,31 +615,50 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.settingsCursor--
 			}
 		case "down", "j":
-			if m.settingsCursor < 4 {
+			if m.settingsCursor < 5 {
 				m.settingsCursor++
 			}
 		case "enter", " ":
 			switch m.settingsCursor {
 			case 0:
-				m.cfg.NoZip = !m.cfg.NoZip
+				switch config.NormalizeMode(m.cfg.Mode) {
+				case "safe":
+					m.cfg.Mode = "balanced"
+				case "balanced":
+					m.cfg.Mode = "fast"
+				default:
+					m.cfg.Mode = "safe"
+				}
+				w, d, r := config.ModePreset(m.cfg.Mode)
+				m.cfg.MaxWorkers = w
+				m.cfg.DelaySeconds = d
+				m.client = instagram.NewClient(instagram.ClientOptions{
+					Cookies:      m.jar,
+					DelaySeconds: m.cfg.DelaySeconds,
+					MaxRetries:   r,
+					RetryWait:    20 * time.Second,
+				})
 			case 1:
-				m.cfg.WriteManifest = !m.cfg.WriteManifest
+				m.cfg.NoZip = !m.cfg.NoZip
 			case 2:
-				m.cfg.DedupeReels = !m.cfg.DedupeReels
+				m.cfg.WriteManifest = !m.cfg.WriteManifest
 			case 3:
+				m.cfg.DedupeReels = !m.cfg.DedupeReels
+			case 4:
 				m.cfg.MaxWorkers++
 				if m.cfg.MaxWorkers > 8 {
 					m.cfg.MaxWorkers = 1
 				}
-			case 4:
+			case 5:
 				m.cfg.DelaySeconds += 0.5
 				if m.cfg.DelaySeconds > 5.0 {
 					m.cfg.DelaySeconds = 0.0
 				}
+				_, _, r := config.ModePreset(m.cfg.Mode)
 				m.client = instagram.NewClient(instagram.ClientOptions{
 					Cookies:      m.jar,
 					DelaySeconds: m.cfg.DelaySeconds,
-					MaxRetries:   2,
+					MaxRetries:   r,
 					RetryWait:    20 * time.Second,
 				})
 			}
@@ -731,6 +751,7 @@ func (m Model) startSync(destDir string) (tea.Model, tea.Cmd) {
 		secs = target.PublicDefaultSections
 	}
 
+	_, _, retries := config.ModePreset(m.cfg.Mode)
 	opts := instagram.SyncOptions{
 		OutputDir:       destDir,
 		Sections:        secs,
@@ -740,7 +761,7 @@ func (m Model) startSync(destDir string) (tea.Model, tea.Cmd) {
 		WriteManifest:   m.cfg.WriteManifest,
 		MaxWorkers:      m.cfg.MaxWorkers,
 		DelaySeconds:    m.cfg.DelaySeconds,
-		MaxRetries:      2,
+		MaxRetries:      retries,
 		RetryWait:       20 * time.Second,
 		FFmpegPath:      m.ffmpeg,
 		IsAuthenticated: m.jar.IsAuthenticated(),
@@ -1131,6 +1152,7 @@ func (m Model) viewSettings() string {
 	rows := []struct {
 		label, val string
 	}{
+		{"Speed Mode", m.theme.Value.Render(fmt.Sprintf("%s  (safe / balanced / fast)", config.NormalizeMode(m.cfg.Mode)))},
 		{"Create ZIP Archive", m.theme.RenderToggle(!m.cfg.NoZip, "On", "Off")},
 		{"Write Manifest JSON", m.theme.RenderToggle(m.cfg.WriteManifest, "On", "Off")},
 		{"Deduplicate Reels", m.theme.RenderToggle(m.cfg.DedupeReels, "On", "Off")},

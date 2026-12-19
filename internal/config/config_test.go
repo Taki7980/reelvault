@@ -16,6 +16,9 @@ func TestLoadFromMissingReturnsDefaults(t *testing.T) {
 	if cfg.DefaultOutput != "reelvault-archives" {
 		t.Fatalf("DefaultOutput = %q, want reelvault-archives", cfg.DefaultOutput)
 	}
+	if cfg.Mode != "balanced" {
+		t.Fatalf("Mode = %q, want balanced", cfg.Mode)
+	}
 	if cfg.MaxWorkers != 4 {
 		t.Fatalf("MaxWorkers = %d, want 4", cfg.MaxWorkers)
 	}
@@ -30,6 +33,7 @@ func TestSaveToAndLoadFromRoundTrip(t *testing.T) {
 		DefaultOutput: "D:\\Archives",
 		CookiesFile:   "D:\\cookies.txt",
 		RecentTargets: []string{"alice", "bob"},
+		Mode:          "fast",
 		MaxWorkers:    6,
 		DelaySeconds:  2.25,
 		NoZip:         true,
@@ -67,5 +71,22 @@ func TestAddRecentTarget(t *testing.T) {
 	}
 	if len(cfg.RecentTargets) != 12 {
 		t.Fatalf("len(RecentTargets) after duplicate = %d, want 12", len(cfg.RecentTargets))
+	}
+}
+
+func TestModePresetAndNormalize(t *testing.T) {
+	if got := NormalizeMode("SAFE"); got != "safe" {
+		t.Fatalf("NormalizeMode(SAFE) = %q, want safe", got)
+	}
+	if got := NormalizeMode("invalid"); got != "balanced" {
+		t.Fatalf("NormalizeMode(invalid) = %q, want balanced", got)
+	}
+	w, d, r := ModePreset("fast")
+	if w != 8 || d != 0.8 || r != 2 {
+		t.Fatalf("ModePreset(fast) = (%d, %v, %d), want (8, 0.8, 2)", w, d, r)
+	}
+	w, d, r = ModePreset("safe")
+	if w != 2 || d != 2.5 || r != 3 {
+		t.Fatalf("ModePreset(safe) = (%d, %v, %d), want (2, 2.5, 3)", w, d, r)
 	}
 }
