@@ -117,13 +117,22 @@ func CacheDir() (string, error) {
 	return filepath.Join(home, ".cache", appDirName), nil
 }
 
+// Path returns the full path to the default platform configuration file.
+func Path() (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, configFileName), nil
+}
+
 // Load reads the config from the default platform path, returning defaults if missing.
 func Load() (Config, error) {
-	dir, err := Dir()
+	p, err := Path()
 	if err != nil {
 		return Defaults(), err
 	}
-	return LoadFrom(filepath.Join(dir, configFileName))
+	return LoadFrom(p)
 }
 
 // LoadFrom reads a JSON Config from path, returning defaults if the file does not exist.

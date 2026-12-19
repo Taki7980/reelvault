@@ -24,15 +24,17 @@ import (
 
 // Options configures smart exact + perceptual image deduplication.
 type Options struct {
-	MaxDistance int  // Maximum pHash Hamming distance (default 6; 0 = exact visual match).
-	Apply       bool // When true, replace duplicate files with hardlinks to the kept copy (or remove if unlink fails).
-	RemoveOnly  bool // When true (and Apply is true), delete duplicates instead of hardlinking.
-	Workers     int
+	MaxDistance       int  // Maximum pHash Hamming distance (0 = exact SHA-256 only; default 2 when negative).
+	AllowSameCarousel bool // When false (default), never treat distinct slides in the same carousel folder as pHash duplicates.
+	Apply             bool // When true, replace duplicate files with hardlinks to the kept copy (or remove if RemoveOnly is true).
+	RemoveOnly        bool // When true (and Apply is true), delete duplicates instead of hardlinking.
+	Workers           int
 }
 
 // DuplicateGroup groups identical or visually near-duplicate images under a single kept file.
 type DuplicateGroup struct {
 	Reason     string   `json:"reason"` // "sha256" or "phash"
+	MaxDist    int      `json:"max_distance,omitempty"`
 	Keep       string   `json:"keep"`
 	KeepBytes  int64    `json:"keep_bytes"`
 	Duplicates []string `json:"duplicates"`
@@ -61,7 +63,7 @@ type hashedImage struct {
 // It runs a fast-path size + SHA-256 check before decoding pixels into DCT perceptual hashes.
 func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 	if opts.MaxDistance < 0 {
-		opts.MaxDistance = 6
+		opts.MaxDistance = 2
 	}
 	if opts.Workers <= 0 {
 		opts.Workers = runtime.NumCPU()
@@ -98,13 +100,33 @@ func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 		return rep, nil
 	}
 
-	// Stage 1: Compute SHA-256 and pHash concurrently in a bounded pool.
-	items := make([]hashedImage, 0, len(paths))
+	// Fast path when exact-only (MaxDistance == 0): only hash files whose byte size collides!
+	candidatePaths := paths
+	if opts.MaxDistance == 0 {
+		bySize := make(map[int64][]string, len(paths))
+		for _, p := range paths {
+			if fi, sErr := os.Stat(p); sErr == nil && fi.Size() > 0 {
+				bySize[fi.Size()] = append(bySize[fi.Size()], p)
+			}
+		}
+		candidatePaths = candidatePaths[:0]
+		for _, group := range bySize {
+			if len(group) >= 2 {
+				candidatePaths = append(candidatePaths, group...)
+			}
+		}
+		if len(candidatePaths) < 2 {
+			return rep, nil
+		}
+	}
+
+	// Stage 1: Compute SHA-256 (and pHash only when MaxDistance > 0) concurrently in a bounded pool.
+	items := make([]hashedImage, 0, len(candidatePaths))
 	var mu sync.Mutex
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(opts.Workers)
 
-	for _, p := range paths {
+	for _, p := range candidatePaths {
 		path := p
 		g.Go(func() error {
 			if gctx.Err() != nil {
@@ -118,7 +140,10 @@ func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 			if err != nil {
 				return nil
 			}
-			ph, _ := computePHash(path) // Non-fatal for formats stdlib doesn't decode (e.g. webp/heic).
+			var ph *goimagehash.ImageHash
+			if opts.MaxDistance > 0 {
+				ph, _ = computePHash(path) // Non-fatal for formats stdlib doesn't decode (e.g. webp/heic).
+			}
 			mu.Lock()
 			items = append(items, hashedImage{
 				path:   path,
@@ -182,6 +207,8 @@ func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 	}
 
 	// Stage 3: Perceptual hash (pHash) near-duplicates across remaining images.
+	// Never match distinct slides inside the same Instagram carousel folder (burst/series shots)
+	// unless opts.AllowSameCarousel is explicitly enabled.
 	if opts.MaxDistance > 0 {
 		for i := 0; i < len(items); i++ {
 			if used[i] || items[i].phash == nil {
@@ -190,8 +217,12 @@ func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 			keep := items[i]
 			var dupes []string
 			var saved int64
+			maxSeenDist := 0
 			for j := i + 1; j < len(items); j++ {
 				if used[j] || items[j].phash == nil {
+					continue
+				}
+				if !opts.AllowSameCarousel && sameCarouselDir(keep.path, items[j].path) {
 					continue
 				}
 				dist, err := keep.phash.Distance(items[j].phash)
@@ -205,11 +236,15 @@ func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 				used[j] = true
 				dupes = append(dupes, items[j].path)
 				saved += items[j].size
+				if dist > maxSeenDist {
+					maxSeenDist = dist
+				}
 			}
 			if len(dupes) > 0 {
 				used[i] = true
 				grp := DuplicateGroup{
 					Reason:     "phash",
+					MaxDist:    maxSeenDist,
 					Keep:       keep.path,
 					KeepBytes:  keep.size,
 					Duplicates: dupes,
@@ -287,6 +322,15 @@ func applyGroup(grp DuplicateGroup, removeOnly bool) int {
 		applied++
 	}
 	return applied
+}
+
+func sameCarouselDir(a, b string) bool {
+	da := filepath.ToSlash(filepath.Dir(a))
+	db := filepath.ToSlash(filepath.Dir(b))
+	if da != db {
+		return false
+	}
+	return strings.Contains(strings.ToLower(da), "/carousels/")
 }
 
 func sameFile(a, b string) bool {

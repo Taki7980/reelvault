@@ -182,12 +182,13 @@ func GenerateStatic(archiveDir string) (string, error) {
 		_ = tmp.Close()
 		return "", err
 	}
+	safeJSON := strings.ReplaceAll(string(payload), "</", `<\/`)
 	err = tmpl.Execute(tmp, struct {
 		Title string
 		JSON  template.JS
 	}{
 		Title: data.Title,
-		JSON:  template.JS(payload),
+		JSON:  template.JS(safeJSON),
 	})
 	if cerr := tmp.Close(); err == nil && cerr != nil {
 		err = cerr
@@ -369,6 +370,11 @@ const galleryHTML = `<!doctype html>
       <div class="meta" id="meta"></div>
     </div>
     <div class="controls">
+      <div id="typeFilter" style="display:flex;gap:4px">
+        <button class="tab active" data-type="all">All</button>
+        <button class="tab" data-type="photos">Photos</button>
+        <button class="tab" data-type="videos">Videos</button>
+      </div>
       <input id="q" type="search" placeholder="Search captions, dates, filenames…" autocomplete="off">
     </div>
   </div>
@@ -387,6 +393,7 @@ const galleryHTML = `<!doctype html>
       <div class="lb-nav">
         <button class="btn" id="prevBtn">← Prev</button>
         <button class="btn" id="nextBtn">Next →</button>
+        <a class="btn" id="dlBtn" download style="text-decoration:none;display:inline-flex;align-items:center">Save</a>
         <button class="btn" id="closeBtn">Esc</button>
       </div>
     </div>
@@ -395,6 +402,7 @@ const galleryHTML = `<!doctype html>
 <script>
 const DATA = {{.JSON}};
 let activeSec = 'all';
+let activeType = 'all';
 let query = '';
 let filtered = [];
 let idx = -1;
@@ -407,13 +415,16 @@ const tabs = document.getElementById('tabs');
   b.className = 'tab' + (s === 'all' ? ' active' : '');
   const cnt = s === 'all' ? DATA.items.length : DATA.items.filter(x => x.section === s).length;
   b.textContent = s + ' (' + cnt + ')';
-  b.onclick = () => { activeSec = s; document.querySelectorAll('.tab').forEach(t => t.classList.remove('active')); b.classList.add('active'); render(); };
+  b.onclick = () => { activeSec = s; tabs.querySelectorAll('.tab').forEach(t => t.classList.remove('active')); b.classList.add('active'); render(); };
   tabs.appendChild(b);
+});
+document.querySelectorAll('#typeFilter .tab').forEach(b => {
+  b.onclick = () => { activeType = b.dataset.type; document.querySelectorAll('#typeFilter .tab').forEach(t => t.classList.remove('active')); b.classList.add('active'); render(); };
 });
 document.getElementById('q').addEventListener('input', e => { query = e.target.value.trim().toLowerCase(); render(); });
 function encodePath(p){ return p.split('/').map(encodeURIComponent).join('/'); }
 function render(){
-  filtered = DATA.items.filter(x => (activeSec === 'all' || x.section === activeSec) && (!query || (x.caption||'').toLowerCase().includes(query) || x.name.toLowerCase().includes(query) || (x.taken_at||'').includes(query) || (x.shortcode||'').toLowerCase().includes(query)));
+  filtered = DATA.items.filter(x => (activeSec === 'all' || x.section === activeSec) && (activeType === 'all' || (activeType === 'videos' ? x.is_video : !x.is_video)) && (!query || (x.caption||'').toLowerCase().includes(query) || x.name.toLowerCase().includes(query) || (x.taken_at||'').includes(query) || (x.shortcode||'').toLowerCase().includes(query)));
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
   document.getElementById('empty').hidden = filtered.length > 0;
@@ -434,13 +445,20 @@ function render(){
 function openLB(i){
   if (i < 0 || i >= filtered.length) return;
   idx = i; const it = filtered[i];
-  const m = document.getElementById('lbMedia'); m.innerHTML = '';
+  const m = document.getElementById('lbMedia'); m.textContent = '';
+  const src = encodePath(it.path);
   if (it.is_video) {
-    const v = document.createElement('video'); v.src = encodePath(it.path); v.controls = true; v.autoplay = true; m.appendChild(v);
+    const v = document.createElement('video'); v.src = src; v.controls = true; v.autoplay = true; m.appendChild(v);
   } else {
-    const img = document.createElement('img'); img.src = encodePath(it.path); img.alt = it.name; m.appendChild(img);
+    const img = document.createElement('img'); img.src = src; img.alt = it.name; m.appendChild(img);
   }
-  document.getElementById('lbMeta').innerHTML = '<strong>'+it.section.toUpperCase()+'</strong><span>'+ (it.taken_at || 'Unknown date') + ' · ' + fmtBytes(it.size) + '</span><span>'+it.name+(it.shortcode?' · '+it.shortcode:'')+'</span>';
+  const meta = document.getElementById('lbMeta');
+  meta.textContent = '';
+  const s1 = document.createElement('strong'); s1.textContent = it.section.toUpperCase() + '  (' + (i+1) + ' / ' + filtered.length + ')';
+  const s2 = document.createElement('span'); s2.textContent = (it.taken_at || 'Unknown date') + ' · ' + fmtBytes(it.size);
+  const s3 = document.createElement('span'); s3.textContent = it.name + (it.shortcode ? ' · ' + it.shortcode : '');
+  meta.append(s1, s2, s3);
+  const dl = document.getElementById('dlBtn'); dl.href = src; dl.download = it.name;
   document.getElementById('lbCap').textContent = it.caption || 'No caption saved.';
   document.getElementById('lb').classList.add('open');
 }

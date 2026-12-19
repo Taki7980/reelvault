@@ -193,7 +193,10 @@ func run(args []string) int {
 	fs.Visit(func(fl *flag.Flag) {
 		setFlags[fl.Name] = true
 	})
-	cfg, _ := config.Load()
+	cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 	if !setFlags["mode"] && cfg.Mode != "" {
 		f.mode = cfg.Mode
 	}
@@ -690,7 +693,10 @@ func runLogin(args []string) int {
 		return 1
 	}
 	if !*noSave {
-		cfg, _ := config.Load()
+		cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 		cfg.CookiesFile = res.OutPath
 		_ = config.Save(cfg)
 	}
@@ -715,7 +721,10 @@ func runSearch(args []string) int {
 	}
 	root := *dir
 	if root == "" {
-		cfg, _ := config.Load()
+		cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 		if cfg.DefaultOutput != "" {
 			root = cfg.DefaultOutput
 		} else {
@@ -775,7 +784,10 @@ func runServe(args []string) int {
 	if fs.NArg() > 0 {
 		dir = fs.Arg(0)
 	} else {
-		cfg, _ := config.Load()
+		cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 		dir = cfg.DefaultOutput
 		if dir == "" {
 			dir = "reelvault-archives"
@@ -794,7 +806,8 @@ func runServe(args []string) int {
 func runDedupe(args []string) int {
 	fs := flag.NewFlagSet("dedupe", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	maxDist := fs.Int("max-distance", 6, "Maximum pHash Hamming distance for near-duplicates")
+	maxDist := fs.Int("max-distance", 2, "Maximum pHash Hamming distance for near-duplicates (0 = exact SHA-256 only)")
+	allowCarousel := fs.Bool("allow-same-carousel", false, "Allow pHash matching of slides inside the same carousel folder")
 	apply := fs.Bool("apply", false, "Replace duplicate files with hardlinks to the highest-quality copy")
 	removeOnly := fs.Bool("remove", false, "When combined with --apply, delete duplicate files instead of hardlinking")
 	jsonOut := fs.Bool("json", false, "Output JSON")
@@ -805,7 +818,10 @@ func runDedupe(args []string) int {
 	if fs.NArg() > 0 {
 		dir = fs.Arg(0)
 	} else {
-		cfg, _ := config.Load()
+		cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 		dir = cfg.DefaultOutput
 		if dir == "" {
 			dir = "reelvault-archives"
@@ -814,9 +830,10 @@ func runDedupe(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	rep, err := dedupe.Scan(ctx, dir, dedupe.Options{
-		MaxDistance: *maxDist,
-		Apply:       *apply,
-		RemoveOnly:  *removeOnly,
+		MaxDistance:       *maxDist,
+		AllowSameCarousel: *allowCarousel,
+		Apply:             *apply,
+		RemoveOnly:        *removeOnly,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "dedupe error: %v\n", err)
@@ -829,7 +846,11 @@ func runDedupe(args []string) int {
 	fmt.Printf("Scanned %d image(s) in %s: %d duplicate(s) across %d group(s) (%s reclaimable, %d applied)\n",
 		rep.ScannedFiles, rep.Root, rep.TotalDupes, len(rep.Groups), fsutil.FormatBytes(rep.SavedBytes), rep.Applied)
 	for _, g := range rep.Groups {
-		fmt.Printf("  [%s] keep %s (%s) -> %d dup(s)\n", g.Reason, filepath.Base(g.Keep), fsutil.FormatBytes(g.KeepBytes), len(g.Duplicates))
+		if g.Reason == "phash" {
+			fmt.Printf("  [phash d<=%d] keep %s (%s) -> %d dup(s)\n", g.MaxDist, filepath.Base(g.Keep), fsutil.FormatBytes(g.KeepBytes), len(g.Duplicates))
+		} else {
+			fmt.Printf("  [%s] keep %s (%s) -> %d dup(s)\n", g.Reason, filepath.Base(g.Keep), fsutil.FormatBytes(g.KeepBytes), len(g.Duplicates))
+		}
 	}
 	return 0
 }
@@ -839,7 +860,10 @@ func runWatch(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: reelvault watch add|remove|list [target]")
 		return 2
 	}
-	cfg, _ := config.Load()
+	cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 	action := strings.ToLower(args[0])
 	switch action {
 	case "list":
@@ -889,7 +913,10 @@ func runWatch(args []string) int {
 }
 
 func runSyncAll(args []string) int {
-	cfg, _ := config.Load()
+	cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 	if len(cfg.Watchlist) == 0 {
 		fmt.Fprintln(os.Stderr, "Watchlist is empty. Add targets with: reelvault watch add @username")
 		return 0
@@ -914,7 +941,10 @@ func runImport(args []string) int {
 	}
 	dest := *out
 	if dest == "" {
-		cfg, _ := config.Load()
+		cfg, cfgErr := config.Load()
+	if cfgErr != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
 		dest = cfg.DefaultOutput
 		if dest == "" {
 			dest = "reelvault-archives"

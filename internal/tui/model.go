@@ -159,9 +159,10 @@ type Model struct {
 	popupIsErr      bool
 	autoRedirectSeq int
 
-	auditReports []layout.AuditReport
-	doctorChecks []doctor.Check
-	manageRoot   string
+	auditReports   []layout.AuditReport
+	doctorChecks   []doctor.Check
+	manageRoot     string
+	saveConfigFunc func(config.Config) error
 }
 
 func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool) Model {
@@ -202,6 +203,8 @@ func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool)
 	dest := cfg.DefaultOutput
 	if dest == "" {
 		dest = "reelvault-archives"
+	} else if filepath.IsAbs(dest) {
+		dest = filepath.Clean(dest)
 	}
 
 	return Model{
@@ -224,6 +227,7 @@ func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool)
 		spin:           sp,
 		overallBar:     ob,
 		fileBar:        fb,
+		saveConfigFunc: config.Save,
 	}
 }
 
@@ -290,7 +294,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.preview = msg.summary
 		m.cfg.AddRecentTarget(msg.target.Raw)
-		_ = config.Save(m.cfg)
+		_ = m.saveConfig()
 		m.scr = screenPreview
 		return m, nil
 
@@ -434,8 +438,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.cookieStatus, m.cookieErr = "", ""
 			return m, nil
 		case "5":
+			m.toastMsg, m.toastErr = "", ""
 			m.browserPurpose = "default_output"
-			m.browser = NewBrowserModel(BrowserSelectFolder, "Choose Default Archive Drive / Folder", m.destDir)
+			m.browser = m.openFolderBrowser("Choose Default Archive Drive / Folder", m.destDir)
 			m.scr = screenDriveBrowser
 			return m, nil
 		case "6":
@@ -443,6 +448,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.scr = screenDoctor
 			return m, nil
 		case "7":
+			m.toastMsg, m.toastErr = "", ""
 			m.scr = screenSettings
 			return m, nil
 		case "enter":
@@ -458,13 +464,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.scr = screenCookies
 				m.cookieStatus, m.cookieErr = "", ""
 			case 4:
+				m.toastMsg, m.toastErr = "", ""
 				m.browserPurpose = "default_output"
-				m.browser = NewBrowserModel(BrowserSelectFolder, "Choose Default Archive Drive / Folder", m.destDir)
+				m.browser = m.openFolderBrowser("Choose Default Archive Drive / Folder", m.destDir)
 				m.scr = screenDriveBrowser
 			case 5:
 				m.doctorChecks = m.runDoctorChecks()
 				m.scr = screenDoctor
 			case 6:
+				m.toastMsg, m.toastErr = "", ""
 				m.scr = screenSettings
 			}
 		}
@@ -533,7 +541,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "enter":
 			m.browserPurpose = "sync"
-			m.browser = NewBrowserModel(BrowserSelectFolder, "Choose Drive & Folder to Save Archive", m.destDir)
+			m.browser = m.openFolderBrowser("Choose Drive & Folder to Save Archive", m.destDir)
 			m.scr = screenDriveBrowser
 			return m, nil
 		}
@@ -580,24 +588,38 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.browser.Done {
-			chosen := m.browser.Selected
+			chosen := normalizeAbsPath(m.browser.Selected)
 			switch m.browserPurpose {
 			case "default_output":
+				prev := m.cfg.DefaultOutput
 				m.destDir = chosen
 				m.manageRoot = chosen
 				m.cfg.DefaultOutput = chosen
-				_ = config.Save(m.cfg)
-				m.toastMsg = "Default save folder set to: " + chosen
+				if err := m.saveConfig(); err != nil {
+					m.cfg.DefaultOutput = prev
+					m.toastMsg = ""
+					m.toastErr = "Folder selected for this session, but could not save config: " + err.Error()
+				} else {
+					m.toastErr = ""
+					m.toastMsg = "Saved default destination: " + chosen
+				}
 				m.scr = screenMenu
 				return m, nil
 			case "manage_root":
 				m.manageRoot = chosen
+				m.toastErr = ""
+				m.toastMsg = "Library root set to: " + chosen
 				m.scr = screenArchives
 				return m, nil
 			case "sync":
 				m.destDir = chosen
+				m.manageRoot = chosen
 				m.cfg.DefaultOutput = chosen
-				_ = config.Save(m.cfg)
+				if err := m.saveConfig(); err != nil {
+					m.toastErr = "Syncing to folder, but could not persist default destination: " + err.Error()
+				} else {
+					m.toastErr = ""
+				}
 				return m.startSync(chosen)
 			}
 		}
@@ -637,7 +659,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.cookiesCursor++
 			}
 		case "1":
-			m.browser = NewBrowserModel(BrowserSelectCookieFile, "Select Netscape cookies.txt File", m.destDir)
+			m.browser = m.openCookieBrowser()
 			m.scr = screenCookieBrowser
 			return m, nil
 		case "2":
@@ -649,10 +671,14 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.jar = &cookies.Jar{SourceKind: cookies.SourceNone}
 			m.client.SetCookies(m.jar)
 			m.cfg.CookiesFile = ""
-			_ = config.Save(m.cfg)
+			if err := m.saveConfig(); err != nil {
+				m.cookieErr = "Cleared in memory, but failed to update config: " + err.Error()
+				m.cookieStatus = ""
+			} else {
+				m.cookieStatus = "Switched to Public Mode (cookies cleared from memory)."
+				m.cookieErr = ""
+			}
 			m.selectedSec = defaultSelectedSections(false)
-			m.cookieStatus = "Switched to Public Mode (cookies cleared from memory)."
-			m.cookieErr = ""
 			return m, nil
 		case "5":
 			m.toggleRememberCookie()
@@ -660,7 +686,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			switch m.cookiesCursor {
 			case 0:
-				m.browser = NewBrowserModel(BrowserSelectCookieFile, "Select Netscape cookies.txt File", m.destDir)
+				m.browser = m.openCookieBrowser()
 				m.scr = screenCookieBrowser
 			case 1:
 				m.importFirefox()
@@ -670,10 +696,14 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.jar = &cookies.Jar{SourceKind: cookies.SourceNone}
 				m.client.SetCookies(m.jar)
 				m.cfg.CookiesFile = ""
-				_ = config.Save(m.cfg)
+				if err := m.saveConfig(); err != nil {
+					m.cookieErr = "Cleared in memory, but failed to update config: " + err.Error()
+					m.cookieStatus = ""
+				} else {
+					m.cookieStatus = "Switched to Public Mode."
+					m.cookieErr = ""
+				}
 				m.selectedSec = defaultSelectedSections(false)
-				m.cookieStatus = "Switched to Public Mode."
-				m.cookieErr = ""
 			case 4:
 				m.toggleRememberCookie()
 			}
@@ -728,6 +758,20 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if m.archiveCursor < 5 {
 				m.archiveCursor++
 			}
+		case "1":
+			return m, m.runAuditCmd(false)
+		case "2":
+			return m, m.runAuditCmd(true)
+		case "3":
+			return m, m.runOrganizeCmd()
+		case "4":
+			return m, m.runDedupeCmd(false)
+		case "5":
+			return m, m.runGalleryCmd()
+		case "6":
+			m.browserPurpose = "manage_root"
+			m.browser = m.openFolderBrowser("Select Archives Root Folder", m.manageRoot)
+			m.scr = screenDriveBrowser
 		case "enter":
 			switch m.archiveCursor {
 			case 0:
@@ -742,7 +786,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, m.runGalleryCmd()
 			case 5:
 				m.browserPurpose = "manage_root"
-				m.browser = NewBrowserModel(BrowserSelectFolder, "Select Archives Root Folder", m.manageRoot)
+				m.browser = m.openFolderBrowser("Select Archives Root Folder", m.manageRoot)
 				m.scr = screenDriveBrowser
 			}
 		}
@@ -759,7 +803,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case screenSettings:
 		switch key {
 		case "esc", "q":
-			_ = config.Save(m.cfg)
+			if err := m.saveConfig(); err != nil {
+				m.toastErr = "Could not save preferences: " + err.Error()
+			}
 			m.scr = screenMenu
 			return m, nil
 		case "up", "k":
@@ -816,11 +862,44 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				}
 				m.rebuildClient()
 			}
-			_ = config.Save(m.cfg)
+			if err := m.saveConfig(); err != nil {
+				m.toastMsg = ""
+				m.toastErr = "Could not save preferences: " + err.Error()
+			} else {
+				m.toastErr = ""
+				m.toastMsg = "Saved"
+			}
 		}
 		return m, nil
 	}
 	return m, nil
+}
+
+func (m *Model) saveConfig() error {
+	fn := m.saveConfigFunc
+	if fn == nil {
+		fn = config.Save
+	}
+	return fn(m.cfg)
+}
+
+func (m Model) openFolderBrowser(title, initialDir string) BrowserModel {
+	bm := NewBrowserModel(BrowserSelectFolder, title, initialDir)
+	if m.cfg.DefaultOutput != "" {
+		bm.SavedDefault = normalizeAbsPath(m.cfg.DefaultOutput)
+	}
+	return bm
+}
+
+func (m Model) openCookieBrowser() BrowserModel {
+	start := m.destDir
+	if m.cfg.CookiesFile != "" {
+		dir := filepath.Dir(m.cfg.CookiesFile)
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			start = dir
+		}
+	}
+	return NewBrowserModel(BrowserSelectCookieFile, "Select Netscape cookies.txt File", start)
 }
 
 func (m *Model) rebuildClient() {
@@ -925,7 +1004,9 @@ func (m *Model) applyJar(jar *cookies.Jar, path string) {
 		m.cookieErr = ""
 		if m.rememberCookie && path != "" {
 			m.cfg.CookiesFile = path
-			_ = config.Save(m.cfg)
+			if err := m.saveConfig(); err != nil {
+				m.cookieErr = "Loaded cookies, but could not persist path: " + err.Error()
+			}
 		}
 	} else {
 		m.cookieStatus = ""
@@ -950,7 +1031,9 @@ func (m *Model) toggleRememberCookie() {
 	} else if m.jar != nil && m.jar.SourceKind == cookies.SourceFile && m.jar.Source != "" {
 		m.cfg.CookiesFile = m.jar.Source
 	}
-	_ = config.Save(m.cfg)
+	if err := m.saveConfig(); err != nil {
+		m.cookieErr = "Could not save cookie preference: " + err.Error()
+	}
 }
 
 func (m *Model) beginLookupCmd(t target.Target, full bool) tea.Cmd {
@@ -1127,7 +1210,7 @@ func (m Model) runDedupeCmd(apply bool) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		rep, err := dedupe.Scan(ctx, root, dedupe.Options{MaxDistance: 6, Apply: apply})
+		rep, err := dedupe.Scan(ctx, root, dedupe.Options{MaxDistance: 2, Apply: apply})
 		return dedupeDoneMsg{report: rep, err: err}
 	}
 }
@@ -1246,7 +1329,11 @@ func (m Model) View() tea.View {
 func (m Model) viewMenu() string {
 	var b strings.Builder
 	b.WriteString(m.theme.RenderBreadcrumb("Vault") + "\n")
-	b.WriteString(m.theme.Muted.Render("Destination  ") + m.theme.Value.Render(m.destDir) + "\n\n")
+	destLabel := m.destDir
+	if m.cfg.DefaultOutput != "" && isSamePath(m.destDir, m.cfg.DefaultOutput) && filepath.IsAbs(m.cfg.DefaultOutput) {
+		destLabel += "  " + m.theme.StatusOK.Render("● saved")
+	}
+	b.WriteString(m.theme.Muted.Render("Destination  ") + m.theme.Value.Render(destLabel) + "\n\n")
 
 	items := []struct {
 		key, title, desc string
@@ -1464,10 +1551,12 @@ func (m Model) viewArchives() string {
 		"Change Library Root Folder",
 	}
 	for i, o := range opts {
+		keyBadge := m.theme.MenuKey.Render(fmt.Sprintf("%d", i+1))
+		row := keyBadge + "   " + o
 		if i == m.archiveCursor {
-			b.WriteString(m.theme.MenuSelected.Render("▎ "+o) + "\n")
+			b.WriteString(m.theme.MenuSelected.Render("▎ "+row) + "\n")
 		} else {
-			b.WriteString(m.theme.MenuItem.Render("  "+o) + "\n")
+			b.WriteString(m.theme.MenuItem.Render("  "+row) + "\n")
 		}
 	}
 	if m.toastMsg != "" {
@@ -1540,6 +1629,12 @@ func (m Model) viewSettings() string {
 		} else {
 			b.WriteString(m.theme.MenuItem.Render("  "+line) + "\n")
 		}
+	}
+	if m.toastMsg != "" {
+		b.WriteString("\n" + m.theme.StatusOK.Render("● "+m.toastMsg))
+	}
+	if m.toastErr != "" {
+		b.WriteString("\n" + m.theme.StatusErr.Render("● "+m.toastErr))
 	}
 	b.WriteString("\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter / Space", "change", "Esc", "save & back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())

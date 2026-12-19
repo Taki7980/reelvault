@@ -344,9 +344,15 @@ func (c *Client) PostAuthGraphQL(ctx context.Context, friendlyName, referer stri
 	return out, err
 }
 
+func (c *Client) hasAuthQuery(name string) bool {
+	c.rateMu.Lock()
+	defer c.rateMu.Unlock()
+	return c.authDocIDs[name] != "" && c.authLSD != ""
+}
+
 // FetchAuthPolarisPostsPage fetches one authenticated page of profile posts via dynamic GraphQL.
 func (c *Client) FetchAuthPolarisPostsPage(ctx context.Context, username, cursor string) (map[string]any, error) {
-	if c.authDocIDs[authQueryPosts] == "" || c.authLSD == "" {
+	if !c.hasAuthQuery(authQueryPosts) {
 		if _, err := c.ensureAuthSession(ctx, username); err != nil {
 			return nil, err
 		}
@@ -371,7 +377,7 @@ func (c *Client) FetchAuthPolarisPostsPage(ctx context.Context, username, cursor
 
 // FetchAuthPolarisReelsPage fetches one authenticated page of profile Reels via dynamic GraphQL.
 func (c *Client) FetchAuthPolarisReelsPage(ctx context.Context, userID int64, username, cursor string) (map[string]any, error) {
-	if c.authDocIDs[authQueryReels] == "" || c.authLSD == "" {
+	if !c.hasAuthQuery(authQueryReels) {
 		if _, err := c.ensureAuthSession(ctx, username); err != nil {
 			return nil, err
 		}
@@ -392,7 +398,7 @@ func (c *Client) FetchAuthPolarisReelsPage(ctx context.Context, userID int64, us
 
 // FetchAuthStoriesGraphQL fetches active 24h stories via authenticated Polaris GraphQL when REST returns 404/500.
 func (c *Client) FetchAuthStoriesGraphQL(ctx context.Context, userID int64, username string) (map[string]any, error) {
-	if c.authDocIDs[authQueryStories] == "" || c.authLSD == "" {
+	if !c.hasAuthQuery(authQueryStories) {
 		if _, err := c.ensureAuthSession(ctx, username); err != nil {
 			return nil, err
 		}

@@ -52,3 +52,29 @@ func TestScanAndGenerateStatic(t *testing.T) {
 		t.Fatalf("gallery.html missing expected embedded metadata")
 	}
 }
+
+func TestGenerateStaticEscapesScriptTagAndNoInnerHTMLMeta(t *testing.T) {
+	dir := t.TempDir()
+	postsDir := filepath.Join(dir, "01_posts", "photos")
+	metaDir := filepath.Join(dir, "01_posts", "metadata")
+	_ = os.MkdirAll(postsDir, 0o755)
+	_ = os.MkdirAll(metaDir, 0o755)
+	_ = os.WriteFile(filepath.Join(postsDir, "2026-01-02_777.jpg"), []byte("img"), 0o644)
+	_ = os.WriteFile(filepath.Join(metaDir, "2026-01-02_777.json"), []byte(`{"code":"XSS1","caption":{"text":"</script><img src=x onerror=alert(1)>"}}`), 0o644)
+
+	htmlPath, err := GenerateStatic(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(htmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	if strings.Contains(content, `"</script>`) {
+		t.Fatal("unescaped </script> leaked into gallery.html JSON payload")
+	}
+	if strings.Contains(content, "lbMeta').innerHTML") {
+		t.Fatal("lbMeta should use safe textContent DOM nodes, not innerHTML")
+	}
+}

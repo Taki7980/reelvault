@@ -1,6 +1,9 @@
 package tui
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -76,10 +79,138 @@ func TestBrowserSubfolderNavigationAndCreation(t *testing.T) {
 		t.Fatalf("expected created & entered MyVault, got stage=%v cur=%s err=%s", b.Stage, b.Current, b.ErrMsg)
 	}
 
-	// Press 's' to select current folder
-	_ = b.Update(keyMsg('s'))
-	if !b.Done || b.Selected != b.Current {
-		t.Fatalf("expected browser Done with selected=%s, got done=%v sel=%s", b.Current, b.Done, b.Selected)
+	// Pressing Enter on row 0 ("✓ Save here") confirms the newly created folder directly.
+	_ = b.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !b.Done || !isSamePath(b.Selected, b.Current) {
+		t.Fatalf("expected browser Done via Enter on Save here row, got done=%v sel=%s cur=%s err=%s", b.Done, b.Selected, b.Current, b.ErrMsg)
+	}
+}
+
+func TestBrowserPastePathValidationAndCookieCheck(t *testing.T) {
+	dir := t.TempDir()
+	b := NewBrowserModel(BrowserSelectFolder, "Save Location", dir)
+	_ = b.Update(keyMsg('p'))
+	if b.Stage != stagePastePath {
+		t.Fatalf("expected stagePastePath, got %v", b.Stage)
+	}
+
+	// Empty path keeps stage in stagePastePath with error (does not silently close or blur).
+	b.input.SetValue("   ")
+	_ = b.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if b.Stage != stagePastePath || b.ErrMsg == "" || b.Done {
+		t.Fatalf("expected inline error on empty path, got stage=%v err=%q done=%v", b.Stage, b.ErrMsg, b.Done)
+	}
+
+	// Quoted valid folder path strips quotes and confirms.
+	targetDir := filepath.Join(dir, "QuotedDest")
+	b.input.SetValue(`"` + targetDir + `"`)
+	_ = b.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !b.Done || !isSamePath(b.Selected, targetDir) {
+		t.Fatalf("expected Done with %s, got done=%v sel=%s err=%s", targetDir, b.Done, b.Selected, b.ErrMsg)
+	}
+
+	// Cookie mode rejects missing file and accepts existing file.
+	cb := NewBrowserModel(BrowserSelectCookieFile, "Pick Cookies", dir)
+	_ = cb.Update(keyMsg('p'))
+	cb.input.SetValue(filepath.Join(dir, "missing.txt"))
+	_ = cb.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if cb.Done || cb.ErrMsg == "" {
+		t.Fatalf("expected missing cookie error, got done=%v err=%q", cb.Done, cb.ErrMsg)
+	}
+	cookieFile := filepath.Join(dir, "cookies.txt")
+	if err := os.WriteFile(cookieFile, []byte("# Netscape HTTP Cookie File\n"), 0o600); err != nil {
+		t.Fatalf("write cookie temp: %v", err)
+	}
+	cb.input.SetValue(`"` + cookieFile + `"`)
+	_ = cb.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if !cb.Done || !isSamePath(cb.Selected, cookieFile) {
+		t.Fatalf("expected cookie Done with %s, got done=%v sel=%s err=%s", cookieFile, cb.Done, cb.Selected, cb.ErrMsg)
+	}
+}
+
+func TestBrowserUpDirRestoresCursorAndDrivesView(t *testing.T) {
+	parent := t.TempDir()
+	for _, name := range []string{"Alpha", "Beta", "Gamma"} {
+		if err := os.Mkdir(filepath.Join(parent, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b := NewBrowserModel(BrowserSelectFolder, "Pick", filepath.Join(parent, "Beta"))
+	b.UpDir()
+	if !isSamePath(b.Current, parent) {
+		t.Fatalf("expected parent %s, got %s", parent, b.Current)
+	}
+	// Row 0 is "✓ Save here", Row 1 is Alpha, Row 2 is Beta.
+	if b.Cursor != 2 {
+		t.Fatalf("expected cursor restored onto Beta (2), got %d", b.Cursor)
+	}
+
+	b.RefreshDrives()
+	_ = b.Update(keyMsg('n'))
+	if b.ErrMsg == "" {
+		t.Fatal("expected friendly hint when pressing n on drives stage")
+	}
+	view := b.View(NewTheme(true), 92)
+	if !strings.Contains(view, "Choose a drive") {
+		t.Fatalf("unexpected drives view:\n%s", view)
+	}
+}
+
+func TestDestinationPersistenceRoundTripAndSaveError(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	chosen := filepath.Join(t.TempDir(), "VaultDest")
+
+	m := NewModel("1.1.1", config.Defaults(), &cookies.Jar{SourceKind: cookies.SourceNone}, true)
+	m.saveConfigFunc = func(c config.Config) error {
+		return config.SaveTo(cfgPath, c)
+	}
+
+	// Select destination via drive browser flow.
+	m.scr = screenDriveBrowser
+	m.browserPurpose = "default_output"
+	m.browser = m.openFolderBrowser("Default Folder", t.TempDir())
+	m.browser.Done = true
+	m.browser.Selected = chosen
+
+	next, _ := m.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	m = next.(Model)
+	if m.scr != screenMenu || !isSamePath(m.destDir, chosen) || !isSamePath(m.cfg.DefaultOutput, chosen) {
+		t.Fatalf("expected saved destination %s on menu, got scr=%v dest=%s cfg=%s", chosen, m.scr, m.destDir, m.cfg.DefaultOutput)
+	}
+	if !strings.Contains(m.toastMsg, "Saved default destination") || m.toastErr != "" {
+		t.Fatalf("unexpected toasts: msg=%q err=%q", m.toastMsg, m.toastErr)
+	}
+
+	loaded, err := config.LoadFrom(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadFrom error: %v", err)
+	}
+	if !isSamePath(loaded.DefaultOutput, chosen) {
+		t.Fatalf("persisted DefaultOutput = %q, want %q", loaded.DefaultOutput, chosen)
+	}
+
+	// Reopening Model starts at the persisted folder and shows ● saved badge.
+	m2 := NewModel("1.1.1", loaded, &cookies.Jar{SourceKind: cookies.SourceNone}, true)
+	if !strings.Contains(m2.View().Content, "saved") {
+		t.Fatalf("expected saved badge on menu view:\n%s", m2.View().Content)
+	}
+
+	// When save fails, UI surfaces error and does NOT mark DefaultOutput as saved.
+	prevDefault := m2.cfg.DefaultOutput
+	m2.saveConfigFunc = func(config.Config) error { return errors.New("disk full") }
+	m2.scr = screenDriveBrowser
+	m2.browserPurpose = "default_output"
+	other := filepath.Join(t.TempDir(), "Other")
+	m2.browser = m2.openFolderBrowser("Default Folder", t.TempDir())
+	m2.browser.Done = true
+	m2.browser.Selected = other
+	next, _ = m2.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	m2 = next.(Model)
+	if !strings.Contains(m2.toastErr, "disk full") || m2.toastMsg != "" {
+		t.Fatalf("expected disk full error toast, got msg=%q err=%q", m2.toastMsg, m2.toastErr)
+	}
+	if !isSamePath(m2.cfg.DefaultOutput, prevDefault) {
+		t.Fatalf("expected cfg.DefaultOutput rolled back to %s on save failure, got %s", prevDefault, m2.cfg.DefaultOutput)
 	}
 }
 

@@ -91,3 +91,34 @@ func TestHardlinkOrCopy(t *testing.T) {
 		t.Fatalf("unexpected dst content: %q err=%v", string(got), err)
 	}
 }
+
+func TestScanDoesNotGroupDistinctSameCarouselSlides(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "01_posts", "carousels", "2025-10-10_12345")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s1 := filepath.Join(dir, "01.jpg")
+	s2 := filepath.Join(dir, "02.jpg")
+	writeTestJPEG(t, s1, 160, 160, 95)
+	writeTestJPEG(t, s2, 160, 160, 55) // visually near-identical, different bytes
+
+	rep, err := Scan(context.Background(), dir, Options{MaxDistance: 6, Apply: false})
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if rep.TotalDupes != 0 {
+		t.Fatalf("expected 0 pHash duplicates inside same carousel folder, got %+v", rep)
+	}
+
+	// Exact SHA-256 duplicate inside the same carousel MUST still be detected.
+	s3 := filepath.Join(dir, "03.jpg")
+	b, _ := os.ReadFile(s1)
+	_ = os.WriteFile(s3, b, 0o644)
+	repExact, err := Scan(context.Background(), dir, Options{MaxDistance: 0, Apply: false})
+	if err != nil {
+		t.Fatalf("Exact scan failed: %v", err)
+	}
+	if repExact.TotalDupes != 1 || repExact.Groups[0].Reason != "sha256" {
+		t.Fatalf("expected 1 exact sha256 dup inside carousel, got %+v", repExact)
+	}
+}
