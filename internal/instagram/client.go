@@ -46,13 +46,15 @@ var fileWriterPool = sync.Pool{
 
 // ClientOptions configures an Instagram HTTP/2 Client.
 type ClientOptions struct {
-	BaseURL      string
-	UserAgent    string
-	Cookies      *cookies.Jar
-	DelaySeconds float64
-	MaxRetries   int
-	RetryWait    time.Duration
-	HTTPClient   *http.Client
+	BaseURL           string
+	UserAgent         string
+	Cookies           *cookies.Jar
+	DelaySeconds      float64
+	MaxRetries        int
+	RetryWait         time.Duration
+	ProxyURL          string
+	UseTLSFingerprint bool
+	HTTPClient        *http.Client
 }
 
 // Client performs pure-Go HTTP/2 requests to Instagram web/REST endpoints and CDN media URLs.
@@ -79,6 +81,11 @@ type Client struct {
 	postsDocID      string
 	reelsDocID      string
 	postDetailDocID string
+
+	// Dynamic logged-in Polaris GraphQL tokens discovered from HTML/JS bundles (cached 12h).
+	authLSD    string
+	authFBDTSG string
+	authDocIDs map[string]string
 }
 
 // NewClient constructs a Client with tuned HTTP/2 pooling and no short body timeout
@@ -94,31 +101,29 @@ func NewClient(opts ClientOptions) *Client {
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		tr := &http.Transport{
-			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          64,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       90 * time.Second,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 30 * time.Second,
-			ExpectContinueTimeout: 1 * time.Second,
+		checkRedir := func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return rverrors.New(rverrors.CatBlocked, "too many redirects", nil)
+			}
+			p := strings.ToLower(req.URL.Path)
+			if strings.Contains(p, "/accounts/login") {
+				return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected to login — attach valid cookies.txt to continue", nil)
+			}
+			if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {
+				return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge — complete it in your browser (no bypass attempted)", nil)
+			}
+			return nil
 		}
-		hc = &http.Client{
-			Transport: tr,
-			// Intercept redirects so we detect /accounts/login/ and /challenge/ walls cleanly.
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return rverrors.New(rverrors.CatBlocked, "too many redirects", nil)
-				}
-				p := strings.ToLower(req.URL.Path)
-				if strings.Contains(p, "/accounts/login") {
-					return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected to login — attach valid cookies.txt to continue", nil)
-				}
-				if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {
-					return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge — complete it in your browser (no bypass attempted)", nil)
-				}
-				return nil
-			},
+		if opts.UseTLSFingerprint && strings.HasPrefix(strings.ToLower(base), "https://") {
+			if tc, err := NewChromeHTTPClient(opts.ProxyURL, checkRedir); err == nil {
+				hc = tc
+			}
+		}
+		if hc == nil {
+			hc = &http.Client{
+				Transport:     standardProxyTransport(opts.ProxyURL),
+				CheckRedirect: checkRedir,
+			}
 		}
 	}
 	retryWait := opts.RetryWait
@@ -521,6 +526,22 @@ func (c *Client) DownloadFile(
 		if err != nil {
 			return rverrors.New(rverrors.CatValidation, "invalid media URL", err)
 		}
+		// Guard against silent mid-stream stalls without cutting off fast large downloads.
+		const stallTimeout = 45 * time.Second
+		readCtx, cancelRead := context.WithCancel(ctx)
+		req = req.WithContext(readCtx)
+		var stalled sync.Once
+		isStalled := false
+		stallTimer := time.AfterFunc(stallTimeout, func() {
+			stalled.Do(func() {
+				isStalled = true
+				cancelRead()
+			})
+		})
+		defer func() {
+			stallTimer.Stop()
+			cancelRead()
+		}()
 		c.applyHeaders(req, false)
 		if offset > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
@@ -531,9 +552,13 @@ func (c *Client) DownloadFile(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if isStalled {
+				return rverrors.New(rverrors.CatTransient, "media request stalled for 45s — retrying", err)
+			}
 			return rverrors.New(rverrors.CatTransient, "media download network error", err)
 		}
 		defer resp.Body.Close()
+		stallTimer.Reset(stallTimeout)
 
 		// Handle already-complete partial file (416 Range Not Satisfiable) by restarting cleanly.
 		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
@@ -587,6 +612,7 @@ func (c *Client) DownloadFile(
 			}
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
+				stallTimer.Reset(stallTimeout)
 				if _, wErr := bw.Write(buf[:n]); wErr != nil {
 					releaseWriter()
 					_ = f.Close()
@@ -617,6 +643,9 @@ func (c *Client) DownloadFile(
 				_ = f.Close()
 				if ctx.Err() != nil {
 					return ctx.Err()
+				}
+				if isStalled {
+					return rverrors.New(rverrors.CatTransient, "media stream stalled for 45s — resuming from saved bytes", readErr)
 				}
 				return rverrors.New(rverrors.CatTransient, "interrupted media stream", readErr)
 			}

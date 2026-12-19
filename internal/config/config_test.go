@@ -30,16 +30,24 @@ func TestLoadFromMissingReturnsDefaults(t *testing.T) {
 func TestSaveToAndLoadFromRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "config.json")
 	want := Config{
-		DefaultOutput: "D:\\Archives",
-		CookiesFile:   "D:\\cookies.txt",
-		RecentTargets: []string{"alice", "bob"},
-		Mode:          "fast",
-		MaxWorkers:    6,
-		DelaySeconds:  2.25,
-		NoZip:         true,
-		WriteManifest: true,
-		DedupeReels:   true,
-		NoColor:       true,
+		DefaultOutput:    "D:\\Archives",
+		CookiesFile:      "D:\\cookies.txt",
+		RecentTargets:    []string{"alice", "bob"},
+		Watchlist:        []string{"heymemo_"},
+		Mode:             "fast",
+		MaxWorkers:       6,
+		DelaySeconds:     2.25,
+		ProxyURL:         "http://127.0.0.1:8080",
+		TLSFingerprint:   true,
+		ExtractAudio:     true,
+		EmbedMetadata:    true,
+		Transcribe:       false,
+		HardlinkDedupe:   true,
+		UseYTDLPFallback: true,
+		NoZip:            true,
+		WriteManifest:    true,
+		DedupeReels:      true,
+		NoColor:          true,
 	}
 	if err := SaveTo(p, want); err != nil {
 		t.Fatalf("SaveTo error: %v", err)
@@ -88,5 +96,24 @@ func TestModePresetAndNormalize(t *testing.T) {
 	w, d, r = ModePreset("safe")
 	if w != 2 || d != 2.5 || r != 3 {
 		t.Fatalf("ModePreset(safe) = (%d, %v, %d), want (2, 2.5, 3)", w, d, r)
+	}
+}
+
+func TestWatchlistAddRemove(t *testing.T) {
+	var cfg Config
+	cfg.AddWatchTarget("@heymemo_")
+	cfg.AddWatchTarget("HEYMEMO_") // duplicate ignored
+	cfg.AddWatchTarget("@alice")
+	if len(cfg.Watchlist) != 2 {
+		t.Fatalf("len(Watchlist) = %d, want 2", len(cfg.Watchlist))
+	}
+	if !cfg.RemoveWatchTarget("heymemo_") {
+		t.Fatal("expected RemoveWatchTarget(heymemo_) to return true")
+	}
+	if cfg.RemoveWatchTarget("missing") {
+		t.Fatal("expected RemoveWatchTarget(missing) to return false")
+	}
+	if len(cfg.Watchlist) != 1 || cfg.Watchlist[0] != "@alice" {
+		t.Fatalf("unexpected Watchlist: %+v", cfg.Watchlist)
 	}
 }

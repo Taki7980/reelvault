@@ -44,7 +44,7 @@ func ParseProfileFromWebInfo(doc map[string]any) (*ProfileInfo, []MediaItem, str
 		MediaCount:     firstNonZero(asInt64(nestedVal(user, "edge_owner_to_timeline_media", "count")), asInt64(user["media_count"]), asInt64(user["all_media_count"])),
 		ClipsCount:     firstNonZero(asInt64(user["total_clips_count"]), asInt64(user["clips_count"])),
 		HasClips:       asBool(user["has_clips"]) || asBool(user["has_any_clips"]),
-		ProfilePicURL:  stripSEParam(firstNonEmpty(asString(user["profile_pic_url_hd"]), asString(user["profile_pic_url"]))),
+		ProfilePicURL:  bestProfilePicURL(user),
 		Raw:            user,
 	}
 	if fs := nestedMap(user, "friendship_status"); fs != nil && asBool(fs["following"]) {
@@ -184,12 +184,18 @@ func ParseHighlightsTray(doc map[string]any) []HighlightTray {
 	return out
 }
 
-// ParseReelsMedia parses /api/v1/feed/reels_media/?reel_ids=... into normalized MediaItems.
+// ParseReelsMedia parses /api/v1/feed/reels_media/?reel_ids=... or Polaris GraphQL stories payloads into normalized MediaItems.
 func ParseReelsMedia(doc map[string]any, section, highlightID string) []MediaItem {
 	var reels []any
 	if r := asSlice(doc["reels_media"]); len(r) > 0 {
 		reels = r
+	} else if r := asSlice(nestedVal(doc, "data", "xdt_api__v1__feed__reels_media", "reels_media")); len(r) > 0 {
+		reels = r
 	} else if rm := asMap(doc["reels"]); rm != nil {
+		for _, v := range rm {
+			reels = append(reels, v)
+		}
+	} else if rm := nestedMap(doc, "data", "xdt_api__v1__feed__reels_media", "reels"); rm != nil {
 		for _, v := range rm {
 			reels = append(reels, v)
 		}
@@ -509,9 +515,6 @@ func bestImageVariant(m map[string]any) MediaVariant {
 // imageQualityScore ranks image candidates so full-resolution uncropped originals always win
 // even when Polaris GraphQL omits explicit width/height fields.
 func imageQualityScore(v MediaVariant) int {
-	if v.Width > 0 && v.Height > 0 {
-		return v.Width * v.Height
-	}
 	lower := strings.ToLower(v.URL)
 	// Strongly penalize square-cropped thumbnails (e.g. stp=c512.0.3072.3072a_...)
 	cropPenalty := 0
@@ -523,6 +526,15 @@ func imageQualityScore(v MediaVariant) int {
 		if reStpCrop.MatchString(stp) {
 			cropPenalty = 100_000_000
 		}
+	}
+	if v.Width > 0 && v.Height > 0 {
+		return v.Width*v.Height - cropPenalty
+	}
+	if stpIdx := strings.Index(lower, "stp="); stpIdx >= 0 {
+		stp := lower[stpIdx+4:]
+		if amp := strings.IndexByte(stp, '&'); amp >= 0 {
+			stp = stp[:amp]
+		}
 		if m := reStpSize.FindStringSubmatch(stp); len(m) == 3 {
 			w, _ := strconv.Atoi(m[1])
 			h, _ := strconv.Atoi(m[2])
@@ -531,7 +543,37 @@ func imageQualityScore(v MediaVariant) int {
 		// No sWxH cap in stp (e.g. dst-jpg_e35_tt6) = full original resolution (up to 4K)!
 		return 50_000_000 - cropPenalty
 	}
-	return 60_000_000
+	return 60_000_000 - cropPenalty
+}
+
+func bestProfilePicURL(user map[string]any) string {
+	var bestURL string
+	var bestArea int64
+	if hd := nestedMap(user, "hd_profile_pic_url_info"); hd != nil {
+		if u := stripSEParam(asString(hd["url"])); u != "" {
+			bestURL = u
+			bestArea = asInt64(hd["width"]) * asInt64(hd["height"])
+		}
+	}
+	for _, entry := range asSlice(user["hd_profile_pic_versions"]) {
+		m := asMap(entry)
+		if m == nil {
+			continue
+		}
+		u := stripSEParam(asString(m["url"]))
+		if u == "" {
+			continue
+		}
+		area := asInt64(m["width"]) * asInt64(m["height"])
+		if bestURL == "" || area > bestArea {
+			bestURL = u
+			bestArea = area
+		}
+	}
+	if bestURL != "" {
+		return bestURL
+	}
+	return stripSEParam(firstNonEmpty(asString(user["profile_pic_url_hd"]), asString(user["profile_pic_url"])))
 }
 
 // stripSEParam removes Instagram's `se` quality-cap query parameter when present.

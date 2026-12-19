@@ -7,16 +7,23 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/Taki7980/reelvault/internal/browserlogin"
+	"github.com/Taki7980/reelvault/internal/companions"
 	"github.com/Taki7980/reelvault/internal/config"
 	"github.com/Taki7980/reelvault/internal/cookies"
+	"github.com/Taki7980/reelvault/internal/dedupe"
 	"github.com/Taki7980/reelvault/internal/doctor"
 	"github.com/Taki7980/reelvault/internal/fsutil"
+	"github.com/Taki7980/reelvault/internal/gallery"
+	"github.com/Taki7980/reelvault/internal/importer"
 	"github.com/Taki7980/reelvault/internal/instagram"
 	"github.com/Taki7980/reelvault/internal/layout"
+	"github.com/Taki7980/reelvault/internal/store"
 	"github.com/Taki7980/reelvault/internal/target"
 	"github.com/Taki7980/reelvault/internal/tui"
 	"github.com/Taki7980/reelvault/internal/updater"
@@ -63,6 +70,14 @@ type cliFlags struct {
 	delay              float64
 	workers            int
 	mode               string
+	proxyURL           string
+	noTLSFingerprint   bool
+	extractAudio       bool
+	embedMetadata      bool
+	transcribe         bool
+	hardlinkDedupe     bool
+	ytdlpFallback      bool
+	noGallery          bool
 }
 
 func main() {
@@ -77,6 +92,20 @@ func run(args []string) int {
 		switch strings.ToLower(args[0]) {
 		case "update":
 			return runUpdate(args[1:])
+		case "login":
+			return runLogin(args[1:])
+		case "search":
+			return runSearch(args[1:])
+		case "serve":
+			return runServe(args[1:])
+		case "dedupe":
+			return runDedupe(args[1:])
+		case "watch":
+			return runWatch(args[1:])
+		case "sync-all":
+			return runSyncAll(args[1:])
+		case "import":
+			return runImport(args[1:])
 		case "version":
 			fmt.Printf("reelvault %s (pure-go)\n", version.Version)
 			return 0
@@ -90,6 +119,13 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  reelvault                         Launch interactive Vault TUI")
 		fmt.Fprintln(os.Stderr, "  reelvault [flags] <target...>     Archive Instagram profiles/posts/reels")
+		fmt.Fprintln(os.Stderr, "  reelvault login [--out path] [--timeout 5m] [--browser path]")
+		fmt.Fprintln(os.Stderr, "  reelvault search [--dir root] [--limit 50] <query>")
+		fmt.Fprintln(os.Stderr, "  reelvault serve [--addr 127.0.0.1:8765] [archive-dir]")
+		fmt.Fprintln(os.Stderr, "  reelvault dedupe [--max-distance 6] [--apply] [--remove] [dir]")
+		fmt.Fprintln(os.Stderr, "  reelvault watch add|remove|list [target]")
+		fmt.Fprintln(os.Stderr, "  reelvault sync-all [--fast-update] [--output dir]")
+		fmt.Fprintln(os.Stderr, "  reelvault import [--name name] [--output dir] <meta.zip|instaloader_dir>")
 		fmt.Fprintln(os.Stderr, "  reelvault update [--check|--force|--version X.Y.Z]")
 		fmt.Fprintln(os.Stderr, "                                    Update to the latest GitHub release (SHA-256 verified)")
 		fmt.Fprintln(os.Stderr, "  reelvault version                 Print version")
@@ -137,6 +173,14 @@ func run(args []string) int {
 	fs.Float64Var(&f.delay, "delay", 1.5, "Minimum jittered delay between API calls in seconds")
 	fs.IntVar(&f.workers, "workers", 4, "Concurrent CDN media download workers (1..8)")
 	fs.StringVar(&f.mode, "mode", "balanced", "Throughput preset: safe (2w/2.5s/3r), balanced (4w/1.5s/2r), fast (8w/0.8s/2r)")
+	fs.StringVar(&f.proxyURL, "proxy", "", "HTTP/HTTPS/SOCKS5 proxy URL")
+	fs.BoolVar(&f.noTLSFingerprint, "no-tls-fingerprint", false, "Disable Chrome uTLS/HTTP2 fingerprint client")
+	fs.BoolVar(&f.extractAudio, "extract-audio", false, "Extract .m4a audio sidecars via optional FFmpeg")
+	fs.BoolVar(&f.embedMetadata, "embed-metadata", false, "Embed caption/date/location EXIF/XMP via optional ExifTool")
+	fs.BoolVar(&f.transcribe, "transcribe", false, "Transcribe videos to .txt/.srt via optional Whisper CLI")
+	fs.BoolVar(&f.hardlinkDedupe, "hardlink-dedupe", false, "Hardlink duplicate Reels from 01_posts into 02_reels (0 extra bytes)")
+	fs.BoolVar(&f.ytdlpFallback, "ytdlp-fallback", false, "Fallback to optional yt-dlp if native media extraction fails")
+	fs.BoolVar(&f.noGallery, "no-gallery", false, "Skip generating offline gallery.html after archiving")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -153,6 +197,28 @@ func run(args []string) int {
 	if !setFlags["mode"] && cfg.Mode != "" {
 		f.mode = cfg.Mode
 	}
+	if !setFlags["proxy"] && cfg.ProxyURL != "" {
+		f.proxyURL = cfg.ProxyURL
+	}
+	if !setFlags["no-tls-fingerprint"] && !cfg.TLSFingerprint {
+		f.noTLSFingerprint = true
+	}
+	if !setFlags["extract-audio"] && cfg.ExtractAudio {
+		f.extractAudio = true
+	}
+	if !setFlags["embed-metadata"] && cfg.EmbedMetadata {
+		f.embedMetadata = true
+	}
+	if !setFlags["transcribe"] && cfg.Transcribe {
+		f.transcribe = true
+	}
+	if !setFlags["hardlink-dedupe"] && cfg.HardlinkDedupe {
+		f.hardlinkDedupe = true
+	}
+	if !setFlags["ytdlp-fallback"] && cfg.UseYTDLPFallback {
+		f.ytdlpFallback = true
+	}
+	tools := companions.Detect()
 	if err := applyModePreset(&f, setFlags); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 2
@@ -213,13 +279,21 @@ func run(args []string) int {
 				dLabels = append(dLabels, d.Root)
 			}
 		}
+		tlsProf := "Chrome uTLS/HTTP2"
+		if f.noTLSFingerprint {
+			tlsProf = "stdlib HTTP/2"
+		}
 		checks := doctor.Run(doctor.Options{
 			Version:        version.Version,
 			OutputDir:      f.output,
 			CookiesSummary: jar.String(),
 			HasSessionID:   sum.HasSessionID && !sum.Expired,
 			AuthSource:     sum.SourceKind,
-			FFmpegPath:     fsutil.DetectFFmpeg(),
+			FFmpegPath:     tools.FFmpeg,
+			YTDLPPath:      tools.YTDLP,
+			ExifToolPath:   tools.ExifTool,
+			WhisperPath:    tools.Whisper,
+			TLSProfile:     tlsProf,
 			IsTTY:          isTTY,
 			ColorEnabled:   !f.noColor,
 			Drives:         dLabels,
@@ -358,10 +432,12 @@ func run(args []string) int {
 	defer stop()
 
 	client := instagram.NewClient(instagram.ClientOptions{
-		Cookies:      jar,
-		DelaySeconds: f.delay,
-		MaxRetries:   f.retries,
-		RetryWait:    time.Duration(f.retryWait * float64(time.Second)),
+		Cookies:           jar,
+		DelaySeconds:      f.delay,
+		MaxRetries:        f.retries,
+		RetryWait:         time.Duration(f.retryWait * float64(time.Second)),
+		ProxyURL:          f.proxyURL,
+		UseTLSFingerprint: !f.noTLSFingerprint,
 	})
 	sink := tui.NewPlainProgressSink(os.Stderr, f.jsonMode, f.quiet)
 
@@ -406,28 +482,38 @@ func run(args []string) int {
 			secs = target.ResolveSections(incSecs, excSecs, jar.IsAuthenticated(), false)
 		}
 		opts := instagram.SyncOptions{
-			OutputDir:       f.output,
-			Sections:        secs,
-			Since:           since,
-			Until:           until,
-			MaxCount:        f.maxCount,
-			OnlyVideos:      f.onlyVideos,
-			OnlyPhotos:      f.onlyPhotos,
-			AllowPrivate:    f.allowPrivate,
-			FastUpdate:      f.fastUpdate,
-			DedupeReels:     f.dedupeReels,
-			NoResume:        f.noResume,
-			NoZip:           f.noZip,
-			NoThumbnails:    f.noThumbnails,
-			NoMetadata:      f.noMetadata,
-			Flat:            f.flat,
-			WriteManifest:   f.manifest,
-			MaxWorkers:      f.workers,
-			DelaySeconds:    f.delay,
-			MaxRetries:      f.retries,
-			RetryWait:       time.Duration(f.retryWait * float64(time.Second)),
-			FFmpegPath:      fsutil.DetectFFmpeg(),
-			IsAuthenticated: jar.IsAuthenticated(),
+			OutputDir:        f.output,
+			Sections:         secs,
+			Since:            since,
+			Until:            until,
+			MaxCount:         f.maxCount,
+			OnlyVideos:       f.onlyVideos,
+			OnlyPhotos:       f.onlyPhotos,
+			AllowPrivate:     f.allowPrivate,
+			FastUpdate:       f.fastUpdate,
+			DedupeReels:      f.dedupeReels,
+			HardlinkDedupe:   f.hardlinkDedupe,
+			NoResume:         f.noResume,
+			NoZip:            f.noZip,
+			NoThumbnails:     f.noThumbnails,
+			NoMetadata:       f.noMetadata,
+			NoGallery:        f.noGallery,
+			Flat:             f.flat,
+			WriteManifest:    f.manifest,
+			ExtractAudio:     f.extractAudio,
+			EmbedMetadata:    f.embedMetadata,
+			Transcribe:       f.transcribe,
+			UseYTDLPFallback: f.ytdlpFallback,
+			MaxWorkers:       f.workers,
+			DelaySeconds:     f.delay,
+			MaxRetries:       f.retries,
+			RetryWait:        time.Duration(f.retryWait * float64(time.Second)),
+			FFmpegPath:       tools.FFmpeg,
+			YTDLPPath:        tools.YTDLP,
+			ExifToolPath:     tools.ExifTool,
+			WhisperPath:      tools.Whisper,
+			CookiesFile:      f.cookiesFile,
+			IsAuthenticated:  jar.IsAuthenticated(),
 		}
 		res, err := client.SyncTarget(ctx, t, opts, sink)
 		if err != nil {
@@ -566,5 +652,289 @@ func runUpdate(args []string) int {
 		return 0
 	}
 	fmt.Printf("reelvault %s is already the latest release\n", res.CurrentVersion)
+	return 0
+}
+
+func runLogin(args []string) int {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	outPath := fs.String("out", "", "Destination path for Netscape cookies.txt (defaults to config dir)")
+	timeout := fs.Duration("timeout", 5*time.Minute, "Maximum time to wait for manual browser login")
+	browser := fs.String("browser", "", "Optional explicit path to Chrome/Edge/Brave binary")
+	noSave := fs.Bool("no-save-config", false, "Do not remember cookies file path in config.json")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	dest := strings.TrimSpace(*outPath)
+	if dest == "" {
+		dir, err := config.Dir()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "login error: %v\n", err)
+			return 1
+		}
+		dest = filepath.Join(dir, "cookies.txt")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	res, err := browserlogin.InteractiveLogin(ctx, browserlogin.Options{
+		OutPath: dest,
+		Timeout: *timeout,
+		Browser: *browser,
+		Status: func(msg string) {
+			fmt.Fprintln(os.Stderr, msg)
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "login error: %v\n", err)
+		return 1
+	}
+	if !*noSave {
+		cfg, _ := config.Load()
+		cfg.CookiesFile = res.OutPath
+		_ = config.Save(cfg)
+	}
+	fmt.Printf("Saved %d cookie(s) to %s (sessionid=%t, csrftoken=%t, ds_user_id=%t)\n",
+		res.CookieCount, res.OutPath, res.HasSession, res.HasCSRF, res.HasUserID)
+	return 0
+}
+
+func runSearch(args []string) int {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	dir := fs.String("dir", "", "Root folder containing *.reelvault.sqlite3 archives")
+	limit := fs.Int("limit", 50, "Max results per archive")
+	jsonOut := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if query == "" {
+		fmt.Fprintln(os.Stderr, "usage: reelvault search [--dir root] [--limit 50] <query>")
+		return 2
+	}
+	root := *dir
+	if root == "" {
+		cfg, _ := config.Load()
+		if cfg.DefaultOutput != "" {
+			root = cfg.DefaultOutput
+		} else {
+			root = "reelvault-archives"
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "search error: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	var all []store.SearchResult
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".reelvault.sqlite3") {
+			continue
+		}
+		dbPath := filepath.Join(root, e.Name())
+		st, oErr := store.Open(dbPath)
+		if oErr != nil {
+			continue
+		}
+		hits, sErr := st.Search(ctx, query, *limit)
+		if sErr == nil && len(hits) == 0 {
+			archName := strings.TrimSuffix(e.Name(), ".reelvault.sqlite3")
+			archDir := filepath.Join(root, archName)
+			if fi, dErr := os.Stat(archDir); dErr == nil && fi.IsDir() {
+				_, _ = st.RebuildFTSFromArchive(ctx, archDir, archName)
+				hits, _ = st.Search(ctx, query, *limit)
+			}
+		}
+		_ = st.Close()
+		all = append(all, hits...)
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(all)
+		return 0
+	}
+	if len(all) == 0 {
+		fmt.Printf("No matches for %q in %s\n", query, root)
+		return 0
+	}
+	for _, h := range all {
+		fmt.Printf("@%s [%s] %s | %s\n", h.Username, h.Section, h.TakenAt, h.Snippet)
+	}
+	return 0
+}
+
+func runServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	addr := fs.String("addr", "127.0.0.1:8765", "Loopback bind address for offline gallery viewer")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	dir := ""
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
+	} else {
+		cfg, _ := config.Load()
+		dir = cfg.DefaultOutput
+		if dir == "" {
+			dir = "reelvault-archives"
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	fmt.Fprintf(os.Stderr, "Serving offline ReelVault gallery at http://%s (Ctrl+C to stop)\n", *addr)
+	if err := gallery.Serve(ctx, dir, *addr); err != nil {
+		fmt.Fprintf(os.Stderr, "serve error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runDedupe(args []string) int {
+	fs := flag.NewFlagSet("dedupe", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	maxDist := fs.Int("max-distance", 6, "Maximum pHash Hamming distance for near-duplicates")
+	apply := fs.Bool("apply", false, "Replace duplicate files with hardlinks to the highest-quality copy")
+	removeOnly := fs.Bool("remove", false, "When combined with --apply, delete duplicate files instead of hardlinking")
+	jsonOut := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	dir := ""
+	if fs.NArg() > 0 {
+		dir = fs.Arg(0)
+	} else {
+		cfg, _ := config.Load()
+		dir = cfg.DefaultOutput
+		if dir == "" {
+			dir = "reelvault-archives"
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	rep, err := dedupe.Scan(ctx, dir, dedupe.Options{
+		MaxDistance: *maxDist,
+		Apply:       *apply,
+		RemoveOnly:  *removeOnly,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dedupe error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(rep)
+		return 0
+	}
+	fmt.Printf("Scanned %d image(s) in %s: %d duplicate(s) across %d group(s) (%s reclaimable, %d applied)\n",
+		rep.ScannedFiles, rep.Root, rep.TotalDupes, len(rep.Groups), fsutil.FormatBytes(rep.SavedBytes), rep.Applied)
+	for _, g := range rep.Groups {
+		fmt.Printf("  [%s] keep %s (%s) -> %d dup(s)\n", g.Reason, filepath.Base(g.Keep), fsutil.FormatBytes(g.KeepBytes), len(g.Duplicates))
+	}
+	return 0
+}
+
+func runWatch(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: reelvault watch add|remove|list [target]")
+		return 2
+	}
+	cfg, _ := config.Load()
+	action := strings.ToLower(args[0])
+	switch action {
+	case "list":
+		if len(cfg.Watchlist) == 0 {
+			fmt.Println("Watchlist is empty. Add targets with: reelvault watch add @username")
+			return 0
+		}
+		for _, w := range cfg.Watchlist {
+			fmt.Println(w)
+		}
+		return 0
+	case "add":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: reelvault watch add <@username|url>")
+			return 2
+		}
+		if _, err := target.ParseTarget(args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "invalid target %q: %v\n", args[1], err)
+			return 2
+		}
+		cfg.AddWatchTarget(args[1])
+		if err := config.Save(cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "save config error: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Added %s to watchlist (%d total)\n", args[1], len(cfg.Watchlist))
+		return 0
+	case "remove", "rm", "del":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: reelvault watch remove <@username|url>")
+			return 2
+		}
+		if cfg.RemoveWatchTarget(args[1]) {
+			if err := config.Save(cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "save config error: %v\n", err)
+				return 1
+			}
+			fmt.Printf("Removed %s from watchlist (%d remaining)\n", args[1], len(cfg.Watchlist))
+		} else {
+			fmt.Printf("%s was not in watchlist\n", args[1])
+		}
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown watch action %q (expected add, remove, or list)\n", action)
+		return 2
+	}
+}
+
+func runSyncAll(args []string) int {
+	cfg, _ := config.Load()
+	if len(cfg.Watchlist) == 0 {
+		fmt.Fprintln(os.Stderr, "Watchlist is empty. Add targets with: reelvault watch add @username")
+		return 0
+	}
+	forwarded := append([]string{"--no-tui"}, args...)
+	forwarded = append(forwarded, cfg.Watchlist...)
+	return run(forwarded)
+}
+
+func runImport(args []string) int {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	name := fs.String("name", "", "Target archive folder name")
+	out := fs.String("output", "", "Destination root folder")
+	jsonOut := fs.Bool("json", false, "Output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: reelvault import [--name name] [--output dir] <meta.zip|instaloader_dir>")
+		return 2
+	}
+	dest := *out
+	if dest == "" {
+		cfg, _ := config.Load()
+		dest = cfg.DefaultOutput
+		if dest == "" {
+			dest = "reelvault-archives"
+		}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	res, err := importer.Import(ctx, fs.Arg(0), dest, *name)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "import error: %v\n", err)
+		return 1
+	}
+	if *jsonOut {
+		_ = json.NewEncoder(os.Stdout).Encode(res)
+		return 0
+	}
+	fmt.Printf("Imported %d item(s) (%d skipped, %s) from %s -> %s\n",
+		res.Imported, res.Skipped, fsutil.FormatBytes(res.BytesCopied), res.SourceKind, res.ArchiveDir)
+	if res.GalleryPath != "" {
+		fmt.Printf("Gallery: %s\n", res.GalleryPath)
+	}
 	return 0
 }

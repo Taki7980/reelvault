@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/Taki7980/reelvault/internal/config"
 	"github.com/Taki7980/reelvault/internal/cookies"
+	"github.com/Taki7980/reelvault/internal/instagram"
 )
 
 func keyMsg(code rune) tea.KeyPressMsg {
@@ -28,8 +29,8 @@ func TestPersistentVaultOnlyExitsOnCtrlC(t *testing.T) {
 		}
 	}
 
-	// Navigating into Cookies Vault and pressing Esc returns to menu, NOT quit
-	next, _ := m.Update(keyMsg('3'))
+	// Navigating into Cookies Vault (menu key 4) and pressing Esc returns to menu, NOT quit
+	next, _ := m.Update(keyMsg('4'))
 	m = next.(Model)
 	if m.scr != screenCookies {
 		t.Fatalf("expected screenCookies, got %v", m.scr)
@@ -108,5 +109,45 @@ func TestStaleLookupIgnoredAndGracefulCtrlCDuringSync(t *testing.T) {
 	}
 	if _, isQuit := cmd().(tea.QuitMsg); !isQuit {
 		t.Fatal("expected tea.QuitMsg after graceful sync shutdown")
+	}
+}
+
+func TestSyncDoneAutoRedirectsToMenuWithPopup(t *testing.T) {
+	m := NewModel("1.1.0", config.Defaults(), &cookies.Jar{SourceKind: cookies.SourceNone}, true)
+	m.scr = screenSyncing
+	res := instagram.SyncResult{
+		Username:        "heymemo_",
+		Complete:        true,
+		Downloaded:      12,
+		Skipped:         3,
+		BytesDownloaded: 1024 * 1024,
+		ZipPath:         `D:\heymemo_.zip`,
+		GalleryPath:     `D:\heymemo_\gallery.html`,
+	}
+	next, cmd := m.Update(syncDoneMsg{res: res})
+	m = next.(Model)
+	if m.scr != screenSummary || cmd == nil {
+		t.Fatalf("expected screenSummary + auto-redirect tick cmd, got scr=%v cmd=%v", m.scr, cmd)
+	}
+	if !strings.Contains(m.popupTitle, "Successfully Loaded") {
+		t.Fatalf("expected success popup title, got %q", m.popupTitle)
+	}
+
+	// Simulate auto-redirect message matching current sequence.
+	next, _ = m.Update(autoRedirectMsg{seq: m.autoRedirectSeq})
+	m = next.(Model)
+	if m.scr != screenMenu {
+		t.Fatalf("expected auto-redirect to screenMenu, got %v", m.scr)
+	}
+	view := m.View().Content
+	if !strings.Contains(view, "Successfully Loaded") || !strings.Contains(view, "@heymemo_") {
+		t.Fatalf("expected popup overlay visible on menu:\n%s", view)
+	}
+
+	// Pressing Enter dismisses popup cleanly while staying on menu.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = next.(Model)
+	if m.scr != screenMenu || m.popupTitle != "" {
+		t.Fatalf("expected popup dismissed on menu, got scr=%v title=%q", m.scr, m.popupTitle)
 	}
 }

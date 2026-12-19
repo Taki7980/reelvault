@@ -178,15 +178,26 @@ type SyncOptions struct {
 	DelaySeconds    float64
 	MaxRetries      int
 	RetryWait       time.Duration
-	FFmpegPath      string
-	IsAuthenticated bool
-	IsOwnAccount    bool
+	FFmpegPath       string
+	YTDLPPath        string
+	ExifToolPath     string
+	WhisperPath      string
+	CookiesFile      string
+	ExtractAudio     bool
+	EmbedMetadata    bool
+	Transcribe       bool
+	HardlinkDedupe   bool
+	UseYTDLPFallback bool
+	NoGallery        bool
+	IsAuthenticated  bool
+	IsOwnAccount     bool
 }
 
 // SyncResult summarizes the completed (or stopped/partial) archive run.
 type SyncResult struct {
 	ArchiveDir        string            `json:"archive_dir"`
 	ZipPath           string            `json:"zip_path,omitempty"`
+	GalleryPath       string            `json:"gallery_path,omitempty"`
 	ManifestPath      string            `json:"manifest_path,omitempty"`
 	DBPath            string            `json:"db_path,omitempty"`
 	Username          string            `json:"username"`

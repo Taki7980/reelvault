@@ -13,8 +13,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Taki7980/reelvault/internal/companions"
+	"github.com/Taki7980/reelvault/internal/dedupe"
 	rverrors "github.com/Taki7980/reelvault/internal/errors"
 	"github.com/Taki7980/reelvault/internal/fsutil"
+	"github.com/Taki7980/reelvault/internal/gallery"
 	"github.com/Taki7980/reelvault/internal/layout"
 	"github.com/Taki7980/reelvault/internal/store"
 	"github.com/Taki7980/reelvault/internal/target"
@@ -154,6 +157,8 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 			seen[it.PostID] = true
 		}
 		cur := ""
+		seenCursors := map[string]bool{}
+		emptyPages := 0
 		for page := 0; page < 50; page++ {
 			if ctx.Err() != nil {
 				break
@@ -164,17 +169,24 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 				doc, err = c.FetchPublicPostsPage(ctx, prof.Username, cur)
 			} else {
 				doc, err = c.FetchUserFeedPage(ctx, prof.ID, cur)
+				if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
+					if gDoc, gErr := c.FetchAuthPolarisPostsPage(ctx, prof.Username, cur); gErr == nil {
+						doc, err = gDoc, nil
+					}
+				}
 			}
 			if err != nil {
 				summary.Warnings = append(summary.Warnings, "Posts preview stopped early: "+err.Error())
 				break
 			}
 			batch, nc, more := ParseFeedResponse(doc, "posts")
+			added := 0
 			for _, it := range batch {
 				if seen[it.PostID] {
 					continue
 				}
 				seen[it.PostID] = true
+				added++
 				postsCount++
 				if it.IsVideo {
 					videoCount++
@@ -183,10 +195,20 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 					carouselCount++
 				}
 			}
-			if !more || nc == "" || nc == cur {
+			if added == 0 {
+				emptyPages++
+				if emptyPages >= 3 {
+					partial = false
+					break
+				}
+			} else {
+				emptyPages = 0
+			}
+			if !more || nc == "" || seenCursors[nc] {
 				partial = false
 				break
 			}
+			seenCursors[nc] = true
 			cur = nc
 			if !fullPreview && postsCount >= int64(limit) {
 				partial = true
@@ -315,12 +337,22 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		}
 	}
 
-	// Track known post IDs for --dedupe-reels
+	// Track known post IDs (and optionally file paths) for --dedupe-reels / --hardlink-dedupe
 	postIDsForDedupe := make(map[string]bool)
+	postFilePaths := make(map[string]string)
 	if opts.DedupeReels {
 		if existing, err := layout.CollectValidMediaIDs(layout.SectionFolder(archiveDir, "posts", opts.Flat)); err == nil {
 			for k := range existing {
 				postIDsForDedupe[k] = true
+			}
+		}
+		if opts.HardlinkDedupe && st != nil && !opts.NoResume {
+			if recs, err := st.ListMediaBySection(ctx, "posts"); err == nil {
+				for _, r := range recs {
+					if r.PostID != "" && r.RelPath != "" {
+						postFilePaths[r.PostID] = filepath.Join(archiveDir, filepath.FromSlash(r.RelPath))
+					}
+				}
 			}
 		}
 	}
@@ -423,7 +455,13 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				if usedPublicWeb {
 					return c.FetchPublicReelsPage(ctx, prof.Username, cur)
 				}
-				return c.FetchClipsPage(ctx, prof.ID, cur)
+				doc, err := c.FetchClipsPage(ctx, prof.ID, cur)
+				if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
+					if gDoc, gErr := c.FetchAuthPolarisReelsPage(ctx, prof.ID, prof.Username, cur); gErr == nil {
+						return gDoc, nil
+					}
+				}
+				return doc, err
 			}, func(nc string) {
 				resumeState.Cursors[sec] = nc
 				_ = store.SaveState(statePath, resumeState)
@@ -436,6 +474,11 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				continue
 			}
 			doc, err := c.FetchReelsMedia(ctx, fmt.Sprintf("%d", prof.ID))
+			if err != nil && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
+				if gDoc, gErr := c.FetchAuthStoriesGraphQL(ctx, prof.ID, prof.Username); gErr == nil {
+					doc, err = gDoc, nil
+				}
+			}
 			if err != nil {
 				fetchErr = err
 			} else {
@@ -565,7 +608,13 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		}
 
 		// Filter items (date bounds, only-videos/only-photos, dedupe-reels, max-count)
-		filtered := filterItems(items, opts, sec, postIDsForDedupe)
+		// When HardlinkDedupe is enabled, keep duplicate reels so downloadSectionItems hardlinks them
+		// into 02_reels/ with zero extra disk usage instead of hiding them from that folder.
+		filterOpts := opts
+		if opts.HardlinkDedupe {
+			filterOpts.DedupeReels = false
+		}
+		filtered := filterItems(items, filterOpts, sec, postIDsForDedupe)
 
 		// On --fast-update, skip GraphQL detail hydration for posts already recorded in SQLite.
 		var skipHydrate map[string]bool
@@ -604,7 +653,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		}
 
 		// Download section media concurrently with bounded errgroup
-		dlErr := c.downloadSectionItems(ctx, sec, toDownload, archiveDir, hlDirs, opts, st, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit)
+		dlErr := c.downloadSectionItems(ctx, sec, toDownload, archiveDir, hlDirs, opts, st, postFilePaths, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit)
 
 		if fetchErr != nil {
 			res.SectionErrors[sec] = fetchErr.Error()
@@ -642,10 +691,18 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		_ = store.ClearState(statePath)
 	}
 
-	// Write INDEX.md & optional manifest.json
+	// Write INDEX.md, offline gallery.html, FTS5 search index & optional manifest.json
 	stats, _ := layout.SummarizeFolder(archiveDir)
 	if !opts.Flat {
 		_ = layout.WriteIndexMarkdown(archiveDir, prof.Username, prof.ID, stats, time.Now().UTC())
+	}
+	if !opts.NoGallery && ctx.Err() == nil && (res.Downloaded > 0 || res.Skipped > 0) {
+		if gp, gErr := gallery.GenerateStatic(archiveDir); gErr == nil {
+			res.GalleryPath = gp
+		}
+	}
+	if st != nil && ctx.Err() == nil {
+		_, _ = st.RebuildFTSFromArchive(ctx, archiveDir, prof.Username)
 	}
 
 	// Optional streaming ZIP_STORED archive (never overwrite previous ZIP if incomplete/cancelled!)
@@ -768,6 +825,45 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 			items, _, _ = ParseFeedResponse(doc, "posts")
 		}
 	}
+	if len(items) == 0 && opts.UseYTDLPFallback && opts.YTDLPPath != "" && t.Shortcode != "" {
+		destDir := filepath.Join(opts.OutputDir, fmt.Sprintf("media_%s_%s", t.MediaKind, t.Shortcode))
+		fallbackPath := "p"
+		if t.MediaKind == target.MediaReel {
+			fallbackPath = "reel"
+		} else if t.MediaKind == target.MediaTV {
+			fallbackPath = "tv"
+		}
+		fallbackURL := "https://www.instagram.com/" + fallbackPath + "/" + t.Shortcode + "/"
+		emitProgress(sink, ProgressEvent{Phase: PhaseDownload, Section: "media", Message: "Trying optional yt-dlp fallback..."})
+		saved, yItem, yErr := companions.FallbackYTDLP(ctx, opts.YTDLPPath, fallbackURL, opts.CookiesFile, destDir)
+		if yErr == nil && saved != "" {
+			var sz int64
+			if fi, sErr := os.Stat(saved); sErr == nil {
+				sz = fi.Size()
+			}
+			res.ArchiveDir = destDir
+			res.Downloaded = 1
+			res.BytesDownloaded = sz
+			res.Complete = true
+			if yItem != nil {
+				res.Username = yItem.Uploader
+			}
+			res.SectionsRequested = []string{"media"}
+			res.SectionsCompleted = []string{"media"}
+			res.Elapsed = time.Since(started)
+			if !opts.NoGallery {
+				if gp, gErr := gallery.GenerateStatic(destDir); gErr == nil {
+					res.GalleryPath = gp
+				}
+			}
+			emitProgress(sink, ProgressEvent{
+				Phase: PhaseDone, Section: "complete", SectionIndex: 1, SectionTotal: 1,
+				DoneItems: 1, TotalItems: 1, Downloaded: 1, TotalBytes: sz, Elapsed: res.Elapsed,
+				Message: "Media saved via yt-dlp fallback: " + filepath.Base(saved),
+			})
+			return res, nil
+		}
+	}
 	if len(items) == 0 {
 		return res, rverrors.New(rverrors.CatNotFound, "media item not found", nil)
 	}
@@ -782,7 +878,7 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	res.SectionsRequested = []string{"media"}
 
 	var done, downloaded, skipped, failed, totalBytes int64
-	err = c.downloadSectionItems(ctx, "posts", items, archiveDir, nil, opts, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
+	err = c.downloadSectionItems(ctx, "posts", items, archiveDir, nil, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
 		func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
 			emitProgress(sink, ProgressEvent{
 				Phase: phase, Section: sec, SectionIndex: 1, SectionTotal: 1,
@@ -808,6 +904,11 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	stats, _ := layout.SummarizeFolder(archiveDir)
 	if !opts.Flat {
 		_ = layout.WriteIndexMarkdown(archiveDir, folderName, res.UserID, stats, time.Now().UTC())
+	}
+	if !opts.NoGallery && ctx.Err() == nil && (res.Downloaded > 0 || res.Skipped > 0) {
+		if gp, gErr := gallery.GenerateStatic(archiveDir); gErr == nil {
+			res.GalleryPath = gp
+		}
 	}
 	if !opts.NoZip && res.Complete {
 		zipPath := filepath.Join(opts.OutputDir, folderName+".zip")
@@ -1089,7 +1190,10 @@ func (c *Client) collectPosts(
 		return items, nil
 	}
 
-	for {
+	seenCursors := map[string]bool{}
+	emptyPages := 0
+	const maxPages = 2000
+	for page := 0; page < maxPages; page++ {
 		if opts.MaxCount > 0 && len(items) >= opts.MaxCount {
 			break
 		}
@@ -1102,12 +1206,18 @@ func (c *Client) collectPosts(
 			doc, err = c.FetchPublicPostsPage(ctx, username, cursor)
 		} else {
 			doc, err = c.FetchUserFeedPage(ctx, userID, cursor)
+			if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
+				if gDoc, gErr := c.FetchAuthPolarisPostsPage(ctx, username, cursor); gErr == nil {
+					doc, err = gDoc, nil
+				}
+			}
 		}
 		if err != nil {
 			return items, err
 		}
 		batch, next, more := ParseFeedResponse(doc, "posts")
 		stopFast := false
+		added := 0
 		for _, it := range batch {
 			if opts.FastUpdate && (archiveSet != nil || st != nil) && !it.IsPinned {
 				if hasArchivedItem(ctx, st, archiveSet, "posts", it, opts.DedupeReels) {
@@ -1115,14 +1225,25 @@ func (c *Client) collectPosts(
 					break
 				}
 			}
-			addItem(it)
+			if addItem(it) {
+				added++
+			}
 		}
 		if onCount != nil {
 			onCount(len(items))
 		}
-		if stopFast || !more || next == "" || next == cursor {
+		if added == 0 {
+			emptyPages++
+			if emptyPages >= 3 {
+				break
+			}
+		} else {
+			emptyPages = 0
+		}
+		if stopFast || !more || next == "" || seenCursors[next] {
 			break
 		}
+		seenCursors[next] = true
 		cursor = next
 		if onCursor != nil {
 			onCursor(cursor)
@@ -1144,9 +1265,12 @@ func (c *Client) collectPagedSection(
 ) ([]MediaItem, error) {
 	var items []MediaItem
 	seen := make(map[string]bool)
+	seenCursors := map[string]bool{}
+	emptyPages := 0
 	cursor := resumeCursor
+	const maxPages = 2000
 
-	for {
+	for page := 0; page < maxPages; page++ {
 		if opts.MaxCount > 0 && len(items) >= opts.MaxCount {
 			break
 		}
@@ -1159,6 +1283,7 @@ func (c *Client) collectPagedSection(
 		}
 		batch, next, more := ParseFeedResponse(doc, section)
 		stopFast := false
+		added := 0
 		for _, it := range batch {
 			if seen[it.PostID] {
 				continue
@@ -1171,13 +1296,23 @@ func (c *Client) collectPagedSection(
 			}
 			seen[it.PostID] = true
 			items = append(items, it)
+			added++
 		}
 		if onCount != nil {
 			onCount(len(items))
 		}
-		if stopFast || !more || next == "" || next == cursor {
+		if added == 0 {
+			emptyPages++
+			if emptyPages >= 3 {
+				break
+			}
+		} else {
+			emptyPages = 0
+		}
+		if stopFast || !more || next == "" || seenCursors[next] {
 			break
 		}
+		seenCursors[next] = true
 		cursor = next
 		if onCursor != nil {
 			onCursor(cursor)
@@ -1194,6 +1329,7 @@ func (c *Client) downloadSectionItems(
 	hlDirs map[string]string,
 	opts SyncOptions,
 	st *store.Store,
+	postFilePaths map[string]string,
 	secIdx int,
 	totalDone, totalDownloaded, totalSkipped, totalFailed, totalBytes *int64,
 	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
@@ -1278,8 +1414,28 @@ func (c *Client) downloadSectionItems(
 
 			// Skip if already present and non-empty
 			if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
+				if section == "posts" && postFilePaths != nil && sl.Index == 1 {
+					batchMu.Lock()
+					postFilePaths[it.PostID] = dest
+					batchMu.Unlock()
+				}
 				atomic.AddInt64(totalSkipped, 1)
 				return nil
+			}
+
+			// Hardlink deduplication: if a reel was already saved under 01_posts/, link it into 02_reels/ with 0 extra disk bytes.
+			if opts.HardlinkDedupe && opts.DedupeReels && section == "reels" && postFilePaths != nil {
+				batchMu.Lock()
+				srcExisting := postFilePaths[it.PostID]
+				batchMu.Unlock()
+				if srcExisting != "" {
+					if fi, sErr := os.Stat(srcExisting); sErr == nil && fi.Size() > 0 {
+						if _, lErr := dedupe.HardlinkOrCopy(srcExisting, dest); lErr == nil {
+							atomic.AddInt64(totalSkipped, 1)
+							return nil
+						}
+					}
+				}
 			}
 
 			fileName := filepath.Base(dest)
@@ -1297,6 +1453,17 @@ func (c *Client) downloadSectionItems(
 			} else {
 				dr, err = c.DownloadFile(gctx, sl.Primary.URL, dest, chunkCB)
 			}
+			if err != nil && opts.UseYTDLPFallback && opts.YTDLPPath != "" && it.Shortcode != "" && gctx.Err() == nil {
+				// Optional external yt-dlp fallback for a failed individual item.
+				fallbackURL := "https://www.instagram.com/p/" + it.Shortcode + "/"
+				if saved, _, yErr := companions.FallbackYTDLP(gctx, opts.YTDLPPath, fallbackURL, opts.CookiesFile, filepath.Dir(dest)); yErr == nil && saved != "" {
+					if fi, sErr := os.Stat(saved); sErr == nil && fi.Size() > 0 {
+						dest = saved
+						dr = DownloadResult{Bytes: fi.Size()}
+						err = nil
+					}
+				}
+			}
 			if err != nil {
 				if gctx.Err() != nil {
 					return gctx.Err()
@@ -1307,6 +1474,33 @@ func (c *Client) downloadSectionItems(
 			}
 			atomic.AddInt64(totalDownloaded, 1)
 			atomic.AddInt64(totalBytes, dr.Bytes)
+
+			// Record saved post file path so subsequent Reels hardlink with 0 extra disk usage.
+			if section == "posts" && postFilePaths != nil && sl.Index == 1 {
+				batchMu.Lock()
+				postFilePaths[it.PostID] = dest
+				batchMu.Unlock()
+			}
+
+			// Optional companion post-processing (best-effort, non-fatal).
+			if opts.EmbedMetadata && opts.ExifToolPath != "" && gctx.Err() == nil {
+				_ = companions.EmbedMetadata(gctx, opts.ExifToolPath, dest, companions.MetadataFields{
+					Caption:   it.Caption,
+					Username:  it.OwnerUser,
+					Shortcode: it.Shortcode,
+					Location:  it.Location,
+					TakenAt:   it.TakenAt,
+				})
+			}
+			if sl.IsVideo && gctx.Err() == nil {
+				if opts.ExtractAudio && opts.FFmpegPath != "" {
+					m4aDest := strings.TrimSuffix(dest, filepath.Ext(dest)) + ".m4a"
+					_ = companions.ExtractAudio(gctx, opts.FFmpegPath, dest, m4aDest)
+				}
+				if opts.Transcribe && opts.WhisperPath != "" {
+					_, _ = companions.Transcribe(gctx, opts.WhisperPath, dest, filepath.Dir(dest))
+				}
+			}
 
 			// Optional video thumbnail
 			if !opts.NoThumbnails && sl.IsVideo && sl.Thumbnail.URL != "" {

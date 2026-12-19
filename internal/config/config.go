@@ -23,25 +23,34 @@ const (
 // Config stores persistent user preferences for ReelVault.
 // Never store raw cookie values or session tokens here — only CookiesFile path.
 type Config struct {
-	DefaultOutput string   `json:"default_output"`
-	CookiesFile   string   `json:"cookies_file,omitempty"`
-	RecentTargets []string `json:"recent_targets,omitempty"`
-	Mode          string   `json:"mode,omitempty"`
-	MaxWorkers    int      `json:"max_workers"`
-	DelaySeconds  float64  `json:"delay_seconds"`
-	NoZip         bool     `json:"no_zip"`
-	WriteManifest bool     `json:"write_manifest"`
-	DedupeReels   bool     `json:"dedupe_reels"`
-	NoColor       bool     `json:"no_color"`
+	DefaultOutput    string   `json:"default_output"`
+	CookiesFile      string   `json:"cookies_file,omitempty"`
+	RecentTargets    []string `json:"recent_targets,omitempty"`
+	Watchlist        []string `json:"watchlist,omitempty"`
+	Mode             string   `json:"mode,omitempty"`
+	ProxyURL         string   `json:"proxy_url,omitempty"`
+	MaxWorkers       int      `json:"max_workers"`
+	DelaySeconds     float64  `json:"delay_seconds"`
+	NoZip            bool     `json:"no_zip"`
+	WriteManifest    bool     `json:"write_manifest"`
+	DedupeReels      bool     `json:"dedupe_reels"`
+	HardlinkDedupe   bool     `json:"hardlink_dedupe,omitempty"`
+	TLSFingerprint   bool     `json:"tls_fingerprint,omitempty"`
+	ExtractAudio     bool     `json:"extract_audio,omitempty"`
+	EmbedMetadata    bool     `json:"embed_metadata,omitempty"`
+	Transcribe       bool     `json:"transcribe,omitempty"`
+	UseYTDLPFallback bool     `json:"use_ytdlp_fallback,omitempty"`
+	NoColor          bool     `json:"no_color"`
 }
 
 // Defaults returns a Config populated with sane default values.
 func Defaults() Config {
 	return Config{
-		DefaultOutput: defaultOutputDir,
-		Mode:          defaultMode,
-		MaxWorkers:    defaultMaxWorkers,
-		DelaySeconds:  defaultDelaySecond,
+		DefaultOutput:  defaultOutputDir,
+		Mode:           defaultMode,
+		MaxWorkers:     defaultMaxWorkers,
+		DelaySeconds:   defaultDelaySecond,
+		TLSFingerprint: true,
 	}
 }
 
@@ -219,4 +228,40 @@ func (c *Config) AddRecentTarget(target string) {
 		}
 	}
 	c.RecentTargets = next
+}
+
+func normalizeWatchKey(s string) string {
+	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "@"))
+}
+
+// AddWatchTarget adds a profile handle/URL to Watchlist (case-insensitive, @-normalized dedupe).
+func (c *Config) AddWatchTarget(target string) bool {
+	t := strings.TrimSpace(target)
+	key := normalizeWatchKey(t)
+	if key == "" {
+		return false
+	}
+	for _, existing := range c.Watchlist {
+		if normalizeWatchKey(existing) == key {
+			return false
+		}
+	}
+	c.Watchlist = append(c.Watchlist, t)
+	return true
+}
+
+// RemoveWatchTarget removes a profile handle/URL from Watchlist. Returns true if removed.
+func (c *Config) RemoveWatchTarget(target string) bool {
+	key := normalizeWatchKey(target)
+	out := make([]string, 0, len(c.Watchlist))
+	removed := false
+	for _, existing := range c.Watchlist {
+		if normalizeWatchKey(existing) == key {
+			removed = true
+			continue
+		}
+		out = append(out, existing)
+	}
+	c.Watchlist = out
+	return removed
 }

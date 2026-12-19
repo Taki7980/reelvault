@@ -140,7 +140,10 @@ func shouldPreferDASH(sl Slide, ffmpegPath string) (DASHStream, DASHStream, bool
 	}
 	progArea := int64(sl.Primary.Width) * int64(sl.Primary.Height)
 	dashArea := int64(v.Width) * int64(v.Height)
-	if progArea > 0 && dashArea > progArea {
+	if dashArea > progArea {
+		return v, a, true
+	}
+	if dashArea == progArea && sl.Primary.Bitrate > 0 && v.Bandwidth > sl.Primary.Bitrate {
 		return v, a, true
 	}
 	return DASHStream{}, DASHStream{}, false

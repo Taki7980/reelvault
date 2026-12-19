@@ -12,11 +12,19 @@ A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a pe
 - **Contextual Progress Bar:** Shows live dual-row progress including **`We have X% of 100% remaining (Y% complete)`**, active file bytes/speed/ETA, downloaded/skipped/failed counts, elapsed time, and native terminal taskbar progress (`tea.ProgressBar`).
 - **Interactive Drive & Folder Browser:** Lists all local drives with free disk space (`C:\`, `D:\`, `V:\`, etc. on Windows; `/` & home on macOS/Linux). Browse folders, jump up/back, create new subfolders inline (`n`), or paste any path directly (`p`).
 - **Easy Cookies Vault (Authorized Sessions):** Attach a Netscape `cookies.txt` file via the interactive file picker or 1-click **Firefox** import (`cookies.sqlite` copied to a temporary directory and deleted immediately). Cookie **values are never logged, printed, or modified**.
-- **Resilient Dual-Path Engine (Public SSR + Dynamic GraphQL + REST v1):**
-  - Works **out of the box without cookies** on public profiles, posts, multi-slide carousels, and Reels — extracting session tokens & rotating GraphQL `doc_id`s dynamically from Instagram SSR HTML (no hardcoded `doc_id`s, zero headless browser).
-  - Automatically picks **full original uncropped photos** (up to 4K `4096×3072` when available) and highest-quality progressive MP4 videos (`type=101`).
-  - Automatically switches to REST v1 endpoints with **unlimited cursor pagination** when authenticated via `cookies.txt` or Firefox — capturing posts, Reels (including Reels hidden from the main grid), visible Trial Reels, stories, highlights, tagged posts, reposts, and saved posts.
-  - Cleanly summarizes HTML error pages (never dumps raw `<!DOCTYPE html>` into the terminal).
+- **Highest-Quality Media & Resilient Engine:**
+  - Works **out of the box without cookies** on public profiles, posts, multi-slide carousels, and Reels — extracting session tokens & rotating GraphQL `doc_id`s dynamically from Instagram SSR HTML (no hardcoded `doc_id`s).
+  - **Logged-in Polaris GraphQL + Dynamic JS-Bundle `doc_id` Discovery** (cached 12h) automatically backs up REST v1 endpoints when Instagram gates or deprecates `/api/v1/*` routes.
+  - **Chrome uTLS / HTTP2 Fingerprinting** (`bogdanfinn/tls-client`) with optional `--proxy` support (HTTP/HTTPS/SOCKS5) and disable toggle (`--no-tls-fingerprint`).
+  - Always selects **original uncropped highest-resolution photos** (`hd_profile_pic_url_info`, `image_versions2`, `se=` stripped) and **highest-resolution/bitrate video or DASH streams** (lossless `ffmpeg -c copy` remux when FFmpeg is present).
+  - **Loop & Stall Guards:** Detects cyclic pagination cursors (`seenCursors`), consecutive empty pages, page limits, and 45s silent mid-stream stalls — never hangs or loops forever.
+- **Auto-Redirect Success Pop-Up Modal:** When an archive finishes in the TUI, ReelVault automatically redirects back to the Vault home screen after 3 seconds (or immediately on keypress) and displays a centered confirmation pop-up (`"✓ Download Successfully Loaded"`) with saved/skipped/failed counts, size, ZIP, and gallery paths.
+- **One-Click Browser Login (`reelvault login`):** Opens a visible Chrome/Edge/Brave window (`go-rod/rod`) so you complete login & 2FA manually, then saves Netscape `cookies.txt` atomically with `0600` permissions (never bypasses challenges or App-Bound Encryption).
+- **SQLite FTS5 Full-Text Search (`reelvault search`):** Instant BM25-ranked search across captions, `#hashtags`, locations, usernames, dates, and Whisper transcripts directly in the CLI or TUI.
+- **Offline HTML Gallery (`gallery.html` & `reelvault serve`):** Generates a self-contained Apple-styled dark/light gallery with section tabs, search, lightbox keyboard navigation, and video scrubbing — plus a loopback-only HTTP server (`127.0.0.1:8765`).
+- **Smart Deduplication (`reelvault dedupe` & `--hardlink-dedupe`):** Fast-path SHA-256 + DCT perceptual hash (`goimagehash`) duplicate detection that keeps the highest-quality copy and hardlinks duplicates with zero extra disk usage.
+- **Watchlist & Archive Importer:** Track favorite creators (`reelvault watch add/remove/list` + `reelvault sync-all --fast-update`) and import official Meta `.zip` exports (zip-slip safe) or Instaloader folders (`reelvault import`).
+- **Optional Companion Tools:** Zero-dependency by default, automatically enhanced when `ffmpeg` (DASH remux & `--extract-audio`), `yt-dlp` (`--ytdlp-fallback`), `exiftool` (`--embed-metadata`), or `whisper-cli` (`--transcribe`) are on `PATH`.
 - **Resumable & Race-Free:**
   - Pure-Go embedded SQLite (`modernc.org/sqlite`, WAL mode, 32 MiB page cache, in-memory temp store, compatible with existing `.reelvault.sqlite3` `archive` tables) + preloaded O(1) archive set for `--fast-update` + atomic `state.json` cursors.
   - Exact 64-bit Instagram `pk`/media ID preservation (`json.Number` decoding).
@@ -104,7 +112,32 @@ reelvault --doctor
 reelvault --audit --clean-temp --output "D:\Archives"
 reelvault --organize --output "D:\Archives"
 reelvault update
+
+# v1.1.0 Power Tools:
+reelvault login                                     # Interactive browser login -> cookies.txt (0600)
+reelvault search "sunset" --dir "D:\Archives"       # SQLite FTS5 full-text caption/transcript search
+reelvault serve "D:\Archives\example_creator"       # Local offline HTML gallery at http://127.0.0.1:8765
+reelvault dedupe "D:\Archives\example_creator"      # Scan exact SHA-256 + pHash near-duplicates
+reelvault dedupe --apply "D:\Archives\example"      # Hardlink duplicates (keeps highest quality)
+reelvault watch add @example_creator                # Add creator to watchlist
+reelvault sync-all --fast-update                    # Incremental sync all watched profiles
+reelvault import "meta_export.zip" --output "D:\Archives"
 ```
+
+---
+
+## Integrated Open-Source Libraries & Sources
+
+ReelVault builds on and adapts proven patterns from the Go and archiving ecosystem (100% `CGO_ENABLED=0` pure Go core):
+
+- **[Charm Bubble Tea v2 / Bubbles v2 / Lipgloss v2](https://charm.land)** — persistent alt-screen Vault TUI & styling
+- **[`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite)** — pure-Go embedded SQLite with built-in FTS5 search
+- **[`bogdanfinn/tls-client`](https://github.com/bogdanfinn/tls-client)** (`uTLS` + `fhttp`) — Chrome TLS & HTTP/2 fingerprinting
+- **[`go-rod/rod`](https://github.com/go-rod/rod)** — user-driven interactive Chromium login flow
+- **[`corona10/goimagehash`](https://github.com/corona10/goimagehash)** — DCT perceptual image hashing (`pHash`)
+- **`gallery-dl` & `yt-dlp` patterns** — dynamic JS-bundle Polaris GraphQL `doc_id` discovery & optional `yt-dlp` fallback
+- **`offgram`-inspired offline gallery** — self-contained static `gallery.html` + loopback viewer
+- **Optional external companions** (detected via `PATH`, reported in `--doctor`): `ffmpeg`, `yt-dlp`, `exiftool`, `whisper-cli`/`whisper`
 
 ---
 
@@ -178,6 +211,14 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 | `--dry-run` / `--full-preview` | `false` | Preview profile/counts without downloading |
 | `--audit` / `--clean-temp` / `--organize` | `false` | Audit health, clean `.part`/`.temp`/`.ytdl`, organize folders |
 | `--doctor` / `--version` | `false` | Zero-network local diagnostics or version |
+| `--proxy URL` | `""` | HTTP/HTTPS/SOCKS5 proxy URL |
+| `--no-tls-fingerprint` | `false` | Disable Chrome uTLS/HTTP2 fingerprint client |
+| `--extract-audio` | `false` | Extract `.m4a` audio sidecars via optional FFmpeg |
+| `--embed-metadata` | `false` | Embed caption/date/location EXIF/XMP via optional ExifTool |
+| `--transcribe` | `false` | Transcribe videos to `.txt`/`.srt` via optional Whisper CLI |
+| `--hardlink-dedupe` | `false` | Hardlink duplicate Reels from `01_posts` into `02_reels` (0 extra bytes) |
+| `--ytdlp-fallback` | `false` | Fallback to optional `yt-dlp` if native media extraction fails |
+| `--no-gallery` | `false` | Skip generating offline `gallery.html` after archiving |
 | `--no-tui` / `--json` / `--no-color` | `false` | Disable TUI, emit JSON/JSONL, or disable ANSI color |
 | `-q, --quiet` / `-v, --verbose` | `false` | Control terminal verbosity |
 

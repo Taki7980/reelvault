@@ -46,8 +46,9 @@ func RenderCookiesVault(th Theme, jar *cookies.Jar, cursor int, rememberPath boo
 	}{
 		{"1", "Browse cookies.txt", "Pick a Netscape file from any drive"},
 		{"2", "Import from Firefox", "Safe 1-click read from a temp copy"},
-		{"3", "Clear Active Session", "Return to public mode (keeps file)"},
-		{"4", "Remember Path  " + remToggle, "Stores file path only, never secrets"},
+		{"3", "Interactive Browser Login", "Open browser window & auto-save cookies"},
+		{"4", "Clear Active Session", "Return to public mode (keeps file)"},
+		{"5", "Remember Path  " + remToggle, "Stores file path only, never secrets"},
 	}
 	for i, opt := range options {
 		line := fmt.Sprintf("%s   %-30s  %s", th.MenuKey.Render(opt.key), opt.name, th.Muted.Render(opt.desc))

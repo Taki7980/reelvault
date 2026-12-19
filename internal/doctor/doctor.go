@@ -37,6 +37,10 @@ type Options struct {
 	HasSessionID   bool
 	AuthSource     string
 	FFmpegPath     string
+	YTDLPPath      string
+	ExifToolPath   string
+	WhisperPath    string
+	TLSProfile     string
 	IsTTY          bool
 	ColorEnabled   bool
 	Drives         []string
@@ -74,8 +78,16 @@ func Run(opts Options) []Check {
 	// 4. SQLite engine
 	checks = append(checks, checkSQLite())
 
-	// 5. FFmpeg (optional)
+	// 5. Optional companion tools
 	checks = append(checks, checkFFmpeg(opts.FFmpegPath))
+	checks = append(checks, checkOptionalTool("yt-dlp", "yt-dlp", opts.YTDLPPath, "optional fallback engine"))
+	checks = append(checks, checkOptionalTool("ExifTool", "exiftool", opts.ExifToolPath, "optional EXIF/XMP embedding"))
+	checks = append(checks, checkOptionalTool("Whisper", "whisper-cli", opts.WhisperPath, "optional audio transcription"))
+	tlsDetail := "standard Go net/http"
+	if strings.TrimSpace(opts.TLSProfile) != "" {
+		tlsDetail = opts.TLSProfile
+	}
+	checks = append(checks, Check{Name: "TLS Fingerprint", Status: StatusInfo, Detail: tlsDetail})
 
 	// 6. Auth / Cookies (never leaks cookie values)
 	checks = append(checks, checkAuth(opts))
@@ -137,8 +149,24 @@ func checkSQLite() Check {
 	return Check{
 		Name:   "SQLite Engine",
 		Status: StatusOK,
-		Detail: fmt.Sprintf("modernc.org/sqlite (%s)", version),
+		Detail: fmt.Sprintf("modernc.org/sqlite (%s, FTS5 enabled)", version),
 	}
+}
+
+func checkOptionalTool(label, binName, configuredPath, note string) Check {
+	path := strings.TrimSpace(configuredPath)
+	if path == "" {
+		if found, err := exec.LookPath(binName); err == nil {
+			path = found
+		}
+	}
+	if path == "" {
+		return Check{Name: label, Status: StatusInfo, Detail: fmt.Sprintf("not found (%s)", note)}
+	}
+	if _, err := os.Stat(path); err != nil {
+		return Check{Name: label, Status: StatusInfo, Detail: fmt.Sprintf("not found at %s (%s)", path, note)}
+	}
+	return Check{Name: label, Status: StatusOK, Detail: path}
 }
 
 func checkFFmpeg(configuredPath string) Check {
