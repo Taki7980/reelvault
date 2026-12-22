@@ -398,13 +398,24 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 			cachedPosts = items
 		case "reels":
+			useAuthReelsGQL := false
 			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
 				if usedPublicWeb {
 					return c.FetchPublicReelsPage(ctx, prof.Username, cur)
 				}
+				if useAuthReelsGQL {
+					return c.FetchAuthPolarisReelsPage(ctx, prof.ID, prof.Username, cur)
+				}
 				doc, err := c.FetchClipsPage(ctx, prof.ID, cur)
 				if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
-					if gDoc, gErr := c.FetchAuthPolarisReelsPage(ctx, prof.ID, prof.Username, cur); gErr == nil {
+					// Switching from REST to GraphQL mid-pagination requires a GraphQL cursor, so start from head;
+					// collectPagedSection's seen map deduplicates already-collected reels.
+					gCur := cur
+					if gCur != "" {
+						gCur = ""
+					}
+					if gDoc, gErr := c.FetchAuthPolarisReelsPage(ctx, prof.ID, prof.Username, gCur); gErr == nil {
+						useAuthReelsGQL = true
 						return gDoc, nil
 					}
 				}
@@ -584,7 +595,11 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			if fetchErr == nil {
 				fetchErr = fmt.Errorf("missing full media for %d items. Retry to finish", hydrateFailed)
 			}
-			toDownload = slices.DeleteFunc(toDownload, func(it MediaItem) bool { return it.NeedsDetail })
+			// Keep photos/carousels that already have downloadable media URLs; only drop items
+			// with no usable media (e.g. unhydrated videos that only have a thumbnail image).
+			toDownload = slices.DeleteFunc(toDownload, func(it MediaItem) bool {
+				return it.NeedsDetail && !hasDownloadableMedia(it)
+			})
 		}
 
 		// Adjust total expected dynamically as real counts are discovered
@@ -1086,9 +1101,16 @@ func (c *Client) hydrateMediaDetails(
 				fmt.Sprintf("Loading full-resolution details (%d/%d)...", d, need))
 		}
 		var full MediaItem
+		var bestPartial MediaItem
 		var err error
 		if c.IsAuthenticated() {
-			if id := asInt64(orig.MediaID); id > 0 {
+			id := asInt64(orig.MediaID)
+			if id == 0 && orig.Shortcode != "" {
+				if derived, sErr := target.ShortcodeToMediaID(orig.Shortcode); sErr == nil {
+					id = derived
+				}
+			}
+			if id > 0 {
 				doc, detailErr := c.FetchMediaInfo(ctx, id)
 				if rverrors.IsRestriction(detailErr) || rverrors.CategoryOf(detailErr) == rverrors.CatRateLimited {
 					failed.Add(1)
@@ -1096,41 +1118,75 @@ func (c *Client) hydrateMediaDetails(
 				}
 				if detailErr == nil {
 					media, _, _ := ParseFeedResponse(doc, sec)
-					if len(media) > 0 && !media[0].NeedsDetail {
-						full = media[0]
+					if len(media) > 0 {
+						if !media[0].NeedsDetail {
+							full = media[0]
+						} else if len(media[0].Slides) > len(bestPartial.Slides) {
+							bestPartial = media[0]
+						}
 					}
 				}
 			}
 		}
 		if full.PostID == "" {
-			full, err = c.FetchPublicMediaDetail(ctx, orig.MediaID, orig.Shortcode, sec)
+			cand, pubErr := c.FetchPublicMediaDetail(ctx, orig.MediaID, orig.Shortcode, sec)
+			if pubErr == nil && !cand.NeedsDetail {
+				full = cand
+			} else {
+				err = pubErr
+				if pubErr == nil && len(cand.Slides) > len(bestPartial.Slides) {
+					bestPartial = cand
+				}
+			}
+		}
+		sameItem := func(cand MediaItem) bool {
+			if orig.PostID == "" || cand.PostID == "" || orig.PostID == cand.PostID {
+				return true
+			}
+			return orig.Shortcode != "" && cand.Shortcode != "" && orig.Shortcode == cand.Shortcode
+		}
+		mergeMeta := func(dst *MediaItem) {
+			if dst.PostID == "" {
+				dst.PostID = orig.PostID
+			}
+			if dst.MediaID == "" {
+				dst.MediaID = orig.MediaID
+			}
+			if dst.Caption == "" {
+				dst.Caption = orig.Caption
+			}
+			if dst.PlayCount == 0 {
+				dst.PlayCount = orig.PlayCount
+			}
+			if dst.LikeCount == 0 {
+				dst.LikeCount = orig.LikeCount
+			}
+			if dst.CommentCnt == 0 {
+				dst.CommentCnt = orig.CommentCnt
+			}
+			if dst.TakenAt.IsZero() {
+				dst.TakenAt = orig.TakenAt
+			}
+			if dst.ProductType == "" {
+				dst.ProductType = orig.ProductType
+			}
 		}
 		expectedSlides := max(int64(len(orig.Slides)), asInt64(orig.Raw["carousel_media_count"]),
 			int64(len(asSlice(orig.Raw["carousel_media"]))), int64(len(asSlice(nestedVal(orig.Raw, "edge_sidecar_to_children", "edges")))))
-		if err != nil || full.NeedsDetail || (orig.PostID != "" && orig.PostID != full.PostID) ||
+		if err != nil || full.PostID == "" || full.NeedsDetail || !sameItem(full) ||
 			int64(len(full.Slides)) < expectedSlides || (orig.IsVideo && !full.IsVideo) {
+			// If we retrieved a better partial payload (e.g. most slides of a carousel), keep its slides
+			// while still counting this item as partially hydrated.
+			if bestPartial.PostID != "" && sameItem(bestPartial) && len(bestPartial.Slides) > len(orig.Slides) &&
+				(!orig.IsVideo || hasDownloadableMedia(bestPartial)) {
+				mergeMeta(&bestPartial)
+				bestPartial.NeedsDetail = true
+				items[idx] = bestPartial
+			}
 			failed.Add(1)
 			return
 		}
-		// Preserve section and any grid metadata omitted by detail response.
-		if full.Caption == "" {
-			full.Caption = orig.Caption
-		}
-		if full.PlayCount == 0 {
-			full.PlayCount = orig.PlayCount
-		}
-		if full.LikeCount == 0 {
-			full.LikeCount = orig.LikeCount
-		}
-		if full.CommentCnt == 0 {
-			full.CommentCnt = orig.CommentCnt
-		}
-		if full.TakenAt.IsZero() {
-			full.TakenAt = orig.TakenAt
-		}
-		if full.ProductType == "" {
-			full.ProductType = orig.ProductType
-		}
+		mergeMeta(&full)
 		items[idx] = full
 	}
 
@@ -1182,18 +1238,44 @@ func (c *Client) collectPosts(
 	if !usedPublicWeb {
 		initialCursor = ""
 	}
+	useAuthGQL := false
 	return c.collectPagedSection(ctx, "posts", initial, initialCursor, opts, st, archiveSet, func(cursor string) (map[string]any, error) {
 		if usedPublicWeb {
 			return c.FetchPublicPostsPage(ctx, username, cursor)
 		}
+		if useAuthGQL {
+			return c.FetchAuthPolarisPostsPage(ctx, username, cursor)
+		}
 		doc, err := c.FetchUserFeedPage(ctx, userID, cursor)
 		if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
-			if gDoc, gErr := c.FetchAuthPolarisPostsPage(ctx, username, cursor); gErr == nil {
+			gCur := cursor
+			if gCur != "" {
+				gCur = ""
+			}
+			if gDoc, gErr := c.FetchAuthPolarisPostsPage(ctx, username, gCur); gErr == nil {
+				useAuthGQL = true
 				doc, err = gDoc, nil
 			}
 		}
 		return doc, err
 	}, onCount)
+}
+
+// hasDownloadableMedia reports whether an item has at least one real media URL to download
+// (preventing a video thumbnail from being saved as a substitute for a missing video).
+func hasDownloadableMedia(it MediaItem) bool {
+	if len(it.Slides) == 0 {
+		return false
+	}
+	if it.IsVideo && len(it.Slides) == 1 {
+		return it.Slides[0].Primary.URL != "" && it.Slides[0].Primary.IsVideo
+	}
+	for _, sl := range it.Slides {
+		if sl.Primary.URL != "" && (!sl.IsVideo || sl.Primary.IsVideo) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) collectPagedSection(

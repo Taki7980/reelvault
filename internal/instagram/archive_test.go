@@ -439,3 +439,113 @@ func TestUnknownFeedIsIncomplete(t *testing.T) {
 		t.Fatal("unrecognized page treated as a completed scan")
 	}
 }
+
+func TestHydrationFailureKeepsDownloadablePhotoAndSkipsVideoStub(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stub_user/":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<html><body>
+<script type="application/json">{"result":{"data":{"xig_user_by_username":{"pk":"77","username":"stub_user","all_media_count":2,"polaris_ordered_timeline_connection":{"edges":[
+{"node":{"pk":"5001","code":"IMG1","media_type":1,"display_uri":"` + srv.URL + `/media/img1.jpg"}},
+{"node":{"pk":"5002","code":"VID1","media_type":2,"display_uri":"` + srv.URL + `/media/vid1_thumb.jpg"}}
+],"page_info":{"end_cursor":"","has_next_page":false}}}}}}</script></body></html>`))
+		case "/media/img1.jpg":
+			_, _ = w.Write([]byte("PHOTO_BYTES"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
+	tgt, _ := target.ParseTarget("@stub_user")
+	res, err := cl.SyncTarget(context.Background(), tgt, SyncOptions{
+		OutputDir: t.TempDir(),
+		Sections:  []string{"posts"},
+		NoResume:  true,
+		NoGallery: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("SyncTarget error: %v", err)
+	}
+	if res.Downloaded != 1 {
+		t.Fatalf("expected photo stub to still download (Downloaded=1), got %d (errors=%v)", res.Downloaded, res.SectionErrors)
+	}
+	if res.Complete {
+		t.Fatal("expected incomplete result when hydration failed for stubs")
+	}
+	if res.SectionErrors["posts"] == "" {
+		t.Fatal("expected partial hydration warning in SectionErrors[posts]")
+	}
+}
+
+func TestAuthGraphQLFallbackSticksAcrossPages(t *testing.T) {
+	var restHits, gqlHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/feed/user/42/":
+			atomic.AddInt32(&restHits, 1)
+			http.Error(w, "temporary rest error", http.StatusInternalServerError)
+		case "/graphql/query":
+			hit := atomic.AddInt32(&gqlHits, 1)
+			_ = r.ParseForm()
+			vars := r.FormValue("variables")
+			if hit == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"xdt_api__v1__feed__user_timeline_graphql_connection": map[string]any{
+							"edges": []any{
+								map[string]any{"node": map[string]any{
+									"pk": "6001", "code": "P1", "media_type": 1,
+									"image_versions2": map[string]any{"candidates": []any{map[string]any{"url": "https://cdn.example/1.jpg", "width": 1080, "height": 1080}}},
+								}},
+							},
+							"page_info": map[string]any{"end_cursor": "GQL_CUR_2", "has_next_page": true},
+						},
+					},
+				})
+				return
+			}
+			if !strings.Contains(vars, "GQL_CUR_2") {
+				t.Errorf("expected GraphQL cursor GQL_CUR_2 on page 2, got vars=%s", vars)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"xdt_api__v1__feed__user_timeline_graphql_connection": map[string]any{
+						"edges": []any{
+							map[string]any{"node": map[string]any{
+								"pk": "6002", "code": "P2", "media_type": 1,
+								"image_versions2": map[string]any{"candidates": []any{map[string]any{"url": "https://cdn.example/2.jpg", "width": 1080, "height": 1080}}},
+							}},
+						},
+						"page_info": map[string]any{"end_cursor": "", "has_next_page": false},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	jar, err := cookies.ParseNetscape(strings.NewReader(".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\ts\n.instagram.com\tTRUE\t/\tTRUE\t2147483647\tcsrftoken\tc\n"), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, Cookies: jar, MaxRetries: 0})
+	cl.authDocIDs = map[string]string{authQueryPosts: "999999999999"}
+	cl.authLSD = "lsd_tok"
+
+	items, err := cl.collectPosts(context.Background(), 42, "demo", false, nil, "", true, SyncOptions{}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("collectPosts failed: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 posts across sticky GraphQL fallback, got %d", len(items))
+	}
+	if atomic.LoadInt32(&restHits) != 1 || atomic.LoadInt32(&gqlHits) != 2 {
+		t.Fatalf("expected restHits=1 gqlHits=2, got rest=%d gql=%d", restHits, gqlHits)
+	}
+}

@@ -125,11 +125,7 @@ func (c *Client) extractWebTokens(pageHTML string) {
 	if m := reLSDToken.FindStringSubmatch(pageHTML); len(m) == 2 && m[1] != "" {
 		c.webLSD = m[1]
 	}
-	for _, m := range reQueryID.FindAllStringSubmatch(pageHTML, -1) {
-		if len(m) != 3 {
-			continue
-		}
-		id, name := m[1], m[2]
+	for name, id := range extractQueryIDPairs(pageHTML) {
 		switch name {
 		case queryPostsTab:
 			c.postsDocID = id
@@ -139,6 +135,104 @@ func (c *Client) extractWebTokens(pageHTML string) {
 			c.postDetailDocID = id
 		}
 	}
+}
+
+// extractQueryIDPairs scans HTML/JS/JSON for Polaris queryID <-> queryName pairs
+// without breaking on nested braces inside "variables":{...} or alternate key order.
+func extractQueryIDPairs(src string) map[string]string {
+	out := make(map[string]string)
+	for _, m := range reQueryID.FindAllStringSubmatch(src, -1) {
+		if len(m) == 3 {
+			out[m[2]] = m[1]
+		}
+	}
+	const maxWindow = 4096
+	for idx := 0; idx < len(src); {
+		pos := strings.Index(src[idx:], `"queryID":"`)
+		if pos < 0 {
+			break
+		}
+		idStart := idx + pos + len(`"queryID":"`)
+		idEnd := idStart
+		for idEnd < len(src) && src[idEnd] >= '0' && src[idEnd] <= '9' {
+			idEnd++
+		}
+		if idEnd > idStart && idEnd < len(src) && src[idEnd] == '"' {
+			qid := src[idStart:idEnd]
+			limit := min(len(src), idEnd+maxWindow)
+			if name := findSiblingJSONString(src[idEnd+1:limit], "queryName", "name"); name != "" {
+				out[name] = qid
+			} else {
+				backStart := max(0, idx+pos-maxWindow)
+				if name := findReverseSiblingJSONString(src[backStart:idx+pos], "queryName", "name"); name != "" {
+					out[name] = qid
+				}
+			}
+		}
+		idx = idEnd + 1
+	}
+	return out
+}
+
+// findSiblingJSONString scans forward at brace depth 0 for `"key":"value"` before exiting the enclosing object.
+func findSiblingJSONString(s string, keys ...string) string {
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth == 0 {
+				return ""
+			}
+			depth--
+		case '"':
+			if depth == 0 {
+				for _, k := range keys {
+					prefix := `"` + k + `":"`
+					if strings.HasPrefix(s[i:], prefix) {
+						vStart := i + len(prefix)
+						vEnd := strings.IndexByte(s[vStart:], '"')
+						if vEnd > 0 {
+							return s[vStart : vStart+vEnd]
+						}
+					}
+				}
+			}
+			inStr = true
+		}
+	}
+	return ""
+}
+
+// findReverseSiblingJSONString scans backward from a key inside the same JSON object for a preceding sibling key.
+func findReverseSiblingJSONString(s string, keys ...string) string {
+	depth := 0
+	for i := len(s) - 1; i >= 0; i-- {
+		switch s[i] {
+		case '}', ']':
+			depth++
+		case '{', '[':
+			if depth == 0 {
+				return findSiblingJSONString(s[i+1:], keys...)
+			}
+			depth--
+		}
+	}
+	return ""
 }
 
 // postPublicGraphQL executes a dynamic Polaris GraphQL POST using the tokens extracted from HTML.
@@ -251,23 +345,34 @@ func (c *Client) FetchPublicProfilePage(ctx context.Context, username string) (*
 
 	var prof *ProfileInfo
 	var items []MediaItem
+	seen := make(map[string]int)
 	var endCursor string
 	var hasNext bool
 
 	for _, doc := range extractEmbeddedResultDocs(pageHTML) {
 		user := nestedMap(doc, "data", "xig_user_by_username")
-		if user == nil {
-			continue
-		}
-		if prof == nil && asString(user["username"]) != "" {
+		if user != nil && prof == nil && asString(user["username"]) != "" {
 			prof, _, _, _ = ParseProfileFromWebInfo(doc)
 		}
-		if conn := nestedMap(user, "polaris_ordered_timeline_connection"); conn != nil {
+		hasPostsConn := nestedMap(user, "polaris_ordered_timeline_connection") != nil ||
+			nestedMap(doc, "data", "xdt_api__v1__feed__user_timeline_graphql_connection") != nil
+		if hasPostsConn {
 			batch, nc, more := ParseFeedResponse(doc, "posts")
-			if len(batch) > 0 {
-				items = batch
+			for _, it := range batch {
+				if idx, ok := seen[it.PostID]; ok {
+					if items[idx].NeedsDetail && !it.NeedsDetail {
+						items[idx] = it
+					}
+					continue
+				}
+				seen[it.PostID] = len(items)
+				items = append(items, it)
+			}
+			if nc != "" {
 				endCursor = nc
-				hasNext = more
+			}
+			if more {
+				hasNext = true
 			}
 		}
 	}
@@ -328,9 +433,21 @@ func (c *Client) FetchPublicReelsPage(ctx context.Context, username, cursor stri
 			return nil, err
 		}
 		for _, doc := range extractEmbeddedResultDocs(pageHTML) {
-			if nestedMap(doc, "data", "xig_user_by_username", "polaris_clips_connection") != nil {
+			if nestedMap(doc, "data", "xig_user_by_username", "polaris_clips_connection") != nil ||
+				nestedMap(doc, "data", "xdt_api__v1__clips__user__connection_v2") != nil {
 				return doc, nil
 			}
+		}
+		// Fallback: if SSR HTML omitted the clips payload but exposed reelsDocID, query GraphQL directly.
+		c.rateMu.Lock()
+		docID := c.reelsDocID
+		c.rateMu.Unlock()
+		if docID != "" {
+			vars := map[string]any{
+				"first":    12,
+				"username": username,
+			}
+			return c.postPublicGraphQL(ctx, queryReelsTab, docID, c.baseURL+"/"+url.PathEscape(username)+"/reels/", vars)
 		}
 		return nil, fmt.Errorf("Instagram did not return a Reels feed")
 	}
@@ -349,7 +466,9 @@ func (c *Client) FetchPublicReelsPage(ctx context.Context, username, cursor stri
 	vars := map[string]any{
 		"first":    12,
 		"username": username,
-		"after":    cursor,
+	}
+	if cursor != "" {
+		vars["after"] = cursor
 	}
 	return c.postPublicGraphQL(ctx, queryReelsTab, docID, c.baseURL+"/"+url.PathEscape(username)+"/reels/", vars)
 }
@@ -365,9 +484,20 @@ func (c *Client) FetchPublicMediaDetail(ctx context.Context, mediaID, shortcode,
 	hasLSD := c.webLSD != ""
 	c.rateMu.Unlock()
 
+	pathPrefix := "/p/"
+	if section == "reels" {
+		pathPrefix = "/reel/"
+	}
 	ref := c.baseURL + "/"
 	if shortcode != "" {
-		ref = c.baseURL + "/p/" + url.PathEscape(shortcode) + "/"
+		ref = c.baseURL + pathPrefix + url.PathEscape(shortcode) + "/"
+	}
+
+	var bestPartial MediaItem
+	keepBest := func(cand MediaItem) {
+		if len(cand.Slides) > len(bestPartial.Slides) {
+			bestPartial = cand
+		}
 	}
 
 	// Fast path: lightweight GraphQL JSON POST when we already learned postDetailDocID + LSD.
@@ -376,23 +506,40 @@ func (c *Client) FetchPublicMediaDetail(ctx context.Context, mediaID, shortcode,
 			"media_id": mediaID,
 		})
 		if err == nil {
-			if it, ok := parsePolarisMediaDetail(doc, section); ok {
+			if it, complete := parsePolarisMediaDetail(doc, section); complete {
 				return it, nil
+			} else if len(it.Slides) > 0 {
+				keepBest(it)
 			}
 		}
 	}
 
-	// Second path: GET /p/{shortcode}/ (also bootstraps postDetailDocID + LSD for all remaining posts!).
+	// Second path: GET /p/{shortcode}/ (or /reel/{shortcode}/ for reels), also bootstrapping postDetailDocID + LSD.
 	if shortcode != "" {
-		pageHTML, err := c.fetchPublicHTML(ctx, "/p/"+url.PathEscape(shortcode)+"/")
-		if err == nil {
+		paths := []string{"/p/" + url.PathEscape(shortcode) + "/"}
+		if section == "reels" {
+			paths = []string{"/reel/" + url.PathEscape(shortcode) + "/", "/p/" + url.PathEscape(shortcode) + "/"}
+		}
+		for _, p := range paths {
+			pageHTML, err := c.fetchPublicHTML(ctx, p)
+			if err != nil {
+				continue
+			}
 			for _, doc := range extractEmbeddedResultDocs(pageHTML) {
-				if it, ok := parsePolarisMediaDetail(doc, section); ok {
+				if it, complete := parsePolarisMediaDetail(doc, section); complete {
 					return it, nil
+				} else if len(it.Slides) > 0 {
+					keepBest(it)
 				}
 			}
+			c.rateMu.Lock()
+			gotDocID := c.postDetailDocID != ""
+			c.rateMu.Unlock()
+			if gotDocID || len(bestPartial.Slides) > 0 {
+				break
+			}
 		}
-		// Retry fast GraphQL path now that /p/{shortcode}/ populated postDetailDocID.
+		// Retry fast GraphQL path now that SSR HTML populated postDetailDocID.
 		c.rateMu.Lock()
 		docID = c.postDetailDocID
 		c.rateMu.Unlock()
@@ -401,27 +548,41 @@ func (c *Client) FetchPublicMediaDetail(ctx context.Context, mediaID, shortcode,
 				"media_id": mediaID,
 			})
 			if err == nil {
-				if it, ok := parsePolarisMediaDetail(doc, section); ok {
+				if it, complete := parsePolarisMediaDetail(doc, section); complete {
 					return it, nil
+				} else if len(it.Slides) > 0 {
+					keepBest(it)
 				}
 			}
 		}
 
-		// Third path: /p/{shortcode}/embed/captioned/ fallback when GraphQL and SSR both miss.
+		// Third path: /p/{shortcode}/embed/captioned/ (and /reel/ fallback) when GraphQL and SSR both miss.
 		if it, ok := c.fetchEmbedMedia(ctx, shortcode, section); ok {
 			return it, nil
 		}
 	}
 
+	if len(bestPartial.Slides) > 0 {
+		return bestPartial, nil
+	}
 	return MediaItem{}, rverrors.New(rverrors.CatNotFound, fmt.Sprintf("could not load full-resolution details for media %s", firstNonEmpty(shortcode, mediaID)), nil)
 }
 
 func (c *Client) fetchEmbedMedia(ctx context.Context, shortcode, section string) (MediaItem, bool) {
-	pageHTML, err := c.fetchPublicHTML(ctx, "/p/"+url.PathEscape(shortcode)+"/embed/captioned/")
-	if err != nil {
-		return MediaItem{}, false
+	paths := []string{"/p/" + url.PathEscape(shortcode) + "/embed/captioned/"}
+	if section == "reels" {
+		paths = append([]string{"/reel/" + url.PathEscape(shortcode) + "/embed/captioned/"}, paths...)
 	}
-	return parseEmbedHTML(pageHTML, section)
+	for _, p := range paths {
+		pageHTML, err := c.fetchPublicHTML(ctx, p)
+		if err != nil {
+			continue
+		}
+		if it, ok := parseEmbedHTML(pageHTML, section); ok {
+			return it, true
+		}
+	}
+	return MediaItem{}, false
 }
 
 func parseEmbedHTML(pageHTML, section string) (MediaItem, bool) {
@@ -472,6 +633,11 @@ func parsePolarisMediaDetail(doc map[string]any, section string) (MediaItem, boo
 		node = nestedMap(doc, "data", "xig_polaris_media")
 	}
 	if node == nil {
+		if items := asSlice(nestedVal(doc, "data", "xdt_api__v1__media__shortcode__web_info", "items")); len(items) > 0 {
+			node = asMap(items[0])
+		}
+	}
+	if node == nil {
 		return MediaItem{}, false
 	}
 	it, ok := ParseMediaNode(node, section)
@@ -491,7 +657,11 @@ func extractEmbeddedResultDocs(pageHTML string) []map[string]any {
 	var results []map[string]any
 	for _, m := range matches {
 		raw := m[1]
-		if !strings.Contains(raw, "xig_user_by_username") && !strings.Contains(raw, "xig_polaris_media") {
+		if !strings.Contains(raw, "xig_user_by_username") &&
+			!strings.Contains(raw, "xig_polaris_media") &&
+			!strings.Contains(raw, "xdt_api__v1__feed__user_timeline_graphql_connection") &&
+			!strings.Contains(raw, "xdt_api__v1__clips__user__connection_v2") &&
+			!strings.Contains(raw, "xdt_api__v1__media__shortcode__web_info") {
 			continue
 		}
 		var root any
@@ -510,7 +680,11 @@ func collectResultMaps(v any, out *[]map[string]any) {
 	case map[string]any:
 		if res := nestedMap(cur, "result"); res != nil {
 			if data := nestedMap(res, "data"); data != nil {
-				if data["xig_user_by_username"] != nil || data["xig_polaris_media"] != nil {
+				if data["xig_user_by_username"] != nil ||
+					data["xig_polaris_media"] != nil ||
+					data["xdt_api__v1__feed__user_timeline_graphql_connection"] != nil ||
+					data["xdt_api__v1__clips__user__connection_v2"] != nil ||
+					data["xdt_api__v1__media__shortcode__web_info"] != nil {
 					*out = append(*out, res)
 				}
 			}

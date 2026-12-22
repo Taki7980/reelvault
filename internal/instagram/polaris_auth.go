@@ -108,10 +108,8 @@ func (c *Client) extractAuthTokens(pageHTML string) (profileID int64) {
 	if m := reProfileID.FindStringSubmatch(pageHTML); len(m) >= 2 {
 		profileID = asInt64(firstNonEmpty(m[1], m[2]))
 	}
-	for _, m := range reQueryID.FindAllStringSubmatch(pageHTML, -1) {
-		if len(m) == 3 {
-			c.authDocIDs[m[2]] = m[1]
-		}
+	for name, id := range extractQueryIDPairs(pageHTML) {
+		c.authDocIDs[name] = id
 	}
 	return profileID
 }
@@ -359,7 +357,7 @@ func (c *Client) FetchAuthPolarisPostsPage(ctx context.Context, username, cursor
 	}
 	vars := map[string]any{
 		"data": map[string]any{
-			"count": 12,
+			"count":                             12,
 			"include_reel_media_seen_timestamp": true,
 			"include_relationship_info":         true,
 			"latest_besties_reel_media":         true,

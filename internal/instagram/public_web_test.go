@@ -219,3 +219,63 @@ func TestEmbedCaptionedFallbackAndParallelHydrationCount(t *testing.T) {
 		t.Fatal("expected second item to remain NeedsDetail on failure")
 	}
 }
+
+func TestExtractQueryIDPairsNestedVariablesAndReversedOrder(t *testing.T) {
+	html := `<script>
+var a = {"queryID":"111222333","variables":{"data":{"count":12,"nested":{"x":1}},"username":"demo"},"queryName":"PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery"};
+var b = {"queryName":"PolarisLoggedOutDesktopWWWProfileReelsTabContentQuery","variables":{"filter":{"all":true}},"queryID":"444555666"};
+var c = {"queryID":"777888999","name":"PolarisLoggedOutDesktopWWWPostRootContentQuery"};
+</script>`
+
+	cl := NewClient(ClientOptions{})
+	cl.extractWebTokens(html)
+	if cl.postsDocID != "111222333" {
+		t.Fatalf("postsDocID = %q, want 111222333", cl.postsDocID)
+	}
+	if cl.reelsDocID != "444555666" {
+		t.Fatalf("reelsDocID = %q, want 444555666", cl.reelsDocID)
+	}
+	if cl.postDetailDocID != "777888999" {
+		t.Fatalf("postDetailDocID = %q, want 777888999", cl.postDetailDocID)
+	}
+}
+
+func TestPublicReelsFallbackToGraphQLWhenSSROmitsClips(t *testing.T) {
+	var gqlHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/demo/reels/":
+			_, _ = w.Write([]byte(`<html><body><script>var x=["LSD",[],{"token":"lsd1"}]; var q={"queryID":"555666","variables":{"data":{"page_size":12}},"queryName":"PolarisLoggedOutDesktopWWWProfileReelsTabContentQuery"};</script></body></html>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/graphql":
+			gqlHits++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"xig_user_by_username": map[string]any{
+						"polaris_clips_connection": map[string]any{
+							"edges": []any{
+								map[string]any{"node": map[string]any{
+									"pk": "3001", "code": "RL1", "media_type": 2,
+									"video_versions": []any{map[string]any{"type": 101, "url": "https://cdn.example/rl1.mp4"}},
+								}},
+							},
+							"page_info": map[string]any{"end_cursor": "", "has_next_page": false},
+						},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
+	doc, err := cl.FetchPublicReelsPage(context.Background(), "demo", "")
+	if err != nil {
+		t.Fatalf("FetchPublicReelsPage failed: %v", err)
+	}
+	items, _, _ := ParseFeedResponse(doc, "reels")
+	if gqlHits != 1 || len(items) != 1 || items[0].PostID != "3001" {
+		t.Fatalf("expected 1 reel via GraphQL fallback, gqlHits=%d items=%+v", gqlHits, items)
+	}
+}
