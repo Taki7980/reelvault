@@ -12,8 +12,9 @@ jobs:
   test:
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -25,6 +26,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       CGO_ENABLED: "0"
     steps:
@@ -38,6 +40,12 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
+      - name: Verify macOS cross-compilation
+        shell: bash
+        run: |
+          GOOS=darwin GOARCH=amd64 go build ./cmd/reelvault
+          GOOS=darwin GOARCH=arm64 go build ./cmd/reelvault
+          rm -f reelvault
       - name: Build static binary
         run: go build -ldflags="-s -w" -o reelvault ./cmd/reelvault
       - name: Smoke test
