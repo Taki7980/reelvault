@@ -47,6 +47,7 @@ type Config struct {
 func Defaults() Config {
 	return Config{
 		DefaultOutput:  defaultOutputDir,
+		NoZip:          true,
 		Mode:           defaultMode,
 		MaxWorkers:     defaultMaxWorkers,
 		DelaySeconds:   defaultDelaySecond,

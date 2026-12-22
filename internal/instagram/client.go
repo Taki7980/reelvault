@@ -469,16 +469,6 @@ func (c *Client) FetchSavedPage(ctx context.Context, maxID string) (map[string]a
 	return c.GetJSON(ctx, "/api/v1/feed/saved/posts/?"+q.Encode())
 }
 
-// FetchRepostsPage fetches one page of /api/v1/feed/user/{user_id}/reposts/ (when exposed by web API).
-func (c *Client) FetchRepostsPage(ctx context.Context, userID int64, maxID string) (map[string]any, error) {
-	q := url.Values{}
-	q.Set("count", "12")
-	if maxID != "" {
-		q.Set("max_id", maxID)
-	}
-	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/feed/user/%d/reposts/?%s", userID, q.Encode()))
-}
-
 // FetchMediaInfo fetches /api/v1/media/{media_id}/info/ for a single post, Reel, or TV item.
 func (c *Client) FetchMediaInfo(ctx context.Context, mediaID int64) (map[string]any, error) {
 	return c.GetJSON(ctx, fmt.Sprintf("/api/v1/media/%d/info/", mediaID))

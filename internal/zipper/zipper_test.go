@@ -96,13 +96,13 @@ func TestCreateArchiveCancelPreservesPreviousZip(t *testing.T) {
 }
 
 func TestFormatRemaining(t *testing.T) {
-	if got := FormatRemaining(58, 100); got != "We have 42% of 100% remaining" {
+	if got := FormatRemaining(58, 100); got != "42% remaining" {
 		t.Errorf("got %q", got)
 	}
-	if got := FormatRemaining(0, 0); got != "We have 0% of 100% remaining" {
+	if got := FormatRemaining(0, 0); got != "0% remaining" {
 		t.Errorf("got %q", got)
 	}
-	if got := FormatRemaining(100, 100); got != "We have 0% of 100% remaining" {
+	if got := FormatRemaining(100, 100); got != "0% remaining" {
 		t.Errorf("got %q", got)
 	}
 }

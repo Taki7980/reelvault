@@ -76,12 +76,12 @@ func TestLoopGuardBreaksCyclicCursors(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
-	items, err := c.collectPagedSection(context.Background(), "posts", "", SyncOptions{}, nil, nil,
+	items, err := c.collectPagedSection(context.Background(), "posts", nil, "", SyncOptions{}, nil, nil,
 		func(cur string) (map[string]any, error) {
 			return c.FetchUserFeedPage(context.Background(), 123, cur)
-		}, nil, nil)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		}, nil)
+	if err == nil {
+		t.Fatal("cyclic pagination should report incomplete results")
 	}
 	if len(items) != 1 {
 		t.Fatalf("expected 1 unique item, got %d", len(items))

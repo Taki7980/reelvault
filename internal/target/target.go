@@ -12,9 +12,9 @@ import (
 
 // Section name sets matching ReelVault conventions.
 var (
-	AllSections           = []string{"profile", "posts", "reels", "stories", "highlights", "reposts", "tagged", "igtv", "saved"}
+	AllSections           = []string{"profile", "posts", "reels", "stories", "highlights", "tagged", "igtv", "saved"}
 	PublicDefaultSections = []string{"profile", "posts", "reels"}
-	AuthDefaultSections   = []string{"profile", "posts", "reels", "stories", "highlights", "reposts"}
+	AuthDefaultSections   = []string{"profile", "posts", "reels", "stories", "highlights"}
 	AuthOnlySections      = []string{"stories", "highlights", "tagged", "igtv", "saved"}
 )
 
@@ -356,17 +356,13 @@ func ParseSections(spec string) ([]string, error) {
 }
 
 // ResolveSections determines the final ordered list of sections to fetch based on
-// explicit includes/excludes, authentication state, and whether the target is the
-// authenticated user's own account.
-func ResolveSections(include, exclude []string, authenticated, isOwnAccount bool) []string {
+// explicit includes/excludes and authentication state.
+func ResolveSections(include, exclude []string, authenticated bool) []string {
 	var base []string
 	if len(include) > 0 {
 		base = append(base, include...)
 	} else if authenticated {
 		base = append(base, AuthDefaultSections...)
-		if isOwnAccount {
-			base = append(base, "saved")
-		}
 	} else {
 		base = append(base, PublicDefaultSections...)
 	}

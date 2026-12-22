@@ -260,7 +260,7 @@ func TestSyncDoneAutoRedirectsToMenuWithPopup(t *testing.T) {
 	if m.scr != screenSummary || cmd == nil {
 		t.Fatalf("expected screenSummary + auto-redirect tick cmd, got scr=%v cmd=%v", m.scr, cmd)
 	}
-	if !strings.Contains(m.popupTitle, "Successfully Loaded") {
+	if !strings.Contains(m.popupTitle, "Archive complete") {
 		t.Fatalf("expected success popup title, got %q", m.popupTitle)
 	}
 
@@ -271,7 +271,7 @@ func TestSyncDoneAutoRedirectsToMenuWithPopup(t *testing.T) {
 		t.Fatalf("expected auto-redirect to screenMenu, got %v", m.scr)
 	}
 	view := m.View().Content
-	if !strings.Contains(view, "Successfully Loaded") || !strings.Contains(view, "@heymemo_") {
+	if !strings.Contains(view, "Archive complete") || !strings.Contains(view, "@heymemo_") {
 		t.Fatalf("expected popup overlay visible on menu:\n%s", view)
 	}
 
@@ -280,5 +280,17 @@ func TestSyncDoneAutoRedirectsToMenuWithPopup(t *testing.T) {
 	m = next.(Model)
 	if m.scr != screenMenu || m.popupTitle != "" {
 		t.Fatalf("expected popup dismissed on menu, got scr=%v title=%q", m.scr, m.popupTitle)
+	}
+}
+
+func TestPreviewFormatSwitch(t *testing.T) {
+	m := NewModel("test", config.Defaults(), &cookies.Jar{SourceKind: cookies.SourceNone}, true)
+	m.scr = screenPreview
+	for _, folder := range []bool{false, true} {
+		next, _ := m.Update(keyMsg('z'))
+		m = next.(Model)
+		if m.cfg.NoZip != folder || m.scr != screenPreview {
+			t.Fatalf("folder=%v screen=%v", m.cfg.NoZip, m.scr)
+		}
 	}
 }

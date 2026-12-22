@@ -271,10 +271,10 @@ func hasSkipSuffix(name string) bool {
 	return false
 }
 
-// FormatRemaining formats the remaining percentage as e.g. "We have 42% of 100% remaining".
+// FormatRemaining formats the remaining percentage as e.g. "42% remaining".
 func FormatRemaining(done, total int64) string {
 	if total <= 0 {
-		return "We have 0% of 100% remaining"
+		return "0% remaining"
 	}
 	if done < 0 {
 		done = 0
@@ -290,5 +290,5 @@ func FormatRemaining(done, total int64) string {
 	if pct > 100 {
 		pct = 100
 	}
-	return fmt.Sprintf("We have %d%% of 100%% remaining", pct)
+	return fmt.Sprintf("%d%% remaining", pct)
 }

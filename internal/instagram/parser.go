@@ -76,18 +76,30 @@ func ParseProfileFromWebInfo(doc map[string]any) (*ProfileInfo, []MediaItem, str
 
 // ParseFeedResponse parses REST v1 feed responses (/feed/user/, /usertags/, /feed/saved/posts/, /clips/user/).
 func ParseFeedResponse(doc map[string]any, section string) (items []MediaItem, nextCursor string, moreAvailable bool) {
+	items, nextCursor, moreAvailable, _ = parseFeedPage(doc, section)
+	return
+}
+
+func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextCursor string, moreAvailable, valid bool) {
 	// REST v1 items array (posts, usertags, saved, clips)
 	rawItems := asSlice(doc["items"])
 	if len(rawItems) == 0 {
 		// Some GraphQL/saved endpoints nest under "data" or "media"
-		rawItems = asSlice(nestedVal(doc, "data", "items"))
+		if data := nestedMap(doc, "data"); data != nil && data["items"] != nil {
+			doc = data
+			rawItems = asSlice(doc["items"])
+		}
 	}
+	_, valid = doc["items"].([]any)
 	for _, entry := range rawItems {
 		m := asMap(entry)
 		if m == nil {
 			continue
 		}
 		// /clips/user/ wraps items in {"media": {...}}
+		if asBool(m["is_repost"]) || asBool(m["is_reshare"]) {
+			continue
+		}
 		if inner := nestedMap(m, "media"); inner != nil {
 			m = inner
 		}
@@ -99,14 +111,14 @@ func ParseFeedResponse(doc map[string]any, section string) (items []MediaItem, n
 	nextCursor = asString(doc["next_max_id"])
 	moreAvailable = asBool(doc["more_available"])
 	if pi := nestedMap(doc, "paging_info"); pi != nil {
-		if c := asString(pi["max_id"]); c != "" {
+		if c := firstNonEmpty(asString(pi["next_max_id"]), asString(pi["max_id"])); c != "" {
 			nextCursor = c
 		}
 		if pi["more_available"] != nil {
 			moreAvailable = asBool(pi["more_available"])
 		}
 	}
-	if !moreAvailable && nextCursor != "" {
+	if doc["more_available"] == nil && nestedVal(doc, "paging_info", "more_available") == nil && nextCursor != "" {
 		moreAvailable = true
 	}
 
@@ -120,15 +132,28 @@ func ParseFeedResponse(doc map[string]any, section string) (items []MediaItem, n
 			{"data", "xig_user_by_username", "polaris_clips_connection"},
 			{"data", "xdt_api__v1__feed__user_timeline_graphql_connection"},
 			{"data", "xdt_api__v1__clips__user__connection_v2"},
-			{"data", "xdt_api__v1__feed__user_reposts_graphql_connection"},
 		} {
+			key := path[len(path)-1]
+			if section == "reels" && !strings.Contains(key, "clips") && key != "edge_felix_video_timeline" {
+				continue
+			}
+			if section == "posts" && (strings.Contains(key, "clips") || key == "edge_felix_video_timeline" || key == "edge_media_collections") {
+				continue
+			}
 			conn := nestedMap(doc, path...)
 			if conn == nil {
 				continue
 			}
+			if _, ok := conn["edges"].([]any); !ok {
+				continue
+			}
+			valid = true
 			for _, edge := range asSlice(conn["edges"]) {
 				node := nestedMap(asMap(edge), "node")
 				if node == nil {
+					continue
+				}
+				if asBool(node["is_repost"]) || asBool(node["is_reshare"]) {
 					continue
 				}
 				if inner := nestedMap(node, "media"); inner != nil {
@@ -148,7 +173,7 @@ func ParseFeedResponse(doc map[string]any, section string) (items []MediaItem, n
 		}
 	}
 
-	return items, nextCursor, moreAvailable
+	return items, nextCursor, moreAvailable, valid
 }
 
 // ParseHighlightsTray parses /api/v1/highlights/{user_id}/highlights_tray/.
@@ -230,7 +255,7 @@ func ParseReelsMedia(doc map[string]any, section, highlightID string) []MediaIte
 
 // ParseMediaNode normalizes either a REST v1 or GraphQL media node into a MediaItem.
 func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
-	if m == nil {
+	if m == nil || asBool(m["is_repost"]) || asBool(m["is_reshare"]) {
 		return MediaItem{}, false
 	}
 	postID := firstNonEmpty(idString(m["pk"]), idString(m["id"]))
@@ -282,22 +307,22 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 	}
 
 	item := MediaItem{
-		Section:    section,
-		PostID:     postID,
-		MediaID:    postID,
-		Shortcode:  shortcode,
-		OwnerUser:  strings.ToLower(asString(owner["username"])),
-		OwnerID:    asInt64(owner["pk"], owner["id"]),
-		Caption:    caption,
+		Section:     section,
+		PostID:      postID,
+		MediaID:     postID,
+		Shortcode:   shortcode,
+		OwnerUser:   strings.ToLower(asString(owner["username"])),
+		OwnerID:     asInt64(owner["pk"], owner["id"]),
+		Caption:     caption,
 		TakenAt:     takenAt,
 		IsPinned:    isPinned,
 		ProductType: strings.ToLower(asString(m["product_type"])),
-		LikeCount:  firstNonZero(asInt64(m["like_count"]), asInt64(nestedVal(m, "edge_liked_by", "count")), asInt64(nestedVal(m, "edge_media_preview_like", "count"))),
-		CommentCnt: firstNonZero(asInt64(m["comment_count"]), asInt64(nestedVal(m, "edge_media_to_comment", "count"))),
-		ViewCount:  firstNonZero(asInt64(m["view_count"]), asInt64(m["video_view_count"])),
-		PlayCount:  asInt64(m["play_count"]),
-		Location:   location,
-		Raw:        m,
+		LikeCount:   firstNonZero(asInt64(m["like_count"]), asInt64(nestedVal(m, "edge_liked_by", "count")), asInt64(nestedVal(m, "edge_media_preview_like", "count"))),
+		CommentCnt:  firstNonZero(asInt64(m["comment_count"]), asInt64(nestedVal(m, "edge_media_to_comment", "count"))),
+		ViewCount:   firstNonZero(asInt64(m["view_count"]), asInt64(m["video_view_count"])),
+		PlayCount:   asInt64(m["play_count"]),
+		Location:    location,
+		Raw:         m,
 	}
 
 	// Carousels: REST carousel_media or GraphQL edge_sidecar_to_children
@@ -339,6 +364,11 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 		}
 	}
 
+	children := max(len(asSlice(m["carousel_media"])), len(asSlice(nestedVal(m, "edge_sidecar_to_children", "edges"))))
+	if children > 0 && len(item.Slides) > 0 {
+		item.NeedsDetail = len(item.Slides) < children || int64(len(item.Slides)) < asInt64(m["carousel_media_count"])
+		return item, true
+	}
 	if len(item.Slides) == 0 {
 		// Polaris grid stubs only expose display_uri + pk + code + media_type; mark NeedsDetail so
 		// the archiver hydrates full-res image_versions2 / carousel_media / video_versions.
@@ -357,16 +387,21 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 			}}
 			return item, true
 		}
+		if shortcode != "" || asInt64(m["media_type"]) != 0 {
+			item.NeedsDetail = true
+			item.IsVideo = asInt64(m["media_type"]) == 2 || asBool(m["is_video"])
+			return item, true
+		}
 		return MediaItem{}, false
 	}
 	// If a Polaris stub had media_type=8 (carousel) or video without full media arrays, hydrate it.
 	mt := asInt64(m["media_type"])
-	hasCarousel := len(asSlice(m["carousel_media"])) > 0 || len(asSlice(nestedVal(m, "edge_sidecar_to_children", "edges"))) > 0
 	hasVideoURLs := len(asSlice(m["video_versions"])) > 0 || asString(m["video_url"]) != ""
 	hasFullImages := nestedMap(m, "image_versions2") != nil || asString(m["display_url"]) != ""
-	if !hasCarousel && (mt == 8 || asInt64(m["carousel_media_count"]) > 1) {
+	if mt == 8 || asString(m["__typename"]) == "GraphSidecar" || asInt64(m["carousel_media_count"]) > 1 {
 		item.NeedsDetail = true
-	} else if mt == 2 && !hasVideoURLs {
+	} else if (mt == 2 || asBool(m["is_video"]) || asString(m["__typename"]) == "GraphVideo") && !hasVideoURLs {
+		item.IsVideo = true
 		item.NeedsDetail = true
 	} else if !hasFullImages && !hasVideoURLs {
 		item.NeedsDetail = true
@@ -399,8 +434,8 @@ func parseSingleSlide(m map[string]any, idx int) Slide {
 			slide.Primary = vid
 			return slide
 		}
-		// Fallback to thumbnail if no video URL present (rare/restricted)
-		slide.IsVideo = false
+		// A thumbnail cannot stand in for missing video media.
+		return slide
 	}
 	slide.Primary = thumb
 	return slide

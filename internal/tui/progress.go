@@ -13,8 +13,7 @@ import (
 	"github.com/Taki7980/reelvault/internal/instagram"
 )
 
-// FormatRemainingText returns the user-requested contextual phrasing:
-// e.g. "We have 42% of 100% remaining (58.0% complete)"
+// FormatRemainingText reports progress in a single line.
 func FormatRemainingText(donePct float64) string {
 	if math.IsNaN(donePct) || math.IsInf(donePct, 0) {
 		donePct = 0
@@ -25,11 +24,7 @@ func FormatRemainingText(donePct float64) string {
 	if donePct > 100 {
 		donePct = 100
 	}
-	remPct := 100.0 - donePct
-	if donePct >= 99.95 {
-		return "We have 0% of 100% remaining (Complete!)"
-	}
-	return fmt.Sprintf("We have %.0f%% of 100%% remaining (%.1f%% complete)", math.Ceil(remPct-0.05), donePct)
+	return fmt.Sprintf("%.1f%% complete", donePct)
 }
 
 // RenderContextualProgress renders a calm, high-clarity dual-bar progress card.
@@ -97,11 +92,8 @@ func RenderContextualProgress(th Theme, overallBar, fileBar progress.Model, ev i
 
 	// Active transfer section separated by a hairline rule
 	fileName := ev.CurrentFile
-	if fileName == "" {
-		fileName = ev.Message
-	}
-	if len(fileName) > barWidth-10 && barWidth > 14 {
-		fileName = fileName[:barWidth-13] + "..."
+	if len([]rune(fileName)) > barWidth-10 {
+		fileName = string([]rune(fileName)[:barWidth-13]) + "..."
 	}
 	if fileName != "" {
 		b.WriteString("\n\n" + th.RenderDivider(barWidth) + "\n")
@@ -116,7 +108,7 @@ func RenderContextualProgress(th Theme, overallBar, fileBar progress.Model, ev i
 		}
 		b.WriteString(th.Muted.Render(meta))
 	}
-	if ev.Message != "" && ev.CurrentFile != "" {
+	if ev.Message != "" {
 		b.WriteString("\n\n" + th.StatusInfo.Render(ev.Message))
 	}
 

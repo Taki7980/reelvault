@@ -1,6 +1,7 @@
 package instagram
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Taki7980/reelvault/internal/cookies"
 	rverrors "github.com/Taki7980/reelvault/internal/errors"
+	"github.com/Taki7980/reelvault/internal/store"
 	"github.com/Taki7980/reelvault/internal/target"
 )
 
@@ -32,6 +34,10 @@ func (s *sliceSink) OnProgress(ev ProgressEvent) {
 }
 
 func TestSyncProfileEndToEnd(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("LocalAppData", cache)
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("HOME", cache)
 	var srv *httptest.Server
 	var clipHits int32
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +63,7 @@ func TestSyncProfileEndToEnd(t *testing.T) {
 						"edge_follow":        map[string]any{"count": 42},
 						"edge_owner_to_timeline_media": map[string]any{
 							"count":     2,
-							"page_info": map[string]any{"has_next_page": true, "end_cursor": "CUR1"},
+							"page_info": map[string]any{"has_next_page": false},
 							"edges": []any{
 								map[string]any{"node": map[string]any{
 									"id":                 "1001",
@@ -92,11 +98,11 @@ func TestSyncProfileEndToEnd(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items": []any{
 					map[string]any{"media": map[string]any{
-						"pk":             "2001",
-						"code":           "REEL1",
-						"media_type":     2,
-						"taken_at":       1700000200,
-						"video_versions": []any{map[string]any{"url": srv.URL + "/media/reel1.mp4", "width": 1080, "height": 1920}},
+						"pk":              "2001",
+						"code":            "REEL1",
+						"media_type":      2,
+						"taken_at":        1700000200,
+						"video_versions":  []any{map[string]any{"url": srv.URL + "/media/reel1.mp4", "width": 1080, "height": 1920}},
 						"image_versions2": map[string]any{"candidates": []any{map[string]any{"url": srv.URL + "/media/reel1_thumb.jpg", "width": 1080, "height": 1920}}},
 					}},
 				},
@@ -184,11 +190,13 @@ func TestSyncProfileEndToEnd(t *testing.T) {
 	if res.Downloaded < 7 {
 		t.Fatalf("expected at least 7 downloaded files, got %d", res.Downloaded)
 	}
-	if res.ZipPath == "" {
-		t.Fatal("expected ZIP archive to be created")
+	entries, err := os.ReadDir(outDir)
+	if err != nil || len(entries) != 2 || res.ZipPath != "" {
+		t.Fatalf("expected only folder and requested manifest: %v %v", entries, err)
 	}
-	if _, err := os.Stat(res.ZipPath); err != nil {
-		t.Fatalf("zip file missing: %v", err)
+	paths, err := store.IndexPaths(outDir)
+	if err != nil || len(paths) != 1 || paths[0] != res.DBPath {
+		t.Fatalf("missing search index: %v %v", paths, err)
 	}
 	if _, err := os.Stat(res.ManifestPath); err != nil {
 		t.Fatalf("manifest file missing: %v", err)
@@ -198,6 +206,35 @@ func TestSyncProfileEndToEnd(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(res.ArchiveDir, "00_profile", "profile_info.txt")); err != nil {
 		t.Fatalf("profile_info.txt missing: %v", err)
+	}
+	zipRoot := t.TempDir()
+	res, err = client.SyncTarget(t.Context(), tgt, SyncOptions{OutputDir: zipRoot, ZipOnly: true, Sections: []string{"posts", "reels"}}, nil)
+	entries, readErr := os.ReadDir(zipRoot)
+	if err != nil || readErr != nil || !res.Complete || len(entries) != 1 || res.ArchiveDir != "" || res.GalleryPath != "" || res.DBPath != "" {
+		t.Fatalf("ZIP only: %v %v %v %v", err, readErr, res.SectionErrors, entries)
+	}
+	z, err := zip.OpenReader(res.ZipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer z.Close()
+	var slides, reels int
+	for _, f := range z.File {
+		if strings.Contains(f.Name, "sqlite") || strings.Contains(f.Name, ".state.json") {
+			t.Fatal(f.Name)
+		}
+		if strings.Contains(f.Name, "1002") && (strings.HasSuffix(f.Name, "01.jpg") || strings.HasSuffix(f.Name, "02.mp4")) {
+			slides++
+		}
+		if strings.Contains(f.Name, "02_reels") && strings.HasSuffix(f.Name, ".mp4") {
+			reels++
+		}
+	}
+	if slides != 2 || reels != 1 {
+		for _, f := range z.File {
+			t.Log(f.Name)
+		}
+		t.Fatalf("slides=%d reels=%d", slides, reels)
 	}
 	if len(sink.events) == 0 {
 		t.Fatal("expected progress events emitted")
@@ -327,13 +364,78 @@ func TestFailedDownloadMarksIncompleteAndSkipsZip(t *testing.T) {
 	c := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
 	tgt, _ := target.ParseTarget("@fail_user")
 	res, err := c.SyncTarget(context.Background(), tgt, SyncOptions{
-		OutputDir: t.TempDir(),
-		Sections:  []string{"posts"},
+		OutputDir: t.TempDir(), ZipOnly: true,
+		Sections: []string{"posts"},
 	}, nil)
 	if err != nil {
 		t.Fatalf("unexpected fatal err: %v", err)
 	}
 	if res.Complete || res.Failed != 1 || res.ZipPath != "" {
 		t.Fatalf("expected incomplete result with 1 failure and no ZIP, got complete=%v failed=%d zip=%q", res.Complete, res.Failed, res.ZipPath)
+	}
+}
+
+func TestPagedReelsContinuePastDuplicatePages(t *testing.T) {
+	calls := 0
+	items, err := new(Client).collectPagedSection(t.Context(), "reels", nil, "", SyncOptions{}, nil, nil, func(cursor string) (map[string]any, error) {
+		if calls > 0 && cursor != strconv.Itoa(calls) {
+			t.Fatalf("cursor %q", cursor)
+		}
+		calls++
+		id := "1"
+		if calls == 5 {
+			id = "2"
+		}
+		return map[string]any{"data": map[string]any{
+			"items":       []any{map[string]any{"media": map[string]any{"pk": id, "video_url": "https://example.org/file.mp4"}}, map[string]any{"is_repost": true, "media": map[string]any{"pk": "3", "display_url": "x.jpg"}}},
+			"paging_info": map[string]any{"next_max_id": strconv.Itoa(calls), "more_available": calls < 5},
+		}}, nil
+	}, nil)
+	if err != nil || calls != 5 || len(items) != 2 || items[1].PostID != "2" {
+		t.Fatalf("calls=%d items=%d err=%v", calls, len(items), err)
+	}
+}
+
+func TestUnresolvedCarouselNeedsDetail(t *testing.T) {
+	it, ok := ParseMediaNode(map[string]any{"pk": "1", "media_type": 8, "carousel_media": []any{
+		map[string]any{"pk": "2", "display_url": "photo.jpg"},
+		map[string]any{"pk": "3", "media_type": 2, "display_url": "preview.jpg"},
+	}}, "posts")
+	if !ok || !it.NeedsDetail || len(it.Slides) != 1 {
+		t.Fatalf("incomplete carousel accepted: %+v", it)
+	}
+}
+
+func TestZipFailurePreservesFiles(t *testing.T) {
+	root := t.TempDir()
+	opts := SyncOptions{ZipOnly: true, OutputDir: root}
+	dir, err := opts.archiveFolder("demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	media := filepath.Join(dir, "photo.jpg")
+	if err := os.WriteFile(media, []byte("photo"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(root, "demo.zip")
+	if err := os.Mkdir(dest, 0700); err != nil {
+		t.Fatal(err)
+	}
+	res := SyncResult{Complete: true, ArchiveDir: dir, SectionErrors: map[string]string{}}
+	res.finishZip(t.Context(), dest, nil)
+	if res.Complete || res.SectionErrors["zip"] == "" || res.ZipPath != "" {
+		t.Fatalf("ZIP failure lost: %+v", res)
+	}
+	if _, err := os.Stat(media); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnknownFeedIsIncomplete(t *testing.T) {
+	_, err := new(Client).collectPagedSection(t.Context(), "reels", nil, "", SyncOptions{}, nil, nil, func(string) (map[string]any, error) {
+		return map[string]any{"data": nil}, nil
+	}, nil)
+	if err == nil {
+		t.Fatal("unrecognized page treated as a completed scan")
 	}
 }

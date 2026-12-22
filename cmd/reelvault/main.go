@@ -51,6 +51,7 @@ type cliFlags struct {
 	noThumbnails       bool
 	noMetadata         bool
 	noZip              bool
+	format             string
 	flat               bool
 	manifest           bool
 	dryRun             bool
@@ -137,7 +138,7 @@ func run(args []string) int {
 	fs.StringVar(&f.cookiesFile, "cookies-file", "", "Netscape cookies.txt path (read in memory only)")
 	fs.StringVar(&f.cookiesFromBrowser, "cookies-from-browser", "", "Import browser cookies (firefox)")
 	fs.BoolVar(&f.noCookies, "no-cookies", false, "Ignore saved/env cookies and run public-only")
-	fs.StringVar(&f.include, "include", "", "Comma-separated sections (profile,posts,reels,stories,highlights,reposts,tagged,igtv,saved,all)")
+	fs.StringVar(&f.include, "include", "", "Comma-separated sections (profile,posts,reels,stories,highlights,tagged,igtv,saved,all)")
 	fs.StringVar(&f.exclude, "exclude", "", "Comma-separated sections to skip")
 	fs.StringVar(&f.since, "since", "", "Inclusive UTC start date (YYYY-MM-DD or RFC3339)")
 	fs.StringVar(&f.until, "until", "", "Inclusive UTC end date (YYYY-MM-DD or RFC3339)")
@@ -146,11 +147,12 @@ func run(args []string) int {
 	fs.BoolVar(&f.onlyPhotos, "only-photos", false, "Keep only photo posts")
 	fs.BoolVar(&f.allowPrivate, "allow-private", false, "Allow archiving followed private accounts when authenticated")
 	fs.BoolVar(&f.fastUpdate, "fast-update", false, "Stop scanning once archived non-pinned items are reached")
-	fs.BoolVar(&f.noResume, "no-resume", false, "Disable SQLite/cursor resume tracking")
+	fs.BoolVar(&f.noResume, "no-resume", false, "Disable the local search and update index")
 	fs.BoolVar(&f.dedupeReels, "dedupe-reels", false, "Skip Reels already archived under posts")
 	fs.BoolVar(&f.noThumbnails, "no-thumbnails", false, "Skip downloading video preview thumbnails")
 	fs.BoolVar(&f.noMetadata, "no-metadata", false, "Skip writing JSON sidecar metadata")
-	fs.BoolVar(&f.noZip, "no-zip", false, "Skip creating sibling <folder>.zip archive")
+	fs.BoolVar(&f.noZip, "no-zip", false, "Alias for --format folder")
+	fs.StringVar(&f.format, "format", "folder", "Save as folder or zip")
 	fs.BoolVar(&f.flat, "flat", false, "Keep flat layout instead of numbered folders")
 	fs.BoolVar(&f.manifest, "manifest", false, "Write <folder>.manifest.json run summary")
 	fs.BoolVar(&f.dryRun, "dry-run", false, "Inspect profile/counts without downloading")
@@ -182,7 +184,25 @@ func run(args []string) int {
 	fs.BoolVar(&f.ytdlpFallback, "ytdlp-fallback", false, "Fallback to optional yt-dlp if native media extraction fails")
 	fs.BoolVar(&f.noGallery, "no-gallery", false, "Skip generating offline gallery.html after archiving")
 
-	if err := fs.Parse(args); err != nil {
+	// Support both "reelvault --format zip @user" and "@user --format zip".
+	var rawTargets []string
+	for len(args) > 0 {
+		if err := fs.Parse(args); err != nil {
+			return 2
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			break
+		}
+		if n := len(args) - len(rest); n > 0 && args[n-1] == "--" {
+			rawTargets = append(rawTargets, rest...)
+			break
+		}
+		rawTargets = append(rawTargets, rest[0])
+		args = rest[1:]
+	}
+	if f.format != "folder" && f.format != "zip" || f.noZip && f.format == "zip" {
+		fmt.Fprintln(os.Stderr, "Choose --format folder or --format zip. --no-zip requires folder.")
 		return 2
 	}
 	if f.version {
@@ -374,7 +394,6 @@ func run(args []string) int {
 	}
 
 	// Collect CLI targets
-	rawTargets := fs.Args()
 	if f.fromFile != "" {
 		loaded, err := target.LoadTargetsFromFile(f.fromFile)
 		if err != nil {
@@ -386,6 +405,9 @@ func run(args []string) int {
 
 	// Interactive Vault TUI mode when no targets given and running in a TTY
 	if len(rawTargets) == 0 && isTTY && !f.noTUI {
+		if setFlags["format"] || f.noZip {
+			cfg.NoZip = f.format == "folder"
+		}
 		m := tui.NewModel(version.Version, cfg, jar, f.noColor)
 		p := tea.NewProgram(m)
 		if _, err := p.Run(); err != nil {
@@ -482,7 +504,7 @@ func run(args []string) int {
 
 		var secs []string
 		if len(incSecs) > 0 || len(excSecs) > 0 {
-			secs = target.ResolveSections(incSecs, excSecs, jar.IsAuthenticated(), false)
+			secs = target.ResolveSections(incSecs, excSecs, jar.IsAuthenticated())
 		}
 		opts := instagram.SyncOptions{
 			OutputDir:        f.output,
@@ -497,7 +519,7 @@ func run(args []string) int {
 			DedupeReels:      f.dedupeReels,
 			HardlinkDedupe:   f.hardlinkDedupe,
 			NoResume:         f.noResume,
-			NoZip:            f.noZip,
+			ZipOnly:          f.format == "zip",
 			NoThumbnails:     f.noThumbnails,
 			NoMetadata:       f.noMetadata,
 			NoGallery:        f.noGallery,
@@ -530,8 +552,14 @@ func run(args []string) int {
 		if f.jsonMode {
 			_ = json.NewEncoder(os.Stdout).Encode(res)
 		} else if !f.quiet {
-			fmt.Printf("Saved @%s -> %s (downloaded=%d skipped=%d failed=%d complete=%t)\n",
-				res.Username, res.ArchiveDir, res.Downloaded, res.Skipped, res.Failed, res.Complete)
+			status := "Complete"
+			if !res.Complete {
+				status = "Partial"
+			}
+			fmt.Printf("%s  @%s  %s\n%d saved  %d skipped  %d failed\n", status, res.Username, res.OutputPath(), res.Downloaded, res.Skipped, res.Failed)
+			for section, msg := range res.SectionErrors {
+				fmt.Fprintf(os.Stderr, "%s: %s\n", section, msg)
+			}
 		}
 		if !res.Complete {
 			exitCode = 1
@@ -694,9 +722,9 @@ func runLogin(args []string) int {
 	}
 	if !*noSave {
 		cfg, cfgErr := config.Load()
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-	}
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+		}
 		cfg.CookiesFile = res.OutPath
 		_ = config.Save(cfg)
 	}
@@ -708,7 +736,7 @@ func runLogin(args []string) int {
 func runSearch(args []string) int {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	dir := fs.String("dir", "", "Root folder containing *.reelvault.sqlite3 archives")
+	dir := fs.String("dir", "", "Root folder containing downloaded profiles")
 	limit := fs.Int("limit", 50, "Max results per archive")
 	jsonOut := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args); err != nil {
@@ -722,34 +750,30 @@ func runSearch(args []string) int {
 	root := *dir
 	if root == "" {
 		cfg, cfgErr := config.Load()
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-	}
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+		}
 		if cfg.DefaultOutput != "" {
 			root = cfg.DefaultOutput
 		} else {
 			root = "reelvault-archives"
 		}
 	}
-	entries, err := os.ReadDir(root)
+	paths, err := store.IndexPaths(root)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "search error: %v\n", err)
 		return 1
 	}
 	ctx := context.Background()
 	var all []store.SearchResult
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".reelvault.sqlite3") {
-			continue
-		}
-		dbPath := filepath.Join(root, e.Name())
+	for _, dbPath := range paths {
 		st, oErr := store.Open(dbPath)
 		if oErr != nil {
 			continue
 		}
 		hits, sErr := st.Search(ctx, query, *limit)
 		if sErr == nil && len(hits) == 0 {
-			archName := strings.TrimSuffix(e.Name(), ".reelvault.sqlite3")
+			archName := strings.TrimSuffix(filepath.Base(dbPath), ".reelvault.sqlite3")
 			archDir := filepath.Join(root, archName)
 			if fi, dErr := os.Stat(archDir); dErr == nil && fi.IsDir() {
 				_, _ = st.RebuildFTSFromArchive(ctx, archDir, archName)
@@ -785,9 +809,9 @@ func runServe(args []string) int {
 		dir = fs.Arg(0)
 	} else {
 		cfg, cfgErr := config.Load()
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-	}
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+		}
 		dir = cfg.DefaultOutput
 		if dir == "" {
 			dir = "reelvault-archives"
@@ -819,9 +843,9 @@ func runDedupe(args []string) int {
 		dir = fs.Arg(0)
 	} else {
 		cfg, cfgErr := config.Load()
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-	}
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+		}
 		dir = cfg.DefaultOutput
 		if dir == "" {
 			dir = "reelvault-archives"
@@ -942,9 +966,9 @@ func runImport(args []string) int {
 	dest := *out
 	if dest == "" {
 		cfg, cfgErr := config.Load()
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-	}
+		if cfgErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+		}
 		dest = cfg.DefaultOutput
 		if dest == "" {
 			dest = "reelvault-archives"

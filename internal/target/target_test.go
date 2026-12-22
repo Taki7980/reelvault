@@ -106,13 +106,13 @@ func TestParseSectionsAndResolve(t *testing.T) {
 		t.Fatalf("expected error for invalid section")
 	}
 
-	pub := ResolveSections(nil, []string{"reels"}, false, false)
+	pub := ResolveSections(nil, []string{"reels"}, false)
 	if !reflect.DeepEqual(pub, []string{"profile", "posts"}) {
 		t.Fatalf("public resolve = %v, want [profile posts]", pub)
 	}
 
-	authOwn := ResolveSections(nil, nil, true, true)
-	wantOwn := append(append([]string{}, AuthDefaultSections...), "saved")
+	authOwn := ResolveSections(nil, nil, true)
+	wantOwn := []string{"profile", "posts", "reels", "stories", "highlights"}
 	if !reflect.DeepEqual(authOwn, wantOwn) {
 		t.Fatalf("auth own resolve = %v, want %v", authOwn, wantOwn)
 	}

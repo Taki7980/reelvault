@@ -533,6 +533,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.scr = screenLookup
 			cmd := m.beginLookupCmd(m.activeTgt, true)
 			return m, cmd
+		case "z":
+			m.cfg.NoZip = !m.cfg.NoZip
 		case "s":
 			m.scr = screenSections
 			return m, nil
@@ -941,21 +943,24 @@ func (m *Model) setCompletionPopup(res instagram.SyncResult, err error) {
 	}
 	var lines []string
 	if res.Complete {
-		m.popupTitle = "✓ Download Successfully Loaded"
+		m.popupTitle = "Archive complete"
 		m.popupIsErr = false
 		lines = append(lines, fmt.Sprintf("%s archived and ready in your Vault.", handle))
 	} else {
-		m.popupTitle = "Archive Saved with Warnings"
+		m.popupTitle = "Incomplete archive"
 		m.popupIsErr = true
-		lines = append(lines, fmt.Sprintf("%s finished partially.", handle))
+		lines = append(lines, handle)
+		for sec, msg := range res.SectionErrors {
+			lines = append(lines, sec+": "+msg)
+		}
 		if res.StoppedReason != "" {
 			lines = append(lines, res.StoppedReason)
 		}
 	}
 	lines = append(lines, fmt.Sprintf("Saved: %d  ·  Skipped: %d  ·  Failed: %d  ·  Size: %s",
 		res.Downloaded, res.Skipped, res.Failed, fsutil.FormatBytes(res.BytesDownloaded)))
-	if res.ZipPath != "" {
-		lines = append(lines, "ZIP: "+filepath.Base(res.ZipPath))
+	if res.OutputPath() != "" {
+		lines = append(lines, res.OutputPath())
 	}
 	if res.GalleryPath != "" {
 		lines = append(lines, "Gallery: "+filepath.Base(res.GalleryPath))
@@ -1080,7 +1085,7 @@ func (m Model) startSync(destDir string) (tea.Model, tea.Cmd) {
 		AllowPrivate:     m.jar.IsAuthenticated(),
 		DedupeReels:      m.cfg.DedupeReels,
 		HardlinkDedupe:   m.cfg.HardlinkDedupe,
-		NoZip:            m.cfg.NoZip,
+		ZipOnly:          !m.cfg.NoZip,
 		WriteManifest:    m.cfg.WriteManifest,
 		ExtractAudio:     m.cfg.ExtractAudio,
 		EmbedMetadata:    m.cfg.EmbedMetadata,
@@ -1174,16 +1179,12 @@ func (m Model) runSearchCmd(query string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		entries, err := os.ReadDir(root)
+		paths, err := store.IndexPaths(root)
 		if err != nil {
 			return searchDoneMsg{query: query, err: err}
 		}
 		var all []store.SearchResult
-		for _, e := range entries {
-			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".reelvault.sqlite3") {
-				continue
-			}
-			dbPath := filepath.Join(root, e.Name())
+		for _, dbPath := range paths {
 			st, oErr := store.Open(dbPath)
 			if oErr != nil {
 				continue
@@ -1191,7 +1192,7 @@ func (m Model) runSearchCmd(query string) tea.Cmd {
 			hits, sErr := st.Search(ctx, query, 25)
 			if sErr == nil && len(hits) == 0 {
 				// Auto-index archive folder once if FTS table hasn't been populated yet.
-				archName := strings.TrimSuffix(e.Name(), ".reelvault.sqlite3")
+				archName := strings.TrimSuffix(filepath.Base(dbPath), ".reelvault.sqlite3")
 				archDir := filepath.Join(root, archName)
 				if fi, dErr := os.Stat(archDir); dErr == nil && fi.IsDir() {
 					_, _ = st.RebuildFTSFromArchive(ctx, archDir, archName)
@@ -1437,12 +1438,13 @@ func (m Model) viewPreview() string {
 	}
 	b.WriteString("\n" + m.theme.RenderDivider(minInt(m.width-12, 82)) + "\n")
 	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Sections")), m.theme.Value.Render(strings.Join(chosen, " · "))))
+	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Save as")), m.theme.RenderToggle(m.cfg.NoZip, "Folder", "ZIP file")))
 	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Destination")), m.theme.Value.Render(m.destDir)))
 
 	for _, w := range m.preview.Warnings {
 		b.WriteString("\n" + m.theme.StatusWarn.Render("● "+w))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "choose folder & start", "s", "sections", "f", "full scan", "c", "cookies", "Esc", "back"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "destination", "z", "format", "s", "sections", "f", "full scan", "c", "cookies", "Esc", "back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
@@ -1485,12 +1487,14 @@ func (m Model) viewSummary() string {
 	if m.syncErr != nil {
 		b.WriteString(m.theme.StatusErr.Render("● Stopped — "+m.syncErr.Error()) + "\n\n")
 	} else if m.syncRes.Complete {
-		b.WriteString(m.theme.StatusOK.Render("● Complete — We have 0% of 100% remaining") + "\n\n")
+		b.WriteString(m.theme.StatusOK.Render("● Archive complete") + "\n\n")
 	} else {
 		b.WriteString(m.theme.StatusWarn.Render("● Partial / Paused") + "\n\n")
 	}
 	r := m.syncRes
-	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Folder")), m.theme.Value.Render(r.ArchiveDir)))
+	if r.ArchiveDir != "" {
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Folder")), m.theme.Value.Render(r.ArchiveDir)))
+	}
 	if r.ZipPath != "" {
 		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "ZIP Archive")), m.theme.Value.Render(r.ZipPath)))
 	}
@@ -1610,7 +1614,7 @@ func (m Model) viewSettings() string {
 		label, val string
 	}{
 		{"Speed Mode", m.theme.Value.Render(fmt.Sprintf("%s  (safe / balanced / fast)", config.NormalizeMode(m.cfg.Mode)))},
-		{"Create ZIP Archive", m.theme.RenderToggle(!m.cfg.NoZip, "On", "Off")},
+		{"Output format", m.theme.RenderToggle(m.cfg.NoZip, "Folder", "ZIP file")},
 		{"Write Manifest JSON", m.theme.RenderToggle(m.cfg.WriteManifest, "On", "Off")},
 		{"Deduplicate Reels", m.theme.RenderToggle(m.cfg.DedupeReels, "On", "Off")},
 		{"Hardlink Dedupe", m.theme.RenderToggle(m.cfg.HardlinkDedupe, "On", "Off")},

@@ -1,6 +1,6 @@
 # ReelVault
 
-A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a persistent vault-themed terminal UI, interactive Windows/Unix drive & folder browser, effortless `cookies.txt` & Firefox cookie setup, live contextual progress bars (`"We have X% of 100% remaining"`), pure-Go SQLite resume state, and streaming ZIP archives.
+ReelVault saves Instagram posts and Reels to a folder or ZIP file. Run `reelvault` for the interactive menu, or use the commands below.
 
 > **Single Binary (`CGO_ENABLED=0`, ~13.9 MB)** · **Windows / macOS / Linux** · **Zero Python/pip dependencies required**
 
@@ -9,7 +9,7 @@ A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a pe
 ## Highlights
 
 - **Apple-Inspired Vault TUI:** Launches into a calm, high-contrast dark command center powered by **Charm Bubble Tea v2** & **Lipgloss v2** — alabaster/graphite typography, SF Blue (`#0A84FF`) focus & progress accents, hairline dividers, breadcrumb wayfinding (`Vault › Archive › Target`), and semantic status dots (`● On` / `○ Off`). Navigating menus, cancelling previews, or finishing archives always returns to the Vault — **only `Ctrl+C` exits** (and during an active download, `Ctrl+C` waits for SQLite to close and `.part` files to flush cleanly before exiting; a second `Ctrl+C` force-exits).
-- **Contextual Progress Bar:** Shows live dual-row progress including **`We have X% of 100% remaining (Y% complete)`**, active file bytes/speed/ETA, downloaded/skipped/failed counts, elapsed time, and native terminal taskbar progress (`tea.ProgressBar`).
+- **Progress:** See the current section, transfer speed, time remaining, and saved, skipped and failed file counts.
 - **Interactive Drive & Folder Browser:** Lists all local drives with free disk space (`C:\`, `D:\`, `V:\`, etc. on Windows; `/` & home on macOS/Linux). Browse folders, jump up/back, create new subfolders inline (`n`), or paste any path directly (`p`).
 - **Easy Cookies Vault (Authorized Sessions):** Attach a Netscape `cookies.txt` file via the interactive file picker or 1-click **Firefox** import (`cookies.sqlite` copied to a temporary directory and deleted immediately). Cookie **values are never logged, printed, or modified**.
 - **Highest-Quality Media & Resilient Engine:**
@@ -17,8 +17,8 @@ A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a pe
   - **Logged-in Polaris GraphQL + Dynamic JS-Bundle `doc_id` Discovery** (cached 12h) automatically backs up REST v1 endpoints when Instagram gates or deprecates `/api/v1/*` routes.
   - **Chrome uTLS / HTTP2 Fingerprinting** (`bogdanfinn/tls-client`) with optional `--proxy` support (HTTP/HTTPS/SOCKS5) and disable toggle (`--no-tls-fingerprint`).
   - Always selects **original uncropped highest-resolution photos** (`hd_profile_pic_url_info`, `image_versions2`, `se=` stripped) and **highest-resolution/bitrate video or DASH streams** (lossless `ffmpeg -c copy` remux when FFmpeg is present).
-  - **Loop & Stall Guards:** Detects cyclic pagination cursors (`seenCursors`), consecutive empty pages, page limits, and 45s silent mid-stream stalls — never hangs or loops forever.
-- **Auto-Redirect Success Pop-Up Modal:** When an archive finishes in the TUI, ReelVault automatically redirects back to the Vault home screen after 3 seconds (or immediately on keypress) and displays a centered confirmation pop-up (`"✓ Download Successfully Loaded"`) with saved/skipped/failed counts, size, ZIP, and gallery paths.
+  - **Pagination:** Follows new cursors through duplicate pages. Missing or repeated cursors and known count shortfalls produce a partial result.
+- **Archive summary:** Shows the output path and any incomplete sections.
 - **One-Click Browser Login (`reelvault login`):** Opens a visible Chrome/Edge/Brave window (`go-rod/rod`) so you complete login & 2FA manually, then saves Netscape `cookies.txt` atomically with `0600` permissions (never bypasses challenges or App-Bound Encryption).
 - **SQLite FTS5 Full-Text Search (`reelvault search`):** Instant BM25-ranked search across captions, `#hashtags`, locations, usernames, dates, and Whisper transcripts directly in the CLI or TUI.
 - **Offline HTML Gallery (`gallery.html` & `reelvault serve`):** Generates a self-contained Apple-styled dark/light gallery with section tabs, search, lightbox keyboard navigation, and video scrubbing — plus a loopback-only HTTP server (`127.0.0.1:8765`).
@@ -26,7 +26,7 @@ A **single-binary, zero-runtime-dependency Go** Instagram archiver CLI with a pe
 - **Watchlist & Archive Importer:** Track favorite creators (`reelvault watch add/remove/list` + `reelvault sync-all --fast-update`) and import official Meta `.zip` exports (zip-slip safe) or Instaloader folders (`reelvault import`).
 - **Optional Companion Tools:** Zero-dependency by default, automatically enhanced when `ffmpeg` (DASH remux & `--extract-audio`), `yt-dlp` (`--ytdlp-fallback`), `exiftool` (`--embed-metadata`), or `whisper-cli` (`--transcribe`) are on `PATH`.
 - **Resumable & Race-Free:**
-  - Pure-Go embedded SQLite (`modernc.org/sqlite`, WAL mode, 32 MiB page cache, in-memory temp store, compatible with existing `.reelvault.sqlite3` `archive` tables) + preloaded O(1) archive set for `--fast-update` + atomic `state.json` cursors.
+  - Folder downloads keep the SQLite search and update index in the user cache. A normal run rescans from the first page and reuses existing files.
   - Exact 64-bit Instagram `pk`/media ID preservation (`json.Number` decoding).
   - HTTP `Range` `.part` resume with pooled **256 KB** copy & file writers, directory creation caching, flattened carousel slide parallelism, streaming SHA-256 checksums, and byte verification.
   - Streaming `ZIP_STORED` Zip64 writer with pooled **256 KB** copy buffers and **512 KB** buffered writer (atomic `.zip.part` → `.zip`, never overwrites a clean previous ZIP on error or cancel).
@@ -89,13 +89,14 @@ reelvault
 reelvault --dry-run @example_creator
 reelvault --dry-run --full-preview --json @example_creator
 
-# Archive a public profile (posts, reels, profile pic/info + sibling .zip):
-reelvault https://www.instagram.com/example_creator/ --output "D:\Archives"
+# Save one folder (default) or a single ZIP file:
+reelvault --format folder --output "D:\Archives" @example_creator
+reelvault --format zip --output "D:\Archives" @example_creator
 
 # Archive using a performance preset (safe | balanced | fast):
 reelvault @example_creator --mode fast --output "D:\Archives"
 
-# Authenticated run with Netscape cookies.txt (stories, highlights, reposts, etc.):
+# Authenticated run with Netscape cookies.txt (stories and highlights):
 reelvault @example_creator --cookies-file "D:\cookies.txt" --include all --output "D:\Archives" --manifest
 
 # One-click Firefox session import:
@@ -189,7 +190,7 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 | `--mode safe\|balanced\|fast` | `balanced` | Preset tuning for `--workers`, `--delay`, and `--retries` (explicit flags override) |
 | `--output PATH` | `reelvault-archives` | Destination folder for archives and ZIP files |
 | `--from-file PATH` | `""` | Batch targets file (validated upfront before network calls) |
-| `--include SECTIONS` | mode default | Comma-separated sections (`profile,posts,reels,stories,highlights,reposts,tagged,igtv,saved,all`) |
+| `--include SECTIONS` | mode default | Comma-separated sections (`profile,posts,reels,stories,highlights,tagged,igtv,saved,all`) |
 | `--exclude SECTIONS` | `""` | Comma-separated sections to skip |
 | `--since` / `--until` | `""` | Inclusive UTC bounds (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, or `RFC3339`) |
 | `--max-count N` | `0` | Max items per section (`0` = unlimited) |
@@ -199,8 +200,9 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 | `--retries N` / `--retry-wait S` | `2` / `20.0` | Bounded exponential backoff (`0..5`) for `transient` / `429` |
 | `--fast-update` | `false` | Stop scanning once archived non-pinned items are reached |
 | `--dedupe-reels` | `false` | Skip Reels already archived under `posts` |
-| `--no-resume` | `false` | Disable SQLite/cursor resume tracking |
-| `--no-zip` | `false` | Skip creating sibling `<folder>.zip` archive |
+| `--no-resume` | `false` | Disable the local search and update index |
+| `--format` | `folder` | Choose `folder` or `zip`. Press Z on the interactive preview to switch. |
+| `--no-zip` | `false` | Alias for folder output |
 | `--no-thumbnails` / `--no-metadata` | `false` | Skip preview thumbnails or JSON sidecars |
 | `--flat` | `false` | Keep flat layout instead of numbered folders |
 | `--manifest` | `false` | Write `<folder>.manifest.json` (schema v2) |
@@ -237,10 +239,13 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
   05_tagged/        # tagged posts (authenticated)
   06_igtv/          # long-form video section
   07_saved/         # own saved posts (authenticated)
-  08_reposts/       # reposts tab
 ```
 
-Sibling files beside `<output>/<username>/`: `<username>.reelvault.sqlite3`, `<username>.reelvault.state.json` (cleared on clean completion), `<username>.zip`, and optional `<username>.manifest.json`.
+The default profile scan includes posts and Reels, excludes reposts and keeps carousel slides numbered together. Signed-in downloads also include stories and highlights. Use `--include posts,reels` for just those two sections.
+
+Folder mode supports search and incremental updates. ZIP mode builds a fresh archive and removes its temporary folder after success. A failed scan keeps partial files at the reported path and leaves any existing ZIP untouched. `--manifest` adds a separate summary when requested.
+
+Instagram can restrict which posts are visible. For a full scan, omit `--fast-update`, count limits and filters. If the scan stops early, check the reported sections and retry with an authorized session.
 
 ---
 

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -462,4 +463,50 @@ func ClearState(path string) error {
 		return fmt.Errorf("store: clear state %q: %w", path, err)
 	}
 	return nil
+}
+
+// IndexDir keeps per-destination search and update data outside exported media.
+func IndexDir(root string) (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "reelvault", "indexes", fmt.Sprintf("%x", sha256.Sum256([]byte(abs)))), nil
+}
+
+// IndexPaths includes older archives and imports with sibling databases.
+func IndexPaths(root string) ([]string, error) {
+	cache, err := IndexDir(root)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	seen := map[string]bool{}
+	for _, dir := range []string{cache, root} {
+		entries, err := os.ReadDir(dir)
+		if dir == cache && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if e.IsDir() || seen[name] || !strings.HasSuffix(name, ".reelvault.sqlite3") {
+				continue
+			}
+			if dir == cache {
+				if fi, err := os.Stat(filepath.Join(root, strings.TrimSuffix(name, ".reelvault.sqlite3"))); err != nil || !fi.IsDir() {
+					continue
+				}
+			}
+			paths = append(paths, filepath.Join(dir, name))
+			seen[name] = true
+		}
+	}
+	return paths, nil
 }

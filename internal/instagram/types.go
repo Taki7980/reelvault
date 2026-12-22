@@ -169,7 +169,7 @@ type SyncOptions struct {
 	FastUpdate      bool
 	DedupeReels     bool
 	NoResume        bool
-	NoZip           bool
+	ZipOnly         bool
 	NoThumbnails    bool
 	NoMetadata      bool
 	Flat            bool

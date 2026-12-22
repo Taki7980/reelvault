@@ -23,9 +23,9 @@ const (
 )
 
 var (
-	reLSDToken   = regexp.MustCompile(`"LSD",\[\],\{"token":"([^"]+)"`)
-	reQueryID    = regexp.MustCompile(`"queryID":"(\d+)","variables":\{[^}]*\},"queryName":"([^"]+)"`)
-	reScriptJSON = regexp.MustCompile(`(?is)<script[^>]*type="application/json"[^>]*>(.*?)</script>`)
+	reLSDToken     = regexp.MustCompile(`"LSD",\[\],\{"token":"([^"]+)"`)
+	reQueryID      = regexp.MustCompile(`"queryID":"(\d+)","variables":\{[^}]*\},"queryName":"([^"]+)"`)
+	reScriptJSON   = regexp.MustCompile(`(?is)<script[^>]*type="application/json"[^>]*>(.*?)</script>`)
 	reOGDesc       = regexp.MustCompile(`(?i)property="og:description"\s+content="([^"]*)"`)
 	rePostsCount   = regexp.MustCompile(`(?i)([\d,]+)\s+Posts?\b`)
 	reEmbedJSON    = regexp.MustCompile(`(?is)gql_data\s*:\s*(\{.*?\})\s*[,}]|window\.__additionalDataLoaded\([^,]+,\s*(\{.*?\})\s*\)`)
@@ -309,8 +309,8 @@ func (c *Client) FetchPublicPostsPage(ctx context.Context, username, cursor stri
 		c.rateMu.Unlock()
 	}
 	vars := map[string]any{
-		"first":                                           12,
-		"username":                                        username,
+		"first":    12,
+		"username": username,
 		"__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider": false,
 	}
 	if cursor != "" {
@@ -332,7 +332,7 @@ func (c *Client) FetchPublicReelsPage(ctx context.Context, username, cursor stri
 				return doc, nil
 			}
 		}
-		return map[string]any{}, nil
+		return nil, fmt.Errorf("Instagram did not return a Reels feed")
 	}
 
 	c.rateMu.Lock()
@@ -433,8 +433,7 @@ func parseEmbedHTML(pageHTML, section string) (MediaItem, bool) {
 			dec.UseNumber()
 			if dec.Decode(&doc) == nil {
 				if g := nestedMap(doc, "gql_data", "shortcode_media"); g != nil {
-					if it, ok := ParseMediaNode(g, section); ok {
-						it.NeedsDetail = false
+					if it, ok := ParseMediaNode(g, section); ok && !it.NeedsDetail {
 						return it, true
 					}
 				}
@@ -454,14 +453,12 @@ func parseEmbedHTML(pageHTML, section string) (MediaItem, bool) {
 			continue
 		}
 		if g := nestedMap(doc, "shortcode_media"); g != nil {
-			if it, ok := ParseMediaNode(g, section); ok {
-				it.NeedsDetail = false
+			if it, ok := ParseMediaNode(g, section); ok && !it.NeedsDetail {
 				return it, true
 			}
 		}
 		if g := nestedMap(doc, "gql_data", "shortcode_media"); g != nil {
-			if it, ok := ParseMediaNode(g, section); ok {
-				it.NeedsDetail = false
+			if it, ok := ParseMediaNode(g, section); ok && !it.NeedsDetail {
 				return it, true
 			}
 		}
@@ -481,8 +478,7 @@ func parsePolarisMediaDetail(doc map[string]any, section string) (MediaItem, boo
 	if !ok {
 		return MediaItem{}, false
 	}
-	it.NeedsDetail = false
-	return it, true
+	return it, !it.NeedsDetail
 }
 
 // extractEmbeddedResultDocs walks <script type="application/json"> tags and returns every

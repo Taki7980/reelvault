@@ -6,6 +6,14 @@ import (
 )
 
 func TestRunExitCodes(t *testing.T) {
+	for _, args := range [][]string{{"--format", "both", "--version"}, {"@demo", "--format", "zip", "--no-zip", "--version"}} {
+		if code := run(args); code != 2 {
+			t.Fatalf("invalid format %v: %d", args, code)
+		}
+	}
+	if code := run([]string{"@demo", "--format", "zip", "--version"}); code != 0 {
+		t.Fatalf("trailing flags: %d", code)
+	}
 	if code := run([]string{"--version"}); code != 0 {
 		t.Fatalf("--version exit=%d, want 0", code)
 	}

@@ -16,10 +16,10 @@ func TestFormatRemainingText(t *testing.T) {
 		donePct float64
 		want    string
 	}{
-		{0, "We have 100% of 100% remaining (0.0% complete)"},
-		{1, "We have 99% of 100% remaining (1.0% complete)"},
-		{58.2, "We have 42% of 100% remaining (58.2% complete)"},
-		{100, "We have 0% of 100% remaining (Complete!)"},
+		{0, "0.0% complete"},
+		{1, "1.0% complete"},
+		{58.2, "58.2% complete"},
+		{100, "100.0% complete"},
 	}
 	for _, tc := range tests {
 		got := FormatRemainingText(tc.donePct)
@@ -62,7 +62,7 @@ func TestRenderContextualProgress(t *testing.T) {
 		Elapsed:        15 * time.Second,
 	}
 	out := RenderContextualProgress(th, p1, p2, ev, 90)
-	if !strings.Contains(out, "We have 42% of 100% remaining") {
+	if !strings.Contains(out, "58.0% complete") {
 		t.Fatalf("missing remaining text:\n%s", out)
 	}
 	if !strings.Contains(out, "2026-12-19_reel.mp4") || !strings.Contains(out, "Saved") {
@@ -85,7 +85,7 @@ func TestPlainProgressSinkJSON(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
 		t.Fatalf("invalid JSON line %q: %v", buf.String(), err)
 	}
-	if parsed["remaining_text"] != "We have 75% of 100% remaining (25.0% complete)" {
+	if parsed["remaining_text"] != "25.0% complete" {
 		t.Fatalf("unexpected remaining_text: %v", parsed["remaining_text"])
 	}
 }
