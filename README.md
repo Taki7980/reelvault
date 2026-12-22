@@ -201,10 +201,11 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 | `--fast-update` | `false` | Stop scanning once archived non-pinned items are reached |
 | `--dedupe-reels` | `false` | Skip Reels already archived under `posts` |
 | `--no-resume` | `false` | Disable the local search and update index |
-| `--format` | `folder` | Choose `folder` or `zip`. Press Z on the interactive preview to switch. |
-| `--no-zip` | `false` | Alias for folder output |
-| `--no-thumbnails` / `--no-metadata` | `false` | Skip preview thumbnails or JSON sidecars |
-| `--flat` | `false` | Keep flat layout instead of numbered folders |
+| `--format` | `folder` | Choose `folder` or `zip`. Press `z` on the menu or preview to switch. |
+| `--layout` | `clean` | Folder structure: `clean`, `organized`, or `flat`. Press `l` in the TUI to cycle. |
+| `--no-zip` | `false` | Alias for `--format folder` |
+| `--no-thumbnails` / `--no-metadata` | `false` | Skip preview thumbnails or JSON sidecars (`catalog.json` / `.meta/`) |
+| `--flat` | `false` | Alias for `--layout flat` |
 | `--manifest` | `false` | Write `<folder>.manifest.json` (schema v2) |
 | `--cookies-file PATH` | `""` | Netscape `cookies.txt` path (read in memory only) |
 | `--cookies-from-browser firefox` | `""` | Import cookies from local Firefox profile |
@@ -228,18 +229,22 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 
 ## Archive Layout
 
+Default (`--layout clean`):
+
 ```text
 <output>/<username>/
-  INDEX.md
-  00_profile/       # profile pic, profile_info.txt, metadata/
-  01_posts/         # photos/, videos/, carousels/<date>_<post_id>/, thumbnails/, metadata/
-  02_reels/         # videos/, thumbnails/, metadata/
-  03_stories/       # active stories (authenticated)
-  04_highlights/    # <NN>_<title>_<id>/ (cover, title.txt, photos/, videos/, metadata/)
-  05_tagged/        # tagged posts (authenticated)
-  06_igtv/          # long-form video section
-  07_saved/         # own saved posts (authenticated)
+  INDEX.md          # Profile summary, photo/video breakdown & quick links
+  gallery.html      # Offline visual gallery (search, filters, sort, lightbox)
+  catalog.json      # Clean normalized metadata (URLs, captions, hashtags, stats, files)
+  profile/          # Profile pic & profile_info.txt
+  posts/            # Photos, videos & carousel folders (<date>_<post_id>/01.jpg, 02.jpg)
+  reels/            # Reels videos
+  stories/          # Active stories (authenticated)
+  highlights/       # <NN>_<title>/ (cover, title.txt, media)
+  .meta/            # Hidden raw JSON sidecars & video poster thumbnails
 ```
+
+Use `--layout organized` for the classic numbered `00_profile/`..`07_saved/` subdirectories, or `--layout flat` for a single flat folder.
 
 The default profile scan includes posts and Reels, excludes reposts and keeps carousel slides numbered together. Signed-in downloads also include stories and highlights. Use `--include posts,reels` for just those two sections.
 

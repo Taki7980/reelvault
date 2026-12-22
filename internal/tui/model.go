@@ -1573,9 +1573,13 @@ func (m Model) viewSearch() string {
 		limit := minInt(len(m.searchHits), 12)
 		for i := 0; i < limit; i++ {
 			h := m.searchHits[i]
-			snip := fsutil.MiddleEllipsis(h.Snippet, 62)
-			b.WriteString(fmt.Sprintf("  %s  %-14s  %-10s  %s\n",
-				m.theme.StatusInfo.Render("·"), "@"+h.Username, h.TakenAt, m.theme.Value.Render(snip)))
+			snip := fsutil.MiddleEllipsis(h.Snippet, 52)
+			sec := h.Section
+			if sec == "" {
+				sec = "posts"
+			}
+			b.WriteString(fmt.Sprintf("  %s  %-14s  %-7s  %-10s  %s\n",
+				m.theme.StatusInfo.Render("·"), "@"+h.Username, m.theme.Muted.Render(sec), h.TakenAt, m.theme.Value.Render(snip)))
 		}
 	}
 	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "search", "Esc", "back"))

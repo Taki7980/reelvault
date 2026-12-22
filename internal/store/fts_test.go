@@ -60,4 +60,22 @@ func TestFTSIndexSearchAndRebuild(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0].Username != "alice" {
 		t.Fatalf("Search(mountains) got hits=%+v err=%v", hits, err)
 	}
+
+	// Fast-path: catalog.json indexing in clean layout.
+	cleanDir := filepath.Join(dir, "clean_arch")
+	if err := os.MkdirAll(cleanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	catalogPayload := `{"schema_version":1,"profile":{"username":"creator"},"items":[{"section":"reels","post_id":"9001","shortcode":"REEL9","taken_at":"2026-06-01T10:00:00Z","caption":"Tokyo neon street photography","location":"Shibuya","files":["reels/2026-06-01_10-00-00_9001.mp4"]}]}`
+	if err := os.WriteFile(filepath.Join(cleanDir, "catalog.json"), []byte(catalogPayload), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n, err = st.RebuildFTSFromArchive(ctx, cleanDir, "fallback")
+	if err != nil || n != 1 {
+		t.Fatalf("RebuildFTSFromArchive(catalog) got n=%d err=%v", n, err)
+	}
+	hits, err = st.Search(ctx, "Shibuya", 10)
+	if err != nil || len(hits) != 1 || hits[0].Username != "creator" || hits[0].Section != "reels" {
+		t.Fatalf("Search(Shibuya) got hits=%+v err=%v", hits, err)
+	}
 }

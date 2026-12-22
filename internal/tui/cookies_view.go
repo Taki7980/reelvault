@@ -24,7 +24,7 @@ func RenderCookiesVault(th Theme, jar *cookies.Jar, cursor int, rememberPath boo
 		b.WriteString("\n")
 		b.WriteString(th.Muted.Render(fmt.Sprintf("%d cookies  ·  sessionid present  ·  csrftoken %s  ·  ds_user_id %s",
 			sum.CookieCount, boolPresence(sum.HasCSRF), boolPresence(sum.HasUserID))) + "\n")
-		b.WriteString(th.StatusOK.Render("Stories, Highlights, Reposts, Tagged, Saved & full pagination unlocked.") + "\n")
+		b.WriteString(th.StatusOK.Render("Stories, Highlights, Tagged, Saved & full pagination unlocked.") + "\n")
 	} else {
 		if sum.Expired {
 			b.WriteString(th.BadgeWarn.Render("● EXPIRED COOKIES") + "  ")

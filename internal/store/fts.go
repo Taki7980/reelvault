@@ -154,15 +154,24 @@ func (s *Store) Search(ctx context.Context, query string, limit int) ([]SearchRe
 	return out, rows.Err()
 }
 
-// RebuildFTSFromArchive scans an archive folder's metadata JSON sidecars and optional .txt transcripts
-// to populate/refresh the media_fts index.
+// RebuildFTSFromArchive populates/refreshes media_fts from catalog.json (fast single-file path)
+// or by scanning metadata JSON sidecars and optional .txt transcripts.
 func (s *Store) RebuildFTSFromArchive(ctx context.Context, archiveDir, username string) (int, error) {
 	if username == "" {
 		username = filepath.Base(archiveDir)
 	}
+	if docs, ok := loadDocsFromCatalog(archiveDir, username); ok {
+		if err := s.IndexDocs(ctx, docs); err != nil {
+			return 0, err
+		}
+		return len(docs), nil
+	}
 	var docs []SearchDoc
 	err := filepath.WalkDir(archiveDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
+			return nil
+		}
+		if strings.EqualFold(d.Name(), "catalog.json") {
 			return nil
 		}
 		raw, err := os.ReadFile(path)
@@ -194,7 +203,11 @@ func (s *Store) RebuildFTSFromArchive(ctx context.Context, archiveDir, username 
 		slashRel := filepath.ToSlash(rel)
 		sec := "posts"
 		if parts := strings.Split(slashRel, "/"); len(parts) > 0 {
-			sec = parts[0]
+			if parts[0] == ".meta" && len(parts) >= 3 {
+				sec = parts[2]
+			} else {
+				sec = parts[0]
+			}
 		}
 		transcript := ""
 		txtSib := strings.TrimSuffix(path, ".json") + ".txt"
@@ -224,6 +237,66 @@ func (s *Store) RebuildFTSFromArchive(ctx context.Context, archiveDir, username 
 		return 0, err
 	}
 	return len(docs), nil
+}
+
+func loadDocsFromCatalog(archiveDir, username string) ([]SearchDoc, bool) {
+	raw, err := os.ReadFile(filepath.Join(archiveDir, "catalog.json"))
+	if err != nil {
+		return nil, false
+	}
+	var cat struct {
+		Profile struct {
+			Username string `json:"username"`
+		} `json:"profile"`
+		Items []struct {
+			Section   string   `json:"section"`
+			PostID    string   `json:"post_id"`
+			Shortcode string   `json:"shortcode"`
+			TakenAt   string   `json:"taken_at"`
+			Caption   string   `json:"caption"`
+			Location  string   `json:"location"`
+			Files     []string `json:"files"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(raw, &cat) != nil || len(cat.Items) == 0 {
+		return nil, false
+	}
+	if cat.Profile.Username != "" {
+		username = cat.Profile.Username
+	}
+	docs := make([]SearchDoc, 0, len(cat.Items))
+	for _, it := range cat.Items {
+		relPath := ""
+		if len(it.Files) > 0 {
+			relPath = it.Files[0]
+		}
+		taken := it.TakenAt
+		if len(taken) >= 10 {
+			taken = taken[:10]
+		}
+		transcript := ""
+		if relPath != "" {
+			base := strings.TrimSuffix(filepath.Join(archiveDir, filepath.FromSlash(relPath)), filepath.Ext(relPath))
+			if b, rErr := os.ReadFile(base + ".txt"); rErr == nil {
+				transcript = strings.TrimSpace(string(b))
+			}
+		}
+		if it.Caption == "" && transcript == "" && it.Shortcode == "" && it.Location == "" {
+			continue
+		}
+		docs = append(docs, SearchDoc{
+			Entry:      "fts_cat_" + it.Section + "_" + it.PostID,
+			Username:   username,
+			Section:    it.Section,
+			Shortcode:  it.Shortcode,
+			Location:   it.Location,
+			TakenAt:    taken,
+			Caption:    it.Caption,
+			Transcript: transcript,
+			RelPath:    relPath,
+		})
+	}
+	return docs, true
 }
 
 func extractJSONCaption(doc map[string]any) string {
