@@ -12,7 +12,30 @@ import (
 	"time"
 )
 
-// SectionDir maps a ReelVault logical section name to its organized directory name.
+// Layout mode constants control how downloaded files are arranged inside an archive folder.
+const (
+	LayoutClean     = "clean"
+	LayoutOrganized = "organized"
+	LayoutFlat      = "flat"
+)
+
+// NormalizeLayout normalizes a layout name. If flat is true, LayoutFlat wins.
+// Empty values default to LayoutOrganized for backward compatibility.
+func NormalizeLayout(mode string, flat bool) string {
+	if flat {
+		return LayoutFlat
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case LayoutClean:
+		return LayoutClean
+	case LayoutFlat:
+		return LayoutFlat
+	default:
+		return LayoutOrganized
+	}
+}
+
+// SectionDirs maps a ReelVault logical section name to its organized directory name.
 var SectionDirs = map[string]string{
 	"profile":    "00_profile",
 	"posts":      "01_posts",
@@ -23,6 +46,18 @@ var SectionDirs = map[string]string{
 	"igtv":       "06_igtv",
 	"saved":      "07_saved",
 	"reposts":    "08_reposts",
+}
+
+// CleanSectionDirs maps a ReelVault logical section name to its clean directory name.
+var CleanSectionDirs = map[string]string{
+	"profile":    "profile",
+	"posts":      "posts",
+	"reels":      "reels",
+	"stories":    "stories",
+	"highlights": "highlights",
+	"tagged":     "tagged",
+	"igtv":       "igtv",
+	"saved":      "saved",
 }
 
 // OrderedSectionDirs lists numbered section folders in display order.
@@ -75,21 +110,41 @@ func IsImageFile(name string) bool {
 
 // SectionFolder returns the directory path for a logical section inside archiveDir.
 func SectionFolder(archiveDir, section string, flat bool) string {
-	if flat {
+	return SectionFolderWithLayout(archiveDir, section, NormalizeLayout("", flat))
+}
+
+// SectionFolderWithLayout returns the directory path for a logical section using the given layout mode.
+func SectionFolderWithLayout(archiveDir, section, mode string) string {
+	switch NormalizeLayout(mode, false) {
+	case LayoutFlat:
 		return archiveDir
+	case LayoutClean:
+		if sub, ok := CleanSectionDirs[section]; ok {
+			return filepath.Join(archiveDir, sub)
+		}
+		return filepath.Join(archiveDir, section)
+	default:
+		if sub, ok := SectionDirs[section]; ok {
+			return filepath.Join(archiveDir, sub)
+		}
+		return filepath.Join(archiveDir, section)
 	}
-	if sub, ok := SectionDirs[section]; ok {
-		return filepath.Join(archiveDir, sub)
-	}
-	return filepath.Join(archiveDir, section)
 }
 
 // HighlightFolder returns the organized folder for a specific highlight reel.
 func HighlightFolder(archiveDir string, index int, title, highlightID string, flat bool) string {
-	base := SectionFolder(archiveDir, "highlights", flat)
+	return HighlightFolderWithLayout(archiveDir, index, title, highlightID, NormalizeLayout("", flat))
+}
+
+// HighlightFolderWithLayout returns the folder for a specific highlight reel using the given layout mode.
+func HighlightFolderWithLayout(archiveDir string, index int, title, highlightID, mode string) string {
+	base := SectionFolderWithLayout(archiveDir, "highlights", mode)
 	safeTitle := sanitizeSegment(title, 48)
 	if safeTitle == "" {
 		safeTitle = "highlight"
+	}
+	if NormalizeLayout(mode, false) == LayoutClean {
+		return filepath.Join(base, fmt.Sprintf("%02d_%s", index, safeTitle))
 	}
 	safeID := sanitizeSegment(highlightID, 48)
 	return filepath.Join(base, fmt.Sprintf("%02d_%s_%s", index, safeTitle, safeID))
@@ -97,6 +152,11 @@ func HighlightFolder(archiveDir string, index int, title, highlightID string, fl
 
 // MediaDestPath resolves the exact file path for a downloaded media item in organized or flat layout.
 func MediaDestPath(archiveDir, section string, flat bool, takenAt time.Time, postID, mediaID string, slideIndex, slideCount int, ext string, isThumb bool, highlightDir string) string {
+	return MediaDestPathWithLayout(archiveDir, section, NormalizeLayout("", flat), takenAt, postID, mediaID, slideIndex, slideCount, ext, isThumb, highlightDir)
+}
+
+// MediaDestPathWithLayout resolves the file path for a downloaded media item in clean, organized, or flat layout.
+func MediaDestPathWithLayout(archiveDir, section, mode string, takenAt time.Time, postID, mediaID string, slideIndex, slideCount int, ext string, isThumb bool, highlightDir string) string {
 	if ext == "" {
 		ext = ".jpg"
 	}
@@ -132,13 +192,26 @@ func MediaDestPath(archiveDir, section string, flat bool, takenAt time.Time, pos
 		name = fmt.Sprintf("%s_%s%s", ts, id, ext)
 	}
 
-	if flat {
+	norm := NormalizeLayout(mode, false)
+	if norm == LayoutFlat {
 		return filepath.Join(archiveDir, name)
 	}
 
-	base := SectionFolder(archiveDir, section, false)
+	base := SectionFolderWithLayout(archiveDir, section, norm)
 	if section == "highlights" && highlightDir != "" {
 		base = highlightDir
+	}
+
+	if norm == LayoutClean {
+		if isThumb {
+			return filepath.Join(archiveDir, ".meta", "thumbnails", section, name)
+		}
+		if slideCount > 1 && section != "reels" && section != "stories" && section != "igtv" {
+			carouselDir := filepath.Join(base, fmt.Sprintf("%s_%s", ts, id))
+			slideName := fmt.Sprintf("%02d%s", slideIndex, ext)
+			return filepath.Join(carouselDir, slideName)
+		}
+		return filepath.Join(base, name)
 	}
 
 	if isThumb {
@@ -157,15 +230,24 @@ func MediaDestPath(archiveDir, section string, flat bool, takenAt time.Time, pos
 
 // MetadataPath returns the JSON sidecar path for a section/item.
 func MetadataPath(archiveDir, section string, flat bool, takenAt time.Time, id, highlightDir string) string {
+	return MetadataPathWithLayout(archiveDir, section, NormalizeLayout("", flat), takenAt, id, highlightDir)
+}
+
+// MetadataPathWithLayout returns the JSON sidecar path for a section/item using the given layout mode.
+func MetadataPathWithLayout(archiveDir, section, mode string, takenAt time.Time, id, highlightDir string) string {
 	ts := takenAt.UTC().Format("2006-01-02_15-04-05")
 	if takenAt.IsZero() {
 		ts = "0000-00-00_00-00-00"
 	}
 	file := fmt.Sprintf("%s_%s.json", ts, sanitizeSegment(id, 64))
-	if flat {
+	norm := NormalizeLayout(mode, false)
+	if norm == LayoutFlat {
 		return filepath.Join(archiveDir, file)
 	}
-	base := SectionFolder(archiveDir, section, false)
+	if norm == LayoutClean {
+		return filepath.Join(archiveDir, ".meta", "metadata", section, file)
+	}
+	base := SectionFolderWithLayout(archiveDir, section, norm)
 	if section == "highlights" && highlightDir != "" {
 		base = highlightDir
 	}
@@ -176,18 +258,22 @@ func MetadataPath(archiveDir, section string, flat bool, takenAt time.Time, id, 
 type SectionStats struct {
 	Files      int   `json:"files"`
 	MediaFiles int   `json:"media_files"`
+	Photos     int   `json:"photos,omitempty"`
+	Videos     int   `json:"videos,omitempty"`
 	Bytes      int64 `json:"bytes"`
 }
 
 // FolderStats summarizes an entire archive folder.
 type FolderStats struct {
-	TotalFiles int                     `json:"total_files"`
-	TotalMedia int                     `json:"total_media"`
-	TotalBytes int64                   `json:"total_bytes"`
-	Sections   map[string]SectionStats `json:"sections"`
+	TotalFiles  int                     `json:"total_files"`
+	TotalMedia  int                     `json:"total_media"`
+	TotalPhotos int                     `json:"total_photos,omitempty"`
+	TotalVideos int                     `json:"total_videos,omitempty"`
+	TotalBytes  int64                   `json:"total_bytes"`
+	Sections    map[string]SectionStats `json:"sections"`
 }
 
-// SummarizeFolder walks archiveDir and collects file, media, and byte counts.
+// SummarizeFolder walks archiveDir and collects file, media, photo/video, and byte counts.
 func SummarizeFolder(archiveDir string) (FolderStats, error) {
 	stats := FolderStats{Sections: make(map[string]SectionStats)}
 	err := filepath.WalkDir(archiveDir, func(path string, d os.DirEntry, walkErr error) error {
@@ -225,6 +311,13 @@ func SummarizeFolder(archiveDir string) (FolderStats, error) {
 		if IsMediaFile(name) && !isMetadataPath(rel) {
 			sec.MediaFiles++
 			stats.TotalMedia++
+			if IsVideoFile(name) {
+				sec.Videos++
+				stats.TotalVideos++
+			} else if IsImageFile(name) {
+				sec.Photos++
+				stats.TotalPhotos++
+			}
 		}
 		stats.Sections[secKey] = sec
 		return nil
@@ -235,30 +328,85 @@ func SummarizeFolder(archiveDir string) (FolderStats, error) {
 func isMetadataPath(rel string) bool {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	for _, p := range parts {
-		if strings.EqualFold(p, "metadata") {
+		if strings.EqualFold(p, "metadata") || strings.EqualFold(p, "thumbnails") || strings.EqualFold(p, ".meta") {
 			return true
 		}
 	}
 	return false
 }
 
-// WriteIndexMarkdown writes INDEX.md matching ReelVault's exact layout.
+// ProfileSummary carries optional human-readable profile metadata for INDEX.md and catalog.json.
+type ProfileSummary struct {
+	Username    string `json:"username"`
+	FullName    string `json:"full_name,omitempty"`
+	UserID      int64  `json:"user_id,omitempty"`
+	Biography   string `json:"biography,omitempty"`
+	ExternalURL string `json:"external_url,omitempty"`
+	Followers   int64  `json:"followers,omitempty"`
+	Following   int64  `json:"following,omitempty"`
+	MediaCount  int64  `json:"media_count,omitempty"`
+	Verified    bool   `json:"verified,omitempty"`
+	Private     bool   `json:"private,omitempty"`
+	Layout      string `json:"layout,omitempty"`
+	HasGallery  bool   `json:"-"`
+	HasCatalog  bool   `json:"-"`
+}
+
+// WriteIndexMarkdown writes INDEX.md matching ReelVault's layout.
 func WriteIndexMarkdown(archiveDir, username string, userID int64, stats FolderStats, now time.Time) error {
+	return WriteRichIndexMarkdown(archiveDir, ProfileSummary{Username: username, UserID: userID}, stats, now)
+}
+
+// WriteRichIndexMarkdown writes a clean, structured INDEX.md with profile details, quick links, and section breakdown.
+func WriteRichIndexMarkdown(archiveDir string, prof ProfileSummary, stats FolderStats, now time.Time) error {
 	var b strings.Builder
+	username := prof.Username
 	fmt.Fprintf(&b, "# Instagram Archive: %s\n\n", username)
-	fmt.Fprintf(&b, "- **Folder:** `%s`\n", filepath.Base(archiveDir))
-	if userID > 0 {
-		fmt.Fprintf(&b, "- **User ID:** `%d`\n", userID)
+	folderLabel := filepath.Base(archiveDir)
+	if strings.HasPrefix(folderLabel, ".reelvault-") && username != "" {
+		folderLabel = username
+	}
+	fmt.Fprintf(&b, "- **Folder:** `%s`\n", folderLabel)
+	if prof.FullName != "" {
+		fmt.Fprintf(&b, "- **Name:** %s\n", prof.FullName)
+	}
+	if prof.UserID > 0 {
+		fmt.Fprintf(&b, "- **User ID:** `%d`\n", prof.UserID)
+	}
+	if username != "" && !strings.HasPrefix(username, "media_") {
+		fmt.Fprintf(&b, "- **Profile:** https://www.instagram.com/%s/\n", username)
+	}
+	if prof.Followers > 0 || prof.Following > 0 {
+		fmt.Fprintf(&b, "- **Audience:** %d followers · %d following\n", prof.Followers, prof.Following)
+	}
+	if prof.Layout != "" {
+		fmt.Fprintf(&b, "- **Layout:** `%s`\n", prof.Layout)
 	}
 	fmt.Fprintf(&b, "- **Updated (UTC):** %s\n", now.UTC().Format("2006-01-02 15:04:05 UTC"))
-	fmt.Fprintf(&b, "- **Total Media Files:** %d\n", stats.TotalMedia)
-	fmt.Fprintf(&b, "- **Total Size:** %s\n\n", formatSize(stats.TotalBytes))
-	b.WriteString("## Categorized Contents\n\n")
-	b.WriteString("| Category | Media Files | Total Files | Size |\n")
-	b.WriteString("| --- | ---: | ---: | ---: |\n")
+	fmt.Fprintf(&b, "- **Total Media Files:** %d (%d photos, %d videos)\n", stats.TotalMedia, stats.TotalPhotos, stats.TotalVideos)
+	fmt.Fprintf(&b, "- **Total Size:** %s\n", formatSize(stats.TotalBytes))
+	if prof.HasGallery || prof.HasCatalog {
+		var links []string
+		if prof.HasGallery {
+			links = append(links, "[gallery.html](gallery.html)")
+		}
+		if prof.HasCatalog {
+			links = append(links, "[catalog.json](catalog.json)")
+		}
+		fmt.Fprintf(&b, "- **Quick Open:** %s\n", strings.Join(links, " · "))
+	}
+	if bio := strings.TrimSpace(prof.Biography); bio != "" {
+		b.WriteString("\n> " + strings.ReplaceAll(bio, "\n", "\n> ") + "\n")
+	}
+	b.WriteString("\n## Categorized Contents\n\n")
+	b.WriteString("| Category | Photos | Videos | Media Files | Total Files | Size |\n")
+	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: |\n")
 
 	keys := make([]string, 0, len(stats.Sections))
 	for k := range stats.Sections {
+		if k == ".meta" {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -268,10 +416,52 @@ func WriteIndexMarkdown(archiveDir, username string, userID int64, stats FolderS
 		if k != "root" {
 			label = k + "/"
 		}
-		fmt.Fprintf(&b, "| `%s` | %d | %d | %s |\n", label, s.MediaFiles, s.Files, formatSize(s.Bytes))
+		fmt.Fprintf(&b, "| `%s` | %d | %d | %d | %d | %s |\n", label, s.Photos, s.Videos, s.MediaFiles, s.Files, formatSize(s.Bytes))
 	}
 
 	return atomicWrite(filepath.Join(archiveDir, "INDEX.md"), []byte(b.String()), 0o644)
+}
+
+// CatalogEntry is a clean, normalized record for one archived post, reel, story, or highlight item.
+type CatalogEntry struct {
+	Section   string   `json:"section"`
+	PostID    string   `json:"post_id"`
+	Shortcode string   `json:"shortcode,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	Type      string   `json:"type"`
+	TakenAt   string   `json:"taken_at,omitempty"`
+	Caption   string   `json:"caption,omitempty"`
+	Hashtags  []string `json:"hashtags,omitempty"`
+	Location  string   `json:"location,omitempty"`
+	Likes     int64    `json:"likes,omitempty"`
+	Comments  int64    `json:"comments,omitempty"`
+	Plays     int64    `json:"plays,omitempty"`
+	Files     []string `json:"files"`
+}
+
+// Catalog is the clean, human- and script-friendly content index written as catalog.json.
+type Catalog struct {
+	SchemaVersion int            `json:"schema_version"`
+	GeneratedAt   string         `json:"generated_at"`
+	Profile       ProfileSummary `json:"profile"`
+	TotalItems    int            `json:"total_items"`
+	Items         []CatalogEntry `json:"items"`
+}
+
+// WriteCatalogJSON atomically writes catalog.json inside archiveDir.
+func WriteCatalogJSON(archiveDir string, cat Catalog) (string, error) {
+	cat.SchemaVersion = 1
+	cat.TotalItems = len(cat.Items)
+	data, err := json.MarshalIndent(cat, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("marshal catalog: %w", err)
+	}
+	data = append(data, '\n')
+	dest := filepath.Join(archiveDir, "catalog.json")
+	if err := atomicWrite(dest, data, 0o644); err != nil {
+		return "", err
+	}
+	return dest, nil
 }
 
 // Manifest is ReelVault's schema v2 run manifest JSON written beside the archive folder.
@@ -388,7 +578,7 @@ func FindArchiveFolders(root string) ([]string, error) {
 	}
 	var found []string
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".reelvault-") {
 			continue
 		}
 		full := filepath.Join(root, e.Name())
@@ -410,6 +600,14 @@ func isArchiveFolder(full, root, name string) bool {
 		if fi, err := os.Stat(filepath.Join(full, sec)); err == nil && fi.IsDir() {
 			return true
 		}
+	}
+	for _, sec := range []string{"posts", "reels", "profile", "stories", "highlights"} {
+		if fi, err := os.Stat(filepath.Join(full, sec)); err == nil && fi.IsDir() {
+			return true
+		}
+	}
+	if _, err := os.Stat(filepath.Join(full, "catalog.json")); err == nil {
+		return true
 	}
 	for _, suffix := range []string{".reelvault.sqlite3", ".reelvault.state.json", ".manifest.json"} {
 		if _, err := os.Stat(filepath.Join(root, name+suffix)); err == nil {
@@ -562,10 +760,6 @@ func atomicWrite(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

@@ -290,10 +290,11 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 	}
 
 	// Track known post IDs (and optionally file paths) for --dedupe-reels / --hardlink-dedupe
+	layoutMode := layout.NormalizeLayout(opts.Layout, opts.Flat)
 	postIDsForDedupe := make(map[string]bool)
 	postFilePaths := make(map[string]string)
 	if opts.DedupeReels {
-		if existing, err := layout.CollectValidMediaIDs(layout.SectionFolder(archiveDir, "posts", opts.Flat)); err == nil {
+		if existing, err := layout.CollectValidMediaIDs(layout.SectionFolderWithLayout(archiveDir, "posts", layoutMode)); err == nil {
 			for k := range existing {
 				postIDsForDedupe[k] = true
 			}
@@ -360,6 +361,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 	defer c.SetOnRetry(nil)
 
 	var cachedPosts []MediaItem
+	var catalogItems []layout.CatalogEntry
 	for secIdx, sec := range sections {
 		if ctx.Err() != nil {
 			res.StoppedReason = "cancelled by user (Ctrl+C)"
@@ -527,7 +529,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			if ctx.Err() != nil {
 				break
 			}
-			hd := layout.HighlightFolder(archiveDir, h.Index, h.Title, h.ID, opts.Flat)
+			hd := layout.HighlightFolderWithLayout(archiveDir, h.Index, h.Title, h.ID, layoutMode)
 			hlDirs[h.ID] = hd
 			if err := os.MkdirAll(hd, 0o755); err == nil {
 				_ = fsutil.AtomicWriteFile(filepath.Join(hd, "title.txt"), []byte(h.Title+"\n"), 0o644)
@@ -591,7 +593,8 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		}
 
 		// Download section media concurrently with bounded errgroup
-		dlErr := c.downloadSectionItems(ctx, sec, toDownload, archiveDir, hlDirs, opts, st, postFilePaths, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit)
+		secCatalog, dlErr := c.downloadSectionItems(ctx, sec, toDownload, archiveDir, hlDirs, opts, st, postFilePaths, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit)
+		catalogItems = append(catalogItems, secCatalog...)
 
 		if fetchErr != nil {
 			res.SectionErrors[sec] = fetchErr.Error()
@@ -620,15 +623,39 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 	res.BytesDownloaded = atomic.LoadInt64(&totalBytes)
 	res.Complete = ctx.Err() == nil && !stoppedByRestriction && len(res.SectionErrors) == 0 && res.Failed == 0
 
-	// Write INDEX.md, offline gallery.html, FTS5 search index & optional manifest.json
-	stats, _ := layout.SummarizeFolder(archiveDir)
-	if !opts.Flat {
-		_ = layout.WriteIndexMarkdown(archiveDir, prof.Username, prof.ID, stats, time.Now().UTC())
+	// Write catalog.json, offline gallery.html, rich INDEX.md, FTS5 search index & optional manifest.json
+	profSummary := layout.ProfileSummary{
+		Username:    prof.Username,
+		FullName:    prof.FullName,
+		UserID:      prof.ID,
+		Biography:   prof.Biography,
+		ExternalURL: prof.ExternalURL,
+		Followers:   prof.FollowerCount,
+		Following:   prof.FollowingCount,
+		MediaCount:  prof.MediaCount,
+		Verified:    prof.IsVerified,
+		Private:     prof.IsPrivate,
+		Layout:      layoutMode,
+	}
+	if !opts.NoMetadata && ctx.Err() == nil && len(catalogItems) > 0 {
+		if cp, cErr := layout.WriteCatalogJSON(archiveDir, layout.Catalog{
+			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			Profile:     profSummary,
+			Items:       catalogItems,
+		}); cErr == nil {
+			res.CatalogPath = cp
+			profSummary.HasCatalog = true
+		}
 	}
 	if !opts.NoGallery && ctx.Err() == nil && (res.Downloaded > 0 || res.Skipped > 0) {
-		if gp, gErr := gallery.GenerateStatic(archiveDir); gErr == nil {
+		if gp, gErr := gallery.GenerateStaticWithTitle(archiveDir, prof.Username); gErr == nil {
 			res.GalleryPath = gp
+			profSummary.HasGallery = true
 		}
+	}
+	stats, _ := layout.SummarizeFolder(archiveDir)
+	if !opts.Flat {
+		_ = layout.WriteRichIndexMarkdown(archiveDir, profSummary, stats, time.Now().UTC())
 	}
 	if st != nil && ctx.Err() == nil {
 		_, _ = st.RebuildFTSFromArchive(ctx, archiveDir, prof.Username)
@@ -781,7 +808,7 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 			res.SectionsCompleted = []string{"media"}
 			res.Elapsed = time.Since(started)
 			if !opts.NoGallery {
-				if gp, gErr := gallery.GenerateStatic(destDir); gErr == nil {
+				if gp, gErr := gallery.GenerateStaticWithTitle(destDir, folderName); gErr == nil {
 					res.GalleryPath = gp
 				}
 			}
@@ -812,7 +839,7 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	res.SectionsRequested = []string{"media"}
 
 	var done, downloaded, skipped, failed, totalBytes int64
-	err = c.downloadSectionItems(ctx, "posts", items, archiveDir, nil, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
+	singleCatalog, err := c.downloadSectionItems(ctx, "posts", items, archiveDir, nil, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
 		func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
 			emitProgress(sink, ProgressEvent{
 				Phase: phase, Section: sec, SectionIndex: 1, SectionTotal: 1,
@@ -835,14 +862,34 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	if res.Complete {
 		res.SectionsCompleted = []string{"media"}
 	}
-	stats, _ := layout.SummarizeFolder(archiveDir)
-	if !opts.Flat {
-		_ = layout.WriteIndexMarkdown(archiveDir, folderName, res.UserID, stats, time.Now().UTC())
+	singleSummary := layout.ProfileSummary{
+		Username: folderName,
+		UserID:   res.UserID,
+		Layout:   layout.NormalizeLayout(opts.Layout, opts.Flat),
+	}
+	if !opts.NoMetadata && ctx.Err() == nil && len(singleCatalog) > 0 {
+		if cp, cErr := layout.WriteCatalogJSON(archiveDir, layout.Catalog{
+			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			Profile:     singleSummary,
+			Items:       singleCatalog,
+		}); cErr == nil {
+			res.CatalogPath = cp
+			singleSummary.HasCatalog = true
+		}
 	}
 	if !opts.NoGallery && ctx.Err() == nil && (res.Downloaded > 0 || res.Skipped > 0) {
-		if gp, gErr := gallery.GenerateStatic(archiveDir); gErr == nil {
-			res.GalleryPath = gp
+		title := res.Username
+		if title == "" {
+			title = folderName
 		}
+		if gp, gErr := gallery.GenerateStaticWithTitle(archiveDir, title); gErr == nil {
+			res.GalleryPath = gp
+			singleSummary.HasGallery = true
+		}
+	}
+	stats, _ := layout.SummarizeFolder(archiveDir)
+	if !opts.Flat {
+		_ = layout.WriteRichIndexMarkdown(archiveDir, singleSummary, stats, time.Now().UTC())
 	}
 	if opts.ZipOnly && res.Complete {
 		res.finishZip(ctx, filepath.Join(opts.OutputDir, folderName+".zip"), nil)
@@ -893,30 +940,48 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 }
 
 func (c *Client) saveProfileAssets(ctx context.Context, prof *ProfileInfo, archiveDir string, opts SyncOptions, downloaded, skipped, totalBytes *int64) error {
-	profDir := layout.SectionFolder(archiveDir, "profile", opts.Flat)
+	layoutMode := layout.NormalizeLayout(opts.Layout, opts.Flat)
+	profDir := layout.SectionFolderWithLayout(archiveDir, "profile", layoutMode)
 	if err := os.MkdirAll(profDir, 0o755); err != nil {
 		return err
 	}
-	// profile_info.txt
+	// Clean, structured profile_info.txt
 	var b strings.Builder
-	fmt.Fprintf(&b, "Username: %s\n", prof.Username)
-	fmt.Fprintf(&b, "Full Name: %s\n", prof.FullName)
-	fmt.Fprintf(&b, "User ID: %d\n", prof.ID)
-	fmt.Fprintf(&b, "Verified: %t\n", prof.IsVerified)
-	fmt.Fprintf(&b, "Private: %t\n", prof.IsPrivate)
-	fmt.Fprintf(&b, "Category: %s\n", prof.Category)
-	fmt.Fprintf(&b, "Followers: %d\n", prof.FollowerCount)
-	fmt.Fprintf(&b, "Following: %d\n", prof.FollowingCount)
+	fmt.Fprintf(&b, "Username:    @%s\n", prof.Username)
+	if prof.FullName != "" {
+		fmt.Fprintf(&b, "Full Name:   %s\n", prof.FullName)
+	}
+	if prof.ID > 0 {
+		fmt.Fprintf(&b, "User ID:     %d\n", prof.ID)
+	}
+	fmt.Fprintf(&b, "Profile URL: https://www.instagram.com/%s/\n", prof.Username)
+	fmt.Fprintf(&b, "Visibility:  %s", map[bool]string{true: "Private", false: "Public"}[prof.IsPrivate])
+	if prof.IsVerified {
+		b.WriteString(" (Verified)")
+	}
+	b.WriteString("\n")
+	if prof.Category != "" {
+		fmt.Fprintf(&b, "Category:    %s\n", prof.Category)
+	}
+	fmt.Fprintf(&b, "Followers:   %d\n", prof.FollowerCount)
+	fmt.Fprintf(&b, "Following:   %d\n", prof.FollowingCount)
 	fmt.Fprintf(&b, "Media Count: %d\n", prof.MediaCount)
-	fmt.Fprintf(&b, "External URL: %s\n", prof.ExternalURL)
-	fmt.Fprintf(&b, "\nBiography:\n%s\n", prof.Biography)
+	if prof.ExternalURL != "" {
+		fmt.Fprintf(&b, "Website:     %s\n", prof.ExternalURL)
+	}
+	fmt.Fprintf(&b, "Archived:    %s\n", time.Now().UTC().Format("2006-01-02 15:04:05 UTC"))
+	if bio := strings.TrimSpace(prof.Biography); bio != "" {
+		fmt.Fprintf(&b, "\nBiography:\n%s\n", bio)
+	}
 	if err := fsutil.AtomicWriteFile(filepath.Join(profDir, "profile_info.txt"), []byte(b.String()), 0o644); err != nil {
 		return err
 	}
 
 	if !opts.NoMetadata && prof.Raw != nil {
 		metaDir := profDir
-		if !opts.Flat {
+		if layoutMode == layout.LayoutClean {
+			metaDir = filepath.Join(archiveDir, ".meta", "metadata", "profile")
+		} else if layoutMode == layout.LayoutOrganized {
 			metaDir = filepath.Join(profDir, "metadata")
 		}
 		if rawBytes, err := json.MarshalIndent(prof.Raw, "", "  "); err == nil {
@@ -1210,19 +1275,22 @@ func (c *Client) downloadSectionItems(
 	secIdx int,
 	totalDone, totalDownloaded, totalSkipped, totalFailed, totalBytes *int64,
 	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
-) error {
+) ([]layout.CatalogEntry, error) {
 	if len(items) == 0 {
-		return nil
+		return nil, nil
 	}
+	layoutMode := layout.NormalizeLayout(opts.Layout, opts.Flat)
 	type slideJob struct {
 		item       MediaItem
 		slide      Slide
 		slideCount int
 		hlDir      string
+		metaOnce   *sync.Once
 		remaining  *atomic.Int32
 	}
 
 	jobs := make([]slideJob, 0, len(items))
+	catalog := make([]layout.CatalogEntry, 0, len(items))
 	var batchMu sync.Mutex
 	records := make([]store.MediaRecord, 0, len(items))
 	notify := func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
@@ -1236,15 +1304,6 @@ func (c *Client) downloadSectionItems(
 		if section == "highlights" && hlDirs != nil {
 			hlDir = hlDirs[item.HighlightID]
 		}
-		if !opts.NoMetadata && item.Raw != nil {
-			metaPath := layout.MetadataPath(archiveDir, section, opts.Flat, item.TakenAt, item.PostID, hlDir)
-			// Skip redundant JSON marshal + atomic temp write when sidecar already exists.
-			if fi, err := os.Stat(metaPath); err != nil || fi.Size() == 0 {
-				if rawBytes, err := json.MarshalIndent(item.Raw, "", "  "); err == nil {
-					_ = fsutil.AtomicWriteFile(metaPath, rawBytes, 0o644)
-				}
-			}
-		}
 		sc := len(item.Slides)
 		if sc == 0 {
 			atomic.AddInt64(totalDone, 1)
@@ -1253,19 +1312,59 @@ func (c *Client) downloadSectionItems(
 		}
 		rem := &atomic.Int32{}
 		rem.Store(int32(sc))
+		metaOnce := &sync.Once{}
+		relFiles := make([]string, 0, sc)
 		for _, sl := range item.Slides {
+			dest := layout.MediaDestPathWithLayout(archiveDir, section, layoutMode, item.TakenAt, item.PostID, sl.MediaID, sl.Index, sc, sl.Primary.Ext, false, hlDir)
+			if rel, rErr := filepath.Rel(archiveDir, dest); rErr == nil {
+				relFiles = append(relFiles, filepath.ToSlash(rel))
+			}
 			jobs = append(jobs, slideJob{
 				item:       item,
 				slide:      sl,
 				slideCount: sc,
 				hlDir:      hlDir,
+				metaOnce:   metaOnce,
 				remaining:  rem,
 			})
 		}
+		itemType := "photo"
+		if sc > 1 {
+			itemType = "carousel"
+		} else if item.IsVideo {
+			itemType = "video"
+		}
+		igURL := ""
+		if item.Shortcode != "" {
+			if section == "reels" || item.ProductType == "clips" {
+				igURL = "https://www.instagram.com/reel/" + item.Shortcode + "/"
+			} else {
+				igURL = "https://www.instagram.com/p/" + item.Shortcode + "/"
+			}
+		}
+		takenStr := ""
+		if !item.TakenAt.IsZero() {
+			takenStr = item.TakenAt.UTC().Format(time.RFC3339)
+		}
+		catalog = append(catalog, layout.CatalogEntry{
+			Section:   section,
+			PostID:    item.PostID,
+			Shortcode: item.Shortcode,
+			URL:       igURL,
+			Type:      itemType,
+			TakenAt:   takenStr,
+			Caption:   item.Caption,
+			Hashtags:  extractHashtags(item.Caption),
+			Location:  item.Location,
+			Likes:     item.LikeCount,
+			Comments:  item.CommentCnt,
+			Plays:     item.PlayCount,
+			Files:     relFiles,
+		})
 	}
 
 	if len(jobs) == 0 {
-		return nil
+		return catalog, nil
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -1286,8 +1385,20 @@ func (c *Client) downloadSectionItems(
 				}
 			}()
 
+			// Write per-post metadata JSON concurrently (once per post) so CDN downloads start immediately.
+			if !opts.NoMetadata && it.Raw != nil && j.metaOnce != nil {
+				j.metaOnce.Do(func() {
+					metaPath := layout.MetadataPathWithLayout(archiveDir, section, layoutMode, it.TakenAt, it.PostID, j.hlDir)
+					if fi, err := os.Stat(metaPath); err != nil || fi.Size() == 0 {
+						if rawBytes, err := json.MarshalIndent(it.Raw, "", "  "); err == nil {
+							_ = fsutil.AtomicWriteFile(metaPath, rawBytes, 0o644)
+						}
+					}
+				})
+			}
+
 			entryKey := store.ArchiveKey(section, it.PostID, sl.MediaID, opts.DedupeReels)
-			dest := layout.MediaDestPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, sl.MediaID, sl.Index, j.slideCount, sl.Primary.Ext, false, j.hlDir)
+			dest := layout.MediaDestPathWithLayout(archiveDir, section, layoutMode, it.TakenAt, it.PostID, sl.MediaID, sl.Index, j.slideCount, sl.Primary.Ext, false, j.hlDir)
 
 			// Skip if already present and non-empty
 			if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
@@ -1381,7 +1492,7 @@ func (c *Client) downloadSectionItems(
 
 			// Optional video thumbnail
 			if !opts.NoThumbnails && sl.IsVideo && sl.Thumbnail.URL != "" {
-				thumbDest := layout.MediaDestPath(archiveDir, section, opts.Flat, it.TakenAt, it.PostID, sl.MediaID, sl.Index, j.slideCount, sl.Thumbnail.Ext, true, j.hlDir)
+				thumbDest := layout.MediaDestPathWithLayout(archiveDir, section, layoutMode, it.TakenAt, it.PostID, sl.MediaID, sl.Index, j.slideCount, sl.Thumbnail.Ext, true, j.hlDir)
 				if fi, err := os.Stat(thumbDest); err != nil || fi.Size() == 0 {
 					if tdr, tErr := c.DownloadFile(gctx, sl.Thumbnail.URL, thumbDest, nil); tErr == nil {
 						atomic.AddInt64(totalBytes, tdr.Bytes)
@@ -1417,7 +1528,30 @@ func (c *Client) downloadSectionItems(
 	if st != nil && len(records) > 0 {
 		_ = st.RecordMediaBatch(context.Background(), records)
 	}
-	return err
+	return catalog, err
+}
+
+func extractHashtags(caption string) []string {
+	if caption == "" {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, field := range strings.Fields(caption) {
+		if !strings.HasPrefix(field, "#") || len(field) < 2 {
+			continue
+		}
+		tag := strings.TrimRight(field, ".,!?;:)\"]}'")
+		if len(tag) < 2 {
+			continue
+		}
+		lower := strings.ToLower(tag)
+		if !seen[lower] {
+			seen[lower] = true
+			out = append(out, tag)
+		}
+	}
+	return out
 }
 
 func filterItems(items []MediaItem, opts SyncOptions, section string, postIDs map[string]bool) []MediaItem {
@@ -1519,5 +1653,5 @@ func (r *SyncResult) finishZip(ctx context.Context, path string, progress zipper
 		r.SectionErrors["cleanup"] = err.Error()
 		return
 	}
-	r.ArchiveDir, r.GalleryPath = "", ""
+	r.ArchiveDir, r.GalleryPath, r.CatalogPath = "", "", ""
 }

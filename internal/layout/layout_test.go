@@ -135,6 +135,54 @@ func TestFindArchiveFolders(t *testing.T) {
 	}
 }
 
+func TestCleanLayoutAndCatalogJSON(t *testing.T) {
+	ts := time.Date(2026, 4, 12, 9, 30, 15, 0, time.UTC)
+	root := t.TempDir()
+
+	pPhoto := MediaDestPathWithLayout(root, "posts", LayoutClean, ts, "111", "111", 1, 1, ".jpg", false, "")
+	if !strings.HasSuffix(pPhoto, filepath.Join("posts", "2026-04-12_09-30-15_111.jpg")) {
+		t.Fatalf("unexpected clean photo path: %q", pPhoto)
+	}
+	pCarousel := MediaDestPathWithLayout(root, "posts", LayoutClean, ts, "222", "222", 2, 3, ".jpg", false, "")
+	if !strings.HasSuffix(pCarousel, filepath.Join("posts", "2026-04-12_09-30-15_222", "02.jpg")) {
+		t.Fatalf("unexpected clean carousel path: %q", pCarousel)
+	}
+	pThumb := MediaDestPathWithLayout(root, "reels", LayoutClean, ts, "333", "333", 1, 1, ".jpg", true, "")
+	if !strings.HasSuffix(pThumb, filepath.Join(".meta", "thumbnails", "reels", "2026-04-12_09-30-15_333p.jpg")) {
+		t.Fatalf("unexpected clean thumb path: %q", pThumb)
+	}
+	pMeta := MetadataPathWithLayout(root, "posts", LayoutClean, ts, "111", "")
+	if !strings.HasSuffix(pMeta, filepath.Join(".meta", "metadata", "posts", "2026-04-12_09-30-15_111.json")) {
+		t.Fatalf("unexpected clean metadata path: %q", pMeta)
+	}
+
+	mustWrite(t, pPhoto, "img")
+	mustWrite(t, pThumb, "thumb")
+	catPath, err := WriteCatalogJSON(root, Catalog{
+		GeneratedAt: ts.Format(time.RFC3339),
+		Profile:     ProfileSummary{Username: "creator", Layout: LayoutClean},
+		Items: []CatalogEntry{{
+			Section: "posts",
+			PostID:  "111",
+			Type:    "photo",
+			Files:   []string{"posts/2026-04-12_09-30-15_111.jpg"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("WriteCatalogJSON failed: %v", err)
+	}
+	if _, err := os.Stat(catPath); err != nil {
+		t.Fatalf("catalog.json missing: %v", err)
+	}
+	stats, err := SummarizeFolder(root)
+	if err != nil {
+		t.Fatalf("SummarizeFolder failed: %v", err)
+	}
+	if stats.TotalPhotos != 1 || stats.TotalMedia != 1 {
+		t.Fatalf("expected 1 photo (excluding .meta thumb), got photos=%d media=%d", stats.TotalPhotos, stats.TotalMedia)
+	}
+}
+
 func mustWrite(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

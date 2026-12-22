@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -122,6 +123,7 @@ type Model struct {
 
 	targetInput textinput.Model
 	targetErr   string
+	recentIdx   int
 	searchInput textinput.Model
 	searchQuery string
 	searchHits  []store.SearchResult
@@ -451,6 +453,26 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.toastMsg, m.toastErr = "", ""
 			m.scr = screenSettings
 			return m, nil
+		case "z":
+			m.cfg.NoZip = !m.cfg.NoZip
+			if err := m.saveConfig(); err != nil {
+				m.toastErr = "Format updated for session, but could not save config: " + err.Error()
+				m.toastMsg = ""
+			} else {
+				m.toastErr = ""
+				m.toastMsg = "Output format: " + m.formatLabel()
+			}
+			return m, nil
+		case "l":
+			m.cycleLayout()
+			if err := m.saveConfig(); err != nil {
+				m.toastErr = "Layout updated for session, but could not save config: " + err.Error()
+				m.toastMsg = ""
+			} else {
+				m.toastErr = ""
+				m.toastMsg = "Folder layout: " + m.layoutLabel()
+			}
+			return m, nil
 		case "enter":
 			switch m.menuCursor {
 			case 0:
@@ -502,10 +524,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			cmd := m.beginLookupCmd(t, false)
 			return m, cmd
 		}
-		// Allow picking recent targets with ctrl+r? keep simple: typing or arrow up fills most recent
+		// Cycle through recent targets on Tab.
 		if key == "tab" && len(m.cfg.RecentTargets) > 0 {
-			m.targetInput.SetValue(m.cfg.RecentTargets[0])
+			m.targetInput.SetValue(m.cfg.RecentTargets[m.recentIdx%len(m.cfg.RecentTargets)])
 			m.targetInput.CursorEnd()
+			m.recentIdx++
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -535,6 +558,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		case "z":
 			m.cfg.NoZip = !m.cfg.NoZip
+		case "l":
+			m.cycleLayout()
 		case "s":
 			m.scr = screenSections
 			return m, nil
@@ -815,7 +840,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.settingsCursor--
 			}
 		case "down", "j":
-			if m.settingsCursor < 11 {
+			if m.settingsCursor < 12 {
 				m.settingsCursor++
 			}
 		case "enter", " ":
@@ -836,28 +861,30 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			case 1:
 				m.cfg.NoZip = !m.cfg.NoZip
 			case 2:
-				m.cfg.WriteManifest = !m.cfg.WriteManifest
+				m.cycleLayout()
 			case 3:
-				m.cfg.DedupeReels = !m.cfg.DedupeReels
+				m.cfg.WriteManifest = !m.cfg.WriteManifest
 			case 4:
-				m.cfg.HardlinkDedupe = !m.cfg.HardlinkDedupe
+				m.cfg.DedupeReels = !m.cfg.DedupeReels
 			case 5:
+				m.cfg.HardlinkDedupe = !m.cfg.HardlinkDedupe
+			case 6:
 				m.cfg.TLSFingerprint = !m.cfg.TLSFingerprint
 				m.rebuildClient()
-			case 6:
-				m.cfg.ExtractAudio = !m.cfg.ExtractAudio
 			case 7:
-				m.cfg.EmbedMetadata = !m.cfg.EmbedMetadata
+				m.cfg.ExtractAudio = !m.cfg.ExtractAudio
 			case 8:
-				m.cfg.Transcribe = !m.cfg.Transcribe
+				m.cfg.EmbedMetadata = !m.cfg.EmbedMetadata
 			case 9:
-				m.cfg.UseYTDLPFallback = !m.cfg.UseYTDLPFallback
+				m.cfg.Transcribe = !m.cfg.Transcribe
 			case 10:
+				m.cfg.UseYTDLPFallback = !m.cfg.UseYTDLPFallback
+			case 11:
 				m.cfg.MaxWorkers++
 				if m.cfg.MaxWorkers > 8 {
 					m.cfg.MaxWorkers = 1
 				}
-			case 11:
+			case 12:
 				m.cfg.DelaySeconds += 0.5
 				if m.cfg.DelaySeconds > 5.0 {
 					m.cfg.DelaySeconds = 0.0
@@ -919,6 +946,7 @@ func (m *Model) rebuildClient() {
 func (m Model) openTargetInput() (tea.Model, tea.Cmd) {
 	m.scr = screenTargetInput
 	m.targetErr = ""
+	m.recentIdx = 0
 	m.targetInput.SetValue("")
 	return m, m.targetInput.Focus()
 }
@@ -950,8 +978,8 @@ func (m *Model) setCompletionPopup(res instagram.SyncResult, err error) {
 		m.popupTitle = "Incomplete archive"
 		m.popupIsErr = true
 		lines = append(lines, handle)
-		for sec, msg := range res.SectionErrors {
-			lines = append(lines, sec+": "+msg)
+		for _, sec := range sortedKeys(res.SectionErrors) {
+			lines = append(lines, sec+": "+res.SectionErrors[sec])
 		}
 		if res.StoppedReason != "" {
 			lines = append(lines, res.StoppedReason)
@@ -1079,6 +1107,7 @@ func (m Model) startSync(destDir string) (tea.Model, tea.Cmd) {
 	}
 
 	_, _, retries := config.ModePreset(m.cfg.Mode)
+	layoutMode := m.normalizedLayout()
 	opts := instagram.SyncOptions{
 		OutputDir:        destDir,
 		Sections:         secs,
@@ -1086,6 +1115,8 @@ func (m Model) startSync(destDir string) (tea.Model, tea.Cmd) {
 		DedupeReels:      m.cfg.DedupeReels,
 		HardlinkDedupe:   m.cfg.HardlinkDedupe,
 		ZipOnly:          !m.cfg.NoZip,
+		Flat:             layoutMode == layout.LayoutFlat,
+		Layout:           layoutMode,
 		WriteManifest:    m.cfg.WriteManifest,
 		ExtractAudio:     m.cfg.ExtractAudio,
 		EmbedMetadata:    m.cfg.EmbedMetadata,
@@ -1334,7 +1365,10 @@ func (m Model) viewMenu() string {
 	if m.cfg.DefaultOutput != "" && isSamePath(m.destDir, m.cfg.DefaultOutput) && filepath.IsAbs(m.cfg.DefaultOutput) {
 		destLabel += "  " + m.theme.StatusOK.Render("● saved")
 	}
-	b.WriteString(m.theme.Muted.Render("Destination  ") + m.theme.Value.Render(destLabel) + "\n\n")
+	b.WriteString(m.theme.Muted.Render("Destination  ") + m.theme.Value.Render(destLabel) + "\n")
+	b.WriteString(m.theme.Muted.Render("Output       ") + m.theme.RenderChoice(m.formatLabel()) +
+		m.theme.Muted.Render("  ·  Layout ") + m.theme.RenderChoice(m.layoutLabel()) +
+		m.theme.Muted.Render("  ·  Speed ") + m.theme.Value.Render(config.NormalizeMode(m.cfg.Mode)) + "\n\n")
 
 	items := []struct {
 		key, title, desc string
@@ -1363,7 +1397,7 @@ func (m Model) viewMenu() string {
 	if m.toastErr != "" {
 		b.WriteString("\n" + m.theme.StatusErr.Render("● "+m.toastErr))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter / 1–7", "open", "Ctrl+C", "quit"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter / 1–7", "open", "z", "format", "l", "layout", "Ctrl+C", "quit"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
@@ -1438,13 +1472,13 @@ func (m Model) viewPreview() string {
 	}
 	b.WriteString("\n" + m.theme.RenderDivider(minInt(m.width-12, 82)) + "\n")
 	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Sections")), m.theme.Value.Render(strings.Join(chosen, " · "))))
-	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Save as")), m.theme.RenderToggle(m.cfg.NoZip, "Folder", "ZIP file")))
+	b.WriteString(fmt.Sprintf("%s  %s  %s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Output")), m.theme.RenderChoice(m.formatLabel()), m.theme.Muted.Render("·  Layout"), m.theme.RenderChoice(m.layoutLabel())))
 	b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-14s", "Destination")), m.theme.Value.Render(m.destDir)))
 
 	for _, w := range m.preview.Warnings {
 		b.WriteString("\n" + m.theme.StatusWarn.Render("● "+w))
 	}
-	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "destination", "z", "format", "s", "sections", "f", "full scan", "c", "cookies", "Esc", "back"))
+	b.WriteString("\n\n" + m.theme.RenderHelpBar("Enter", "destination", "z", "format", "l", "layout", "s", "sections", "f", "full scan", "c", "cookies", "Esc", "back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
 }
 
@@ -1498,6 +1532,12 @@ func (m Model) viewSummary() string {
 	if r.ZipPath != "" {
 		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "ZIP Archive")), m.theme.Value.Render(r.ZipPath)))
 	}
+	if r.GalleryPath != "" {
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Gallery")), m.theme.Value.Render(r.GalleryPath)))
+	}
+	if r.CatalogPath != "" {
+		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Catalog")), m.theme.Value.Render(r.CatalogPath)))
+	}
 	if r.ManifestPath != "" {
 		b.WriteString(fmt.Sprintf("%s  %s\n", m.theme.Label.Render(fmt.Sprintf("%-13s", "Manifest")), m.theme.Value.Render(r.ManifestPath)))
 	}
@@ -1511,8 +1551,8 @@ func (m Model) viewSummary() string {
 	if r.StoppedReason != "" {
 		b.WriteString("\n" + m.theme.StatusWarn.Render("● "+r.StoppedReason))
 	}
-	for sec, msg := range r.SectionErrors {
-		b.WriteString("\n" + m.theme.StatusWarn.Render(fmt.Sprintf("  ·  %s: %s", sec, msg)))
+	for _, sec := range sortedKeys(r.SectionErrors) {
+		b.WriteString("\n" + m.theme.StatusWarn.Render(fmt.Sprintf("  ·  %s: %s", sec, r.SectionErrors[sec])))
 	}
 	b.WriteString("\n\n" + m.theme.Muted.Render("Auto-returning to Vault menu in 3s with confirmation popup…"))
 	b.WriteString("\n" + m.theme.RenderHelpBar("Enter / Esc", "return to Vault now", "Ctrl+C", "quit"))
@@ -1614,7 +1654,8 @@ func (m Model) viewSettings() string {
 		label, val string
 	}{
 		{"Speed Mode", m.theme.Value.Render(fmt.Sprintf("%s  (safe / balanced / fast)", config.NormalizeMode(m.cfg.Mode)))},
-		{"Output format", m.theme.RenderToggle(m.cfg.NoZip, "Folder", "ZIP file")},
+		{"Output format", m.theme.RenderChoice(m.formatLabel())},
+		{"Folder layout", m.theme.RenderChoice(m.layoutLabel()) + m.theme.Muted.Render("  (clean / organized / flat)")},
 		{"Write Manifest JSON", m.theme.RenderToggle(m.cfg.WriteManifest, "On", "Off")},
 		{"Deduplicate Reels", m.theme.RenderToggle(m.cfg.DedupeReels, "On", "Off")},
 		{"Hardlink Dedupe", m.theme.RenderToggle(m.cfg.HardlinkDedupe, "On", "Off")},
@@ -1642,4 +1683,49 @@ func (m Model) viewSettings() string {
 	}
 	b.WriteString("\n" + m.theme.RenderHelpBar("↑↓", "move", "Enter / Space", "change", "Esc", "save & back"))
 	return m.theme.PanelActive.Width(minInt(m.width-4, 92)).Render(b.String())
+}
+
+func (m Model) formatLabel() string {
+	if m.cfg.NoZip {
+		return "Folder"
+	}
+	return "ZIP file"
+}
+
+func (m Model) normalizedLayout() string {
+	if strings.TrimSpace(m.cfg.Layout) == "" {
+		return layout.LayoutClean
+	}
+	return layout.NormalizeLayout(m.cfg.Layout, false)
+}
+
+func (m Model) layoutLabel() string {
+	switch m.normalizedLayout() {
+	case layout.LayoutOrganized:
+		return "Organized"
+	case layout.LayoutFlat:
+		return "Flat"
+	default:
+		return "Clean"
+	}
+}
+
+func (m *Model) cycleLayout() {
+	switch m.normalizedLayout() {
+	case layout.LayoutClean:
+		m.cfg.Layout = layout.LayoutOrganized
+	case layout.LayoutOrganized:
+		m.cfg.Layout = layout.LayoutFlat
+	default:
+		m.cfg.Layout = layout.LayoutClean
+	}
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

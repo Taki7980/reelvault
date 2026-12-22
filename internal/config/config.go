@@ -28,6 +28,7 @@ type Config struct {
 	RecentTargets    []string `json:"recent_targets,omitempty"`
 	Watchlist        []string `json:"watchlist,omitempty"`
 	Mode             string   `json:"mode,omitempty"`
+	Layout           string   `json:"layout,omitempty"`
 	ProxyURL         string   `json:"proxy_url,omitempty"`
 	MaxWorkers       int      `json:"max_workers"`
 	DelaySeconds     float64  `json:"delay_seconds"`
@@ -49,6 +50,7 @@ func Defaults() Config {
 		DefaultOutput:  defaultOutputDir,
 		NoZip:          true,
 		Mode:           defaultMode,
+		Layout:         "clean",
 		MaxWorkers:     defaultMaxWorkers,
 		DelaySeconds:   defaultDelaySecond,
 		TLSFingerprint: true,

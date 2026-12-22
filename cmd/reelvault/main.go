@@ -52,6 +52,7 @@ type cliFlags struct {
 	noMetadata         bool
 	noZip              bool
 	format             string
+	layoutMode         string
 	flat               bool
 	manifest           bool
 	dryRun             bool
@@ -153,7 +154,8 @@ func run(args []string) int {
 	fs.BoolVar(&f.noMetadata, "no-metadata", false, "Skip writing JSON sidecar metadata")
 	fs.BoolVar(&f.noZip, "no-zip", false, "Alias for --format folder")
 	fs.StringVar(&f.format, "format", "folder", "Save as folder or zip")
-	fs.BoolVar(&f.flat, "flat", false, "Keep flat layout instead of numbered folders")
+	fs.StringVar(&f.layoutMode, "layout", "clean", "Folder structure: clean, organized, or flat")
+	fs.BoolVar(&f.flat, "flat", false, "Alias for --layout flat")
 	fs.BoolVar(&f.manifest, "manifest", false, "Write <folder>.manifest.json run summary")
 	fs.BoolVar(&f.dryRun, "dry-run", false, "Inspect profile/counts without downloading")
 	fs.BoolVar(&f.fullPreview, "full-preview", false, "Scan all pages during preview")
@@ -205,6 +207,13 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "Choose --format folder or --format zip. --no-zip requires folder.")
 		return 2
 	}
+	switch strings.ToLower(strings.TrimSpace(f.layoutMode)) {
+	case "clean", "organized", "flat":
+		f.layoutMode = strings.ToLower(strings.TrimSpace(f.layoutMode))
+	default:
+		fmt.Fprintln(os.Stderr, "Choose --layout clean, organized, or flat.")
+		return 2
+	}
 	if f.version {
 		fmt.Printf("reelvault %s (pure-go)\n", version.Version)
 		return 0
@@ -216,6 +225,15 @@ func run(args []string) int {
 	cfg, cfgErr := config.Load()
 	if cfgErr != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
+	}
+	if !setFlags["format"] && !setFlags["no-zip"] && !cfg.NoZip {
+		f.format = "zip"
+	}
+	if !setFlags["layout"] && !setFlags["flat"] && cfg.Layout != "" {
+		f.layoutMode = layout.NormalizeLayout(cfg.Layout, false)
+	}
+	if f.flat {
+		f.layoutMode = layout.LayoutFlat
 	}
 	if !setFlags["mode"] && cfg.Mode != "" {
 		f.mode = cfg.Mode
@@ -523,7 +541,8 @@ func run(args []string) int {
 			NoThumbnails:     f.noThumbnails,
 			NoMetadata:       f.noMetadata,
 			NoGallery:        f.noGallery,
-			Flat:             f.flat,
+			Flat:             f.flat || f.layoutMode == layout.LayoutFlat,
+			Layout:           f.layoutMode,
 			WriteManifest:    f.manifest,
 			ExtractAudio:     f.extractAudio,
 			EmbedMetadata:    f.embedMetadata,

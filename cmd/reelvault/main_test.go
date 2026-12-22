@@ -14,6 +14,12 @@ func TestRunExitCodes(t *testing.T) {
 	if code := run([]string{"@demo", "--format", "zip", "--version"}); code != 0 {
 		t.Fatalf("trailing flags: %d", code)
 	}
+	if code := run([]string{"--layout", "invalid", "--version"}); code != 2 {
+		t.Fatalf("invalid --layout exit=%d, want 2", code)
+	}
+	if code := run([]string{"--layout", "clean", "--version"}); code != 0 {
+		t.Fatalf("valid --layout clean exit=%d, want 0", code)
+	}
 	if code := run([]string{"--version"}); code != 0 {
 		t.Fatalf("--version exit=%d, want 0", code)
 	}

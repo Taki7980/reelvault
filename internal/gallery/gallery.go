@@ -16,15 +16,16 @@ import (
 
 // Item represents one photo or video rendered in the offline HTML gallery viewer.
 type Item struct {
-	RelPath   string `json:"path"`
-	ThumbPath string `json:"thumb,omitempty"`
-	Section   string `json:"section"`
-	Name      string `json:"name"`
-	IsVideo   bool   `json:"is_video"`
-	Size      int64  `json:"size"`
-	TakenAt   string `json:"taken_at,omitempty"`
-	Caption   string `json:"caption,omitempty"`
-	Shortcode string `json:"shortcode,omitempty"`
+	RelPath    string `json:"path"`
+	ThumbPath  string `json:"thumb,omitempty"`
+	Section    string `json:"section"`
+	Name       string `json:"name"`
+	IsVideo    bool   `json:"is_video"`
+	IsCarousel bool   `json:"is_carousel,omitempty"`
+	Size       int64  `json:"size"`
+	TakenAt    string `json:"taken_at,omitempty"`
+	Caption    string `json:"caption,omitempty"`
+	Shortcode  string `json:"shortcode,omitempty"`
 }
 
 // Data holds the full gallery payload embedded into gallery.html.
@@ -36,61 +37,90 @@ type Data struct {
 	TotalBytes  int64    `json:"total_bytes"`
 }
 
-// ScanArchive scans archiveDir (including metadata JSON captions/shortcodes) and returns gallery Data.
+// ScanArchive scans archiveDir in a single WalkDir pass (collecting metadata JSON,
+// video thumbnails, and media items) and returns gallery Data.
 func ScanArchive(archiveDir string) (Data, error) {
 	data := Data{
 		Title:       filepath.Base(archiveDir),
 		GeneratedAt: time.Now().UTC().Format("2006-01-02 15:04 UTC"),
 	}
-	captions := make(map[string]struct{ caption, shortcode, taken string })
+	type metaInfo struct{ caption, shortcode, taken string }
+	captions := make(map[string]metaInfo)
+	thumbs := make(map[string]string)
 	secSet := make(map[string]bool)
 
-	// First pass: collect sidecar JSON metadata keyed by post/media ID or filename stem.
-	_ = filepath.WalkDir(archiveDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".json") {
-			return nil
-		}
-		raw, rErr := os.ReadFile(path)
-		if rErr != nil {
-			return nil
-		}
-		var doc map[string]any
-		if json.Unmarshal(raw, &doc) != nil {
-			return nil
-		}
-		capText := extractCaption(doc)
-		sc := stringField(doc, "code", "shortcode")
-		taken := ""
-		if ts := int64Field(doc, "taken_at", "taken_at_timestamp"); ts > 0 {
-			if ts > 1_000_000_000_000 {
-				ts /= 1_000_000
-			}
-			taken = time.Unix(ts, 0).UTC().Format("2006-01-02 15:04")
-		}
-		stem := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
-		captions[stem] = struct{ caption, shortcode, taken string }{capText, sc, taken}
-		if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
-			captions[stem[idx+1:]] = struct{ caption, shortcode, taken string }{capText, sc, taken}
-		}
-		return nil
-	})
+	type rawMedia struct {
+		slashRel string
+		lowerRel string
+		parts    []string
+		name     string
+		sec      string
+		size     int64
+		isVid    bool
+	}
+	var media []rawMedia
 
-	// Second pass: collect media items (skip thumbnails/temp/metadata/profile pics in main grid? keep profile pic separately).
+	// Single WalkDir pass: gather metadata JSON, thumbnails, and media items together.
 	err := filepath.WalkDir(archiveDir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		name := d.Name()
-		if layout.IsTempFile(name) || !layout.IsMediaFile(name) {
+		if layout.IsTempFile(name) {
 			return nil
 		}
-		rel, err := filepath.Rel(archiveDir, path)
-		if err != nil {
+		rel, rErr := filepath.Rel(archiveDir, path)
+		if rErr != nil {
 			return nil
 		}
 		slashRel := filepath.ToSlash(rel)
 		lowerRel := strings.ToLower(slashRel)
-		if strings.Contains(lowerRel, "/metadata/") || strings.Contains(lowerRel, "/thumbnails/") {
+		lowerName := strings.ToLower(name)
+
+		if (strings.Contains(lowerRel, "/thumbnails/") || strings.HasPrefix(lowerRel, ".meta/thumbnails/")) && layout.IsImageFile(name) {
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			stem = strings.TrimSuffix(stem, "p")
+			thumbs[stem] = slashRel
+			if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+				thumbs[stem[idx+1:]] = slashRel
+			}
+			return nil
+		}
+
+		if strings.HasSuffix(lowerName, ".json") {
+			if lowerName == "catalog.json" {
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return nil
+			}
+			var doc map[string]any
+			if json.Unmarshal(raw, &doc) != nil {
+				return nil
+			}
+			capText := extractCaption(doc)
+			sc := stringField(doc, "code", "shortcode")
+			taken := ""
+			if ts := int64Field(doc, "taken_at", "taken_at_timestamp"); ts > 0 {
+				if ts > 1_000_000_000_000 {
+					ts /= 1_000_000
+				}
+				taken = time.Unix(ts, 0).UTC().Format("2006-01-02 15:04")
+			}
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			info := metaInfo{capText, sc, taken}
+			captions[stem] = info
+			if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+				captions[stem[idx+1:]] = info
+			}
+			return nil
+		}
+
+		if !layout.IsMediaFile(name) {
+			return nil
+		}
+		if strings.Contains(lowerRel, "/metadata/") || strings.HasPrefix(lowerRel, ".meta/") {
 			return nil
 		}
 		info, err := d.Info()
@@ -103,42 +133,72 @@ func ScanArchive(archiveDir string) (Data, error) {
 			sec = normalizeSectionLabel(parts[0])
 		}
 		secSet[sec] = true
-
-		stem := strings.TrimSuffix(name, filepath.Ext(name))
-		meta := captions[stem]
-		if meta.caption == "" && meta.shortcode == "" {
-			// Match carousel folder <date>_<postID>/01.jpg or <date>_<mediaID>.ext
-			if len(parts) >= 3 && strings.Contains(lowerRel, "/carousels/") {
-				folder := parts[len(parts)-2]
-				if idx := strings.LastIndex(folder, "_"); idx >= 0 && idx+1 < len(folder) {
-					meta = captions[folder[idx+1:]]
-				}
-			} else {
-				if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
-					meta = captions[stem[idx+1:]]
-				}
-			}
-		}
-		taken := meta.taken
-		if taken == "" {
-			taken = inferDateFromName(slashRel)
-		}
-
-		data.Items = append(data.Items, Item{
-			RelPath:   slashRel,
-			Section:   sec,
-			Name:      name,
-			IsVideo:   layout.IsVideoFile(name),
-			Size:      info.Size(),
-			TakenAt:   taken,
-			Caption:   meta.caption,
-			Shortcode: meta.shortcode,
+		media = append(media, rawMedia{
+			slashRel: slashRel,
+			lowerRel: lowerRel,
+			parts:    parts,
+			name:     name,
+			sec:      sec,
+			size:     info.Size(),
+			isVid:    layout.IsVideoFile(name),
 		})
-		data.TotalBytes += info.Size()
 		return nil
 	})
 	if err != nil {
 		return data, err
+	}
+
+	data.Items = make([]Item, 0, len(media))
+	for _, rm := range media {
+		stem := strings.TrimSuffix(rm.name, filepath.Ext(rm.name))
+		isCarousel := strings.Contains(rm.lowerRel, "/carousels/") || (len(rm.parts) == 3 && !strings.EqualFold(rm.parts[1], "photos") && !strings.EqualFold(rm.parts[1], "videos") && !strings.EqualFold(rm.sec, "highlights"))
+		meta := captions[stem]
+		if meta.caption == "" && meta.shortcode == "" {
+			if len(rm.parts) >= 3 && isCarousel {
+				folder := rm.parts[len(rm.parts)-2]
+				if m, ok := captions[folder]; ok {
+					meta = m
+				} else if idx := strings.LastIndex(folder, "_"); idx >= 0 && idx+1 < len(folder) {
+					meta = captions[folder[idx+1:]]
+				}
+			} else if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+				meta = captions[stem[idx+1:]]
+			}
+		}
+		taken := meta.taken
+		if taken == "" {
+			taken = inferDateFromName(rm.slashRel)
+		}
+
+		thumbRel := ""
+		if rm.isVid {
+			if t, ok := thumbs[stem]; ok {
+				thumbRel = t
+			} else if len(rm.parts) >= 3 && isCarousel {
+				folder := rm.parts[len(rm.parts)-2]
+				if t, ok := thumbs[folder+"_"+stem]; ok {
+					thumbRel = t
+				}
+			} else if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+				if t, ok := thumbs[stem[idx+1:]]; ok {
+					thumbRel = t
+				}
+			}
+		}
+
+		data.Items = append(data.Items, Item{
+			RelPath:    rm.slashRel,
+			ThumbPath:  thumbRel,
+			Section:    rm.sec,
+			Name:       rm.name,
+			IsVideo:    rm.isVid,
+			IsCarousel: isCarousel,
+			Size:       rm.size,
+			TakenAt:    taken,
+			Caption:    meta.caption,
+			Shortcode:  meta.shortcode,
+		})
+		data.TotalBytes += rm.size
 	}
 
 	sort.SliceStable(data.Items, func(i, j int) bool {
@@ -157,9 +217,17 @@ func ScanArchive(archiveDir string) (Data, error) {
 
 // GenerateStatic writes a self-contained offline gallery.html inside archiveDir.
 func GenerateStatic(archiveDir string) (string, error) {
+	return GenerateStaticWithTitle(archiveDir, "")
+}
+
+// GenerateStaticWithTitle writes gallery.html inside archiveDir with an optional display title override.
+func GenerateStaticWithTitle(archiveDir, title string) (string, error) {
 	data, err := ScanArchive(archiveDir)
 	if err != nil {
 		return "", err
+	}
+	if strings.TrimSpace(title) != "" {
+		data.Title = strings.TrimSpace(title)
 	}
 	payload, err := json.Marshal(data)
 	if err != nil {
@@ -334,8 +402,9 @@ const galleryHTML = `<!doctype html>
   h1{margin:0;font-size:20px;font-weight:650;letter-spacing:-0.02em}
   .meta{color:var(--muted);font-size:12px}
   .controls{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-  input[type=search]{background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:8px 12px;font-size:13px;min-width:220px;outline:none}
-  input[type=search]:focus{border-color:var(--accent)}
+  input[type=search],select{background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:10px;padding:8px 12px;font-size:13px;outline:none}
+  input[type=search]{min-width:220px}
+  input[type=search]:focus,select:focus{border-color:var(--accent)}
   .tabs{max-width:1360px;margin:12px auto 0;display:flex;flex-wrap:wrap;gap:6px}
   .tab{border:1px solid var(--border);background:var(--surface);color:var(--muted);border-radius:999px;padding:5px 13px;font-size:12px;cursor:pointer;text-transform:capitalize;transition:.15s}
   .tab.active,.tab:hover{color:var(--text);border-color:var(--accent)}
@@ -375,6 +444,11 @@ const galleryHTML = `<!doctype html>
         <button class="tab" data-type="photos">Photos</button>
         <button class="tab" data-type="videos">Videos</button>
       </div>
+      <select id="sortBy" aria-label="Sort order">
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option value="largest">Largest</option>
+      </select>
       <input id="q" type="search" placeholder="Search captions, dates, filenames…" autocomplete="off">
     </div>
   </div>
@@ -394,6 +468,7 @@ const galleryHTML = `<!doctype html>
         <button class="btn" id="prevBtn">← Prev</button>
         <button class="btn" id="nextBtn">Next →</button>
         <a class="btn" id="dlBtn" download style="text-decoration:none;display:inline-flex;align-items:center">Save</a>
+        <a class="btn" id="igBtn" target="_blank" rel="noopener noreferrer" style="text-decoration:none;display:none;align-items:center">Instagram ↗</a>
         <button class="btn" id="closeBtn">Esc</button>
       </div>
     </div>
@@ -403,6 +478,7 @@ const galleryHTML = `<!doctype html>
 const DATA = {{.JSON}};
 let activeSec = 'all';
 let activeType = 'all';
+let sortBy = 'newest';
 let query = '';
 let filtered = [];
 let idx = -1;
@@ -421,22 +497,34 @@ const tabs = document.getElementById('tabs');
 document.querySelectorAll('#typeFilter .tab').forEach(b => {
   b.onclick = () => { activeType = b.dataset.type; document.querySelectorAll('#typeFilter .tab').forEach(t => t.classList.remove('active')); b.classList.add('active'); render(); };
 });
+document.getElementById('sortBy').addEventListener('change', e => { sortBy = e.target.value; render(); });
 document.getElementById('q').addEventListener('input', e => { query = e.target.value.trim().toLowerCase(); render(); });
 function encodePath(p){ return p.split('/').map(encodeURIComponent).join('/'); }
 function render(){
   filtered = DATA.items.filter(x => (activeSec === 'all' || x.section === activeSec) && (activeType === 'all' || (activeType === 'videos' ? x.is_video : !x.is_video)) && (!query || (x.caption||'').toLowerCase().includes(query) || x.name.toLowerCase().includes(query) || (x.taken_at||'').includes(query) || (x.shortcode||'').toLowerCase().includes(query)));
+  if (sortBy === 'oldest') filtered.sort((a,b) => (a.taken_at||'').localeCompare(b.taken_at||''));
+  else if (sortBy === 'largest') filtered.sort((a,b) => b.size - a.size);
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
   document.getElementById('empty').hidden = filtered.length > 0;
+  const shown = filtered.length === DATA.items.length ? DATA.items.length + ' items' : 'Showing ' + filtered.length + ' of ' + DATA.items.length + ' items';
+  document.getElementById('meta').textContent = shown + ' · ' + fmtBytes(DATA.total_bytes) + ' · Offline Gallery · ' + DATA.generated_at;
   filtered.forEach((it, i) => {
     const c = document.createElement('div');
     c.className = 'card';
     c.onclick = () => openLB(i);
     if (it.is_video) {
-      const v = document.createElement('video'); v.src = encodePath(it.path); v.muted = true; v.preload = 'metadata'; c.appendChild(v);
-      const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'VIDEO'; c.appendChild(b);
+      if (it.thumb) {
+        const img = document.createElement('img'); img.src = encodePath(it.thumb); img.loading = 'lazy'; img.alt = it.name; c.appendChild(img);
+      } else {
+        const v = document.createElement('video'); v.src = encodePath(it.path); v.muted = true; v.preload = 'metadata'; c.appendChild(v);
+      }
+      const b = document.createElement('span'); b.className = 'badge'; b.textContent = it.is_carousel ? 'VIDEO · SLIDE' : 'VIDEO'; c.appendChild(b);
     } else {
       const img = document.createElement('img'); img.src = encodePath(it.path); img.loading = 'lazy'; img.alt = it.name; c.appendChild(img);
+      if (it.is_carousel) {
+        const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'CAROUSEL'; c.appendChild(b);
+      }
     }
     const tag = document.createElement('span'); tag.className = 'sec-tag'; tag.textContent = it.section; c.appendChild(tag);
     grid.appendChild(c);
@@ -459,6 +547,13 @@ function openLB(i){
   const s3 = document.createElement('span'); s3.textContent = it.name + (it.shortcode ? ' · ' + it.shortcode : '');
   meta.append(s1, s2, s3);
   const dl = document.getElementById('dlBtn'); dl.href = src; dl.download = it.name;
+  const ig = document.getElementById('igBtn');
+  if (it.shortcode) {
+    ig.href = 'https://www.instagram.com/' + (it.section === 'reels' ? 'reel/' : 'p/') + encodeURIComponent(it.shortcode) + '/';
+    ig.style.display = 'inline-flex';
+  } else {
+    ig.style.display = 'none';
+  }
   document.getElementById('lbCap').textContent = it.caption || 'No caption saved.';
   document.getElementById('lb').classList.add('open');
 }

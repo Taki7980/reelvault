@@ -78,3 +78,37 @@ func TestGenerateStaticEscapesScriptTagAndNoInnerHTMLMeta(t *testing.T) {
 		t.Fatal("lbMeta should use safe textContent DOM nodes, not innerHTML")
 	}
 }
+
+func TestGalleryVideoThumbnailAndCustomTitle(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), ".reelvault-creator-12345")
+	vidDir := filepath.Join(dir, "02_reels", "videos")
+	thumbDir := filepath.Join(dir, "02_reels", "thumbnails")
+	_ = os.MkdirAll(vidDir, 0o755)
+	_ = os.MkdirAll(thumbDir, 0o755)
+	_ = os.WriteFile(filepath.Join(vidDir, "2026-01-02_15-04-05_98765.mp4"), []byte("fakevideo"), 0o644)
+	_ = os.WriteFile(filepath.Join(thumbDir, "2026-01-02_15-04-05_98765p.jpg"), []byte("fakethumb"), 0o644)
+
+	data, err := ScanArchive(dir)
+	if err != nil {
+		t.Fatalf("ScanArchive error: %v", err)
+	}
+	if len(data.Items) != 1 || data.Items[0].ThumbPath != "02_reels/thumbnails/2026-01-02_15-04-05_98765p.jpg" {
+		t.Fatalf("expected video thumbnail matched, got %+v", data.Items)
+	}
+
+	htmlPath, err := GenerateStaticWithTitle(dir, "creator")
+	if err != nil {
+		t.Fatalf("GenerateStaticWithTitle error: %v", err)
+	}
+	raw, err := os.ReadFile(htmlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	content := string(raw)
+	if !strings.Contains(content, `"title":"creator"`) || strings.Contains(content, ".reelvault-creator-12345") {
+		t.Fatalf("expected clean title override in gallery.html")
+	}
+	if !strings.Contains(content, `id="sortBy"`) {
+		t.Fatalf("expected sort control in gallery.html")
+	}
+}

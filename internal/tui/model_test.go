@@ -293,4 +293,27 @@ func TestPreviewFormatSwitch(t *testing.T) {
 			t.Fatalf("folder=%v screen=%v", m.cfg.NoZip, m.scr)
 		}
 	}
+	for _, wantLayout := range []string{"organized", "flat", "clean"} {
+		next, _ := m.Update(keyMsg('l'))
+		m = next.(Model)
+		if m.cfg.Layout != wantLayout || m.scr != screenPreview {
+			t.Fatalf("layout=%q want=%q screen=%v", m.cfg.Layout, wantLayout, m.scr)
+		}
+	}
+}
+
+func TestTargetInputTabCyclesRecentTargets(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RecentTargets = []string{"@first", "@second", "@third"}
+	m := NewModel("test", cfg, &cookies.Jar{SourceKind: cookies.SourceNone}, true)
+	next, _ := m.openTargetInput()
+	m = next.(Model)
+
+	for _, want := range []string{"@first", "@second", "@third", "@first"} {
+		next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+		m = next.(Model)
+		if got := m.targetInput.Value(); got != want {
+			t.Fatalf("Tab recent target = %q, want %q", got, want)
+		}
+	}
 }

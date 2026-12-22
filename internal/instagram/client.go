@@ -647,10 +647,6 @@ func (c *Client) DownloadFile(
 			_ = f.Close()
 			return fmt.Errorf("flush part file %s: %w", partPath, flushErr)
 		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			return err
-		}
 		if err := f.Close(); err != nil {
 			return err
 		}

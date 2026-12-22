@@ -18,6 +18,7 @@ var (
 	colorSecond   = lipgloss.Color("#A1A1A6") // Cool silver — secondary labels
 	colorTertiary = lipgloss.Color("#6E6E73") // Muted graphite — hints & chrome
 	colorHairline = lipgloss.Color("#2C2C2E") // Quiet 1px-equivalent hairline
+	colorBorderHi = lipgloss.Color("#3A3A3F") // Elevated focus panel border
 	colorSurface  = lipgloss.Color("#1C1C1E") // Elevated dark card surface
 	colorSelected = lipgloss.Color("#2A2A2E") // Soft selection pill surface
 )
@@ -93,7 +94,7 @@ func NewTheme(noColor bool) Theme {
 		BadgeOK:      lipgloss.NewStyle().Foreground(colorSuccess).Bold(true),
 		BadgeErr:     lipgloss.NewStyle().Foreground(colorDanger).Bold(true),
 		Panel:        lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorHairline).Background(colorSurface).Padding(1, 3),
-		PanelActive:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorHairline).Background(colorSurface).Padding(1, 3),
+		PanelActive:  lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorBorderHi).Background(colorSurface).Padding(1, 3),
 		Title:        lipgloss.NewStyle().Foreground(colorPrimary).Bold(true),
 		Label:        lipgloss.NewStyle().Foreground(colorSecond),
 		Value:        lipgloss.NewStyle().Foreground(colorPrimary).Bold(true),
@@ -102,7 +103,7 @@ func NewTheme(noColor bool) Theme {
 		MenuSelected: lipgloss.NewStyle().Foreground(colorPrimary).Background(colorSelected).Bold(true).Padding(0, 2),
 		MenuKey:      lipgloss.NewStyle().Foreground(colorAccent).Bold(true),
 		HelpBar:      lipgloss.NewStyle().Foreground(colorTertiary),
-		HelpKey:      lipgloss.NewStyle().Foreground(colorSecond).Bold(true),
+		HelpKey:      lipgloss.NewStyle().Foreground(colorPrimary).Background(colorSelected).Bold(true).Padding(0, 1),
 		StatusOK:     lipgloss.NewStyle().Foreground(colorSuccess).Bold(true),
 		StatusWarn:   lipgloss.NewStyle().Foreground(colorCaution).Bold(true),
 		StatusErr:    lipgloss.NewStyle().Foreground(colorDanger).Bold(true),
@@ -190,6 +191,11 @@ func (t Theme) RenderToggle(on bool, labelOn, labelOff string) string {
 		return t.StatusOK.Render("● " + labelOn)
 	}
 	return t.Muted.Render("○ " + labelOff)
+}
+
+// RenderChoice renders an active mode selection pill (neither option is "off").
+func (t Theme) RenderChoice(label string) string {
+	return t.StatusInfo.Render("● " + label)
 }
 
 // RenderHelpBar renders a calm, low-noise shortcut footer.

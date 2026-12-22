@@ -158,26 +158,27 @@ type ProgressSink interface {
 
 // SyncOptions configures an archive download run.
 type SyncOptions struct {
-	OutputDir       string
-	Sections        []string
-	Since           *time.Time
-	Until           *time.Time
-	MaxCount        int
-	OnlyVideos      bool
-	OnlyPhotos      bool
-	AllowPrivate    bool
-	FastUpdate      bool
-	DedupeReels     bool
-	NoResume        bool
-	ZipOnly         bool
-	NoThumbnails    bool
-	NoMetadata      bool
-	Flat            bool
-	WriteManifest   bool
-	MaxWorkers      int
-	DelaySeconds    float64
-	MaxRetries      int
-	RetryWait       time.Duration
+	OutputDir        string
+	Sections         []string
+	Since            *time.Time
+	Until            *time.Time
+	MaxCount         int
+	OnlyVideos       bool
+	OnlyPhotos       bool
+	AllowPrivate     bool
+	FastUpdate       bool
+	DedupeReels      bool
+	NoResume         bool
+	ZipOnly          bool
+	NoThumbnails     bool
+	NoMetadata       bool
+	Flat             bool
+	Layout           string
+	WriteManifest    bool
+	MaxWorkers       int
+	DelaySeconds     float64
+	MaxRetries       int
+	RetryWait        time.Duration
 	FFmpegPath       string
 	YTDLPPath        string
 	ExifToolPath     string
@@ -198,6 +199,7 @@ type SyncResult struct {
 	ArchiveDir        string            `json:"archive_dir"`
 	ZipPath           string            `json:"zip_path,omitempty"`
 	GalleryPath       string            `json:"gallery_path,omitempty"`
+	CatalogPath       string            `json:"catalog_path,omitempty"`
 	ManifestPath      string            `json:"manifest_path,omitempty"`
 	DBPath            string            `json:"db_path,omitempty"`
 	Username          string            `json:"username"`

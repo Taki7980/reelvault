@@ -70,7 +70,7 @@ func BenchmarkDownloadCarousels_LatencyBound(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		dir := b.TempDir()
 		var done, dl, sk, fl, tb int64
-		err := client.downloadSectionItems(context.Background(), "posts", items, dir, nil, opts, nil, nil, 1, &done, &dl, &sk, &fl, &tb, noopEmit)
+		_, err := client.downloadSectionItems(context.Background(), "posts", items, dir, nil, opts, nil, nil, 1, &done, &dl, &sk, &fl, &tb, noopEmit)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -99,14 +99,14 @@ func BenchmarkDownloadIncrementalSkipWithMetadata(b *testing.B) {
 	// Warm up archive on disk once.
 	noopEmit := func(ProgressPhase, string, int, string, int64, int64, float64, string) {}
 	var done, dl, sk, fl, tb int64
-	if err := client.downloadSectionItems(context.Background(), "posts", items, dir, nil, opts, nil, nil, 1, &done, &dl, &sk, &fl, &tb, noopEmit); err != nil {
+	if _, err := client.downloadSectionItems(context.Background(), "posts", items, dir, nil, opts, nil, nil, 1, &done, &dl, &sk, &fl, &tb, noopEmit); err != nil {
 		b.Fatal(err)
 	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		var d2, dl2, sk2, fl2, tb2 int64
-		if err := client.downloadSectionItems(context.Background(), "posts", items, dir, nil, opts, nil, nil, 1, &d2, &dl2, &sk2, &fl2, &tb2, noopEmit); err != nil {
+		if _, err := client.downloadSectionItems(context.Background(), "posts", items, dir, nil, opts, nil, nil, 1, &d2, &dl2, &sk2, &fl2, &tb2, noopEmit); err != nil {
 			b.Fatal(err)
 		}
 		if sk2 != 40 {

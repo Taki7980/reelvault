@@ -35,6 +35,7 @@ func TestSaveToAndLoadFromRoundTrip(t *testing.T) {
 		RecentTargets:    []string{"alice", "bob"},
 		Watchlist:        []string{"heymemo_"},
 		Mode:             "fast",
+		Layout:           "clean",
 		MaxWorkers:       6,
 		DelaySeconds:     2.25,
 		ProxyURL:         "http://127.0.0.1:8080",

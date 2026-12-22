@@ -68,6 +68,20 @@ func TestRenderContextualProgress(t *testing.T) {
 	if !strings.Contains(out, "2026-12-19_reel.mp4") || !strings.Contains(out, "Saved") {
 		t.Fatalf("missing active file/stats:\n%s", out)
 	}
+
+	zipEv := instagram.ProgressEvent{
+		Phase:          instagram.PhaseZip,
+		Section:        "zip",
+		DoneItems:      5 * 1024 * 1024,
+		TotalItems:     10 * 1024 * 1024,
+		FileDoneBytes:  5 * 1024 * 1024,
+		FileTotalBytes: 10 * 1024 * 1024,
+		CurrentFile:    "creator.zip",
+	}
+	zipOut := RenderContextualProgress(th, p1, p2, zipEv, 90)
+	if !strings.Contains(zipOut, "Packed") || !strings.Contains(zipOut, "5.0 MB / 10.0 MB") {
+		t.Fatalf("expected formatted Packed byte progress in zip phase:\n%s", zipOut)
+	}
 }
 
 func TestPlainProgressSinkJSON(t *testing.T) {

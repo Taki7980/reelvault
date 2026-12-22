@@ -78,12 +78,20 @@ func RenderContextualProgress(th Theme, overallBar, fileBar progress.Model, ev i
 	b.WriteString("\n\n")
 
 	// Quiet tabular stats row
+	primaryLabel := "Items"
 	itemsText := fmt.Sprintf("%d", ev.DoneItems)
-	if ev.TotalItems > 0 {
+	if ev.Phase == instagram.PhaseZip {
+		primaryLabel = "Packed"
+		if ev.FileTotalBytes > 0 {
+			itemsText = fmt.Sprintf("%s / %s", formatSizeHuman(ev.FileDoneBytes), formatSizeHuman(ev.FileTotalBytes))
+		} else {
+			itemsText = formatSizeHuman(ev.FileDoneBytes)
+		}
+	} else if ev.TotalItems > 0 {
 		itemsText = fmt.Sprintf("%d / %d", ev.DoneItems, ev.TotalItems)
 	}
 	b.WriteString(fmt.Sprintf("%s %s    %s %s    %s %s    %s %s    %s %s",
-		th.Muted.Render("Items"), th.Value.Render(itemsText),
+		th.Muted.Render(primaryLabel), th.Value.Render(itemsText),
 		th.Muted.Render("Saved"), th.StatusOK.Render(fmt.Sprintf("%d", ev.Downloaded)),
 		th.Muted.Render("Skipped"), th.Value.Render(fmt.Sprintf("%d", ev.Skipped)),
 		th.Muted.Render("Failed"), failedStyle(th, ev.Failed),
