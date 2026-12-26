@@ -21,6 +21,7 @@ data class AppPrefs(
     val dedupeReels: Boolean = true,
     val allowPrivate: Boolean = false,
     val hideFromGallery: Boolean = true,
+    val proxyUrl: String = "",
     val recentTargets: List<String> = emptyList()
 )
 
@@ -90,6 +91,7 @@ class SessionStore(context: Context) {
             dedupeReels = appPrefs.getBoolean(KEY_DEDUPE_REELS, true),
             allowPrivate = appPrefs.getBoolean(KEY_ALLOW_PRIVATE, false),
             hideFromGallery = appPrefs.getBoolean(KEY_HIDE_GALLERY, true),
+            proxyUrl = appPrefs.getString(KEY_PROXY, "") ?: "",
             recentTargets = recents
         )
     }
@@ -112,6 +114,7 @@ class SessionStore(context: Context) {
             .putBoolean(KEY_DEDUPE_REELS, prefs.dedupeReels)
             .putBoolean(KEY_ALLOW_PRIVATE, prefs.allowPrivate)
             .putBoolean(KEY_HIDE_GALLERY, prefs.hideFromGallery)
+            .putString(KEY_PROXY, prefs.proxyUrl)
             .putString(KEY_RECENTS, arr.toString())
             .apply()
     }
@@ -140,6 +143,7 @@ class SessionStore(context: Context) {
         private const val KEY_DEDUPE_REELS = "dedupe_reels"
         private const val KEY_ALLOW_PRIVATE = "allow_private"
         private const val KEY_HIDE_GALLERY = "hide_from_gallery"
+        private const val KEY_PROXY = "proxy_url"
         private const val KEY_RECENTS = "recent_targets"
     }
 }

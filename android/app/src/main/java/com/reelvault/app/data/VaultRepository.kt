@@ -78,6 +78,7 @@ data class QueuedJob(
     val maxCount: Int = 0,
     val dedupeReels: Boolean = true,
     val allowPrivate: Boolean,
+    val proxyUrl: String = "",
     val fastUpdate: Boolean = false
 )
 
@@ -255,6 +256,17 @@ object VaultRepository {
         _state.update { it.copy(active = ActiveProgress(phase = "cancelled", message = "Cancelled")) }
     }
 
+    suspend fun deleteArchive(item: VaultProfileItem) = withContext(Dispatchers.IO) {
+        runCatching { Mobile.deleteArchive(item.path) }
+            .onSuccess {
+                _state.update { it.copy(lastNotice = "Deleted @${item.username}") }
+                refreshVault()
+            }
+            .onFailure { err ->
+                _state.update { it.copy(lastError = "Delete failed: ${err.message}") }
+            }
+    }
+
     fun clearBanner() {
         _state.update { it.copy(lastError = null, lastNotice = null) }
     }
@@ -273,6 +285,7 @@ object VaultRepository {
             .put("only_videos", job.mediaFilter == "videos")
             .put("only_photos", job.mediaFilter == "photos")
             .put("dedupe_reels", job.dedupeReels)
+            .put("proxy_url", job.proxyUrl)
             .put("allow_private", job.allowPrivate)
             .put("fast_update", job.fastUpdate)
             .put("no_gallery", false)

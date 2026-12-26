@@ -49,7 +49,9 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Queue
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -127,6 +129,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
     var selectedProfile by remember { mutableStateOf<VaultProfileItem?>(null) }
     var mediaItems by remember { mutableStateOf<List<VaultMediaItem>>(emptyList()) }
     var viewerMedia by remember { mutableStateOf<VaultMediaItem?>(null) }
+    var pendingDelete by remember { mutableStateOf<VaultProfileItem?>(null) }
 
     var showCapture by remember { mutableStateOf(false) }
     var captureInput by remember { mutableStateOf("") }
@@ -164,9 +167,13 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
         }
     }
 
-    fun startArchive(target: String, fastUpdate: Boolean = false) {
-        val clean = target.trim()
-        if (clean.isEmpty()) return
+    fun startArchive(rawInput: String, fastUpdate: Boolean = false) {
+        val targets = rawInput
+            .split(',', '\n', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+        if (targets.isEmpty()) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val p = state.prefs
         val sections = buildList {
@@ -178,20 +185,23 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
             if (p.includeTagged && state.session.authenticated) add("tagged")
             if (p.includeIgtv && state.session.authenticated) add("igtv")
         }.let { if (it.size == 1) listOf("profile", "posts", "reels") else it }
-        VaultRepository.enqueue(
-            QueuedJob(
-                target = clean,
-                format = p.format,
-                layout = p.layout,
-                mode = p.mode,
-                sections = sections,
-                mediaFilter = p.mediaFilter,
-                maxCount = p.maxCount,
-                dedupeReels = p.dedupeReels,
-                allowPrivate = p.allowPrivate,
-                fastUpdate = fastUpdate
+        targets.forEach { target ->
+            VaultRepository.enqueue(
+                QueuedJob(
+                    target = target,
+                    format = p.format,
+                    layout = p.layout,
+                    mode = p.mode,
+                    sections = sections,
+                    mediaFilter = p.mediaFilter,
+                    maxCount = p.maxCount,
+                    dedupeReels = p.dedupeReels,
+                    allowPrivate = p.allowPrivate,
+                    proxyUrl = p.proxyUrl,
+                    fastUpdate = fastUpdate
+                )
             )
-        )
+        }
         SyncService.start(context)
         showCapture = false
         captureInput = ""
@@ -236,6 +246,14 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (tab == 0 && selectedProfile == null && state.profiles.any { !it.isZip }) {
+                            IconButton(onClick = {
+                                val all = state.profiles.filter { !it.isZip }.joinToString("\n") { it.username }
+                                startArchive(all, fastUpdate = true)
+                            }) {
+                                Icon(Icons.Rounded.Sync, "Sync All", tint = VaultTokens.Accent)
+                            }
+                        }
                         if (tab == 0 && selectedProfile == null) {
                             IconButton(onClick = {
                                 searchExpanded = !searchExpanded
@@ -395,7 +413,8 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                     onSync = { prof -> startArchive(prof.username, fastUpdate = true) },
                     onExportZip = { prof ->
                         scope.launch { VaultRepository.exportZipToDownloads(File(prof.path)) }
-                    }
+                    },
+                    onDelete = { prof -> pendingDelete = prof }
                 )
             }
         }
@@ -468,6 +487,34 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
             item = item,
             imageLoader = imageLoader,
             onDismiss = { viewerMedia = null }
+        )
+    }
+
+    pendingDelete?.let { prof ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = VaultTokens.Surface,
+            title = { Text("Delete @${prof.username}?", color = VaultTokens.InkPrimary) },
+            text = {
+                Text(
+                    "Removes this downloaded archive from device storage. This cannot be undone.",
+                    color = VaultTokens.InkSecondary
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = prof
+                    pendingDelete = null
+                    scope.launch { VaultRepository.deleteArchive(target) }
+                }) {
+                    Text("Delete", color = VaultTokens.Error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) {
+                    Text("Cancel", color = VaultTokens.InkSecondary)
+                }
+            }
         )
     }
 }
@@ -615,7 +662,8 @@ private fun ProfileListView(
     imageLoader: ImageLoader,
     onSelect: (VaultProfileItem) -> Unit,
     onSync: (VaultProfileItem) -> Unit,
-    onExportZip: (VaultProfileItem) -> Unit
+    onExportZip: (VaultProfileItem) -> Unit,
+    onDelete: (VaultProfileItem) -> Unit
 ) {
     LazyColumn(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -683,6 +731,9 @@ private fun ProfileListView(
                         IconButton(onClick = { onSync(prof) }) {
                             Icon(Icons.Rounded.Sync, "Sync new", tint = VaultTokens.InkSecondary)
                         }
+                    }
+                    IconButton(onClick = { onDelete(prof) }) {
+                        Icon(Icons.Rounded.DeleteOutline, "Delete archive", tint = VaultTokens.InkTertiary)
                     }
                 }
             }
@@ -912,11 +963,18 @@ private fun CaptureSheetContent(
             }
         }
         Spacer(Modifier.height(10.dp))
+        val parsedCount = input
+            .split(',', '\n', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+            .size
         OutlinedTextField(
             value = input,
             onValueChange = onInputChange,
-            placeholder = { Text("@username or instagram.com/…", color = VaultTokens.InkTertiary) },
-            singleLine = true,
+            placeholder = { Text("@user1, @user2 or paste links…", color = VaultTokens.InkTertiary) },
+            minLines = 1,
+            maxLines = 4,
             shape = RoundedCornerShape(14.dp),
             colors = textFieldColors(),
             modifier = Modifier.fillMaxWidth()
@@ -1010,12 +1068,16 @@ private fun CaptureSheetContent(
         Spacer(Modifier.height(18.dp))
         Button(
             onClick = onStart,
-            enabled = input.isNotBlank(),
+            enabled = parsedCount > 0,
             colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().height(52.dp)
         ) {
-            Text("Start Archive", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            val label = when {
+                parsedCount > 1 -> "Queue $parsedCount Targets"
+                else -> "Start Archive"
+            }
+            Text(label, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
         }
     }
 }
@@ -1154,6 +1216,18 @@ private fun SessionAndSettingsSheet(
         ToggleRow("Hide from Gallery (.nomedia)", prefs.hideFromGallery) { v ->
             onUpdatePrefs { it.copy(hideFromGallery = v) }
         }
+        Spacer(Modifier.height(10.dp))
+        Text("PROXY URL (OPTIONAL)", color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = prefs.proxyUrl,
+            onValueChange = { v -> onUpdatePrefs { it.copy(proxyUrl = v.trim()) } },
+            placeholder = { Text("http:// or socks5://...", color = VaultTokens.InkTertiary) },
+            singleLine = true,
+            shape = RoundedCornerShape(12.dp),
+            colors = textFieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 
@@ -1229,8 +1303,37 @@ private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, on
             ) {
                 Icon(Icons.Rounded.Close, "Close", tint = Color.White)
             }
-            if (item.isVideo) {
-                Button(
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(24.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (item.isVideo) {
+                    Button(
+                        onClick = {
+                            runCatching {
+                                val contentUri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    File(item.path)
+                                )
+                                val intent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(contentUri, "video/*")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(intent)
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Play")
+                    }
+                }
+                OutlinedButton(
                     onClick = {
                         runCatching {
                             val contentUri = FileProvider.getUriForFile(
@@ -1238,19 +1341,20 @@ private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, on
                                 "${context.packageName}.fileprovider",
                                 File(item.path)
                             )
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(contentUri, "video/*")
+                            val mime = if (item.isVideo) "video/*" else "image/*"
+                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                type = mime
+                                putExtra(Intent.EXTRA_STREAM, contentUri)
                                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                             }
-                            context.startActivity(intent)
+                            context.startActivity(Intent.createChooser(intent, "Share media"))
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
-                    modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(24.dp)
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f))
                 ) {
-                    Icon(Icons.Rounded.PlayArrow, null)
+                    Icon(Icons.Rounded.Share, null, tint = Color.White)
                     Spacer(Modifier.width(6.dp))
-                    Text("Open Video")
+                    Text("Share", color = Color.White)
                 }
             }
         }

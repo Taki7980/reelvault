@@ -140,7 +140,7 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 	}
 }
 
-func newClient(cookiesNetscape, mode string) (*instagram.Client, bool, error) {
+func newClient(cookiesNetscape, mode, proxyURL string) (*instagram.Client, bool, error) {
 	workers, delay, retries := config.ModePreset(mode)
 	_ = workers
 	var jar *cookies.Jar
@@ -158,6 +158,7 @@ func newClient(cookiesNetscape, mode string) (*instagram.Client, bool, error) {
 		DelaySeconds:      delay,
 		MaxRetries:        retries,
 		RetryWait:         3 * time.Second,
+		ProxyURL:          strings.TrimSpace(proxyURL),
 		UseTLSFingerprint: true,
 	})
 	return client, jar != nil, nil
@@ -201,6 +202,9 @@ type syncConfig struct {
 	Layout       string   `json:"layout"` // "clean", "organized", or "flat"
 	Mode         string   `json:"mode"`   // "safe", "balanced", or "fast"
 	MaxCount     int      `json:"max_count"`
+	Since        string   `json:"since"` // optional YYYY-MM-DD
+	Until        string   `json:"until"` // optional YYYY-MM-DD
+	ProxyURL     string   `json:"proxy_url"`
 	OnlyVideos   bool     `json:"only_videos"`
 	OnlyPhotos   bool     `json:"only_photos"`
 	DedupeReels  bool     `json:"dedupe_reels"`
@@ -215,7 +219,7 @@ func (e *Engine) Lookup(rawTarget, cookiesNetscape, mode string, fullPreview boo
 	if err != nil {
 		return "", err
 	}
-	client, _, err := newClient(cookiesNetscape, mode)
+	client, _, err := newClient(cookiesNetscape, mode, "")
 	if err != nil {
 		return "", err
 	}
@@ -239,9 +243,21 @@ func (e *Engine) Sync(configJSON, cookiesNetscape string, listener ProgressListe
 	if err != nil {
 		return "", err
 	}
-	client, isAuth, err := newClient(cookiesNetscape, cfg.Mode)
+	client, isAuth, err := newClient(cookiesNetscape, cfg.Mode, cfg.ProxyURL)
 	if err != nil {
 		return "", err
+	}
+	var sincePtr, untilPtr *time.Time
+	if s := strings.TrimSpace(cfg.Since); s != "" {
+		if ts, pErr := time.Parse("2006-01-02", s); pErr == nil {
+			sincePtr = &ts
+		}
+	}
+	if u := strings.TrimSpace(cfg.Until); u != "" {
+		if ts, pErr := time.Parse("2006-01-02", u); pErr == nil {
+			end := ts.Add(24*time.Hour - time.Second)
+			untilPtr = &end
+		}
 	}
 	workers, delay, retries := config.ModePreset(cfg.Mode)
 	formatMode := strings.ToLower(strings.TrimSpace(cfg.Format))
@@ -258,6 +274,8 @@ func (e *Engine) Sync(configJSON, cookiesNetscape string, listener ProgressListe
 	opts := instagram.SyncOptions{
 		OutputDir:       cfg.OutputDir,
 		Sections:        sections,
+		Since:           sincePtr,
+		Until:           untilPtr,
 		MaxCount:        cfg.MaxCount,
 		OnlyVideos:      cfg.OnlyVideos,
 		OnlyPhotos:      cfg.OnlyPhotos,
@@ -477,6 +495,15 @@ func SetNoMedia(outputDir string, hide bool) error {
 		return err
 	}
 	return nil
+}
+
+// DeleteArchive removes an archived profile folder or .zip file.
+func DeleteArchive(targetPath string) error {
+	clean := strings.TrimSpace(targetPath)
+	if clean == "" {
+		return fmt.Errorf("empty archive path")
+	}
+	return os.RemoveAll(clean)
 }
 
 // SearchVault runs an offline FTS5 query against the persistent app-private search index.
