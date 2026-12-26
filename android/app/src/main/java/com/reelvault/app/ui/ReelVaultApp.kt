@@ -88,6 +88,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -265,13 +266,23 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                             }
                         }
                     } else {
-                        Text(
-                            if (tab == 0) "Vault" else "Queue",
-                            color = VaultTokens.InkPrimary,
-                            fontSize = 28.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.5).sp
-                        )
+                        Column {
+                            Text(
+                                if (tab == 0) "ReelVault" else "Queue",
+                                color = VaultTokens.InkPrimary,
+                                fontSize = 26.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.6).sp
+                            )
+                            if (tab == 0 && state.profiles.isNotEmpty()) {
+                                val totalBytes = remember(state.profiles) { state.profiles.sumOf { it.sizeBytes } }
+                                val totalItems = remember(state.profiles) { state.profiles.sumOf { it.mediaCount } }
+                                Text(
+                                    "${state.profiles.size} archived · $totalItems items · ${formatBytes(totalBytes)}",
+                                    style = VaultTokens.MonoTabular
+                                )
+                            }
+                        }
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -735,7 +746,7 @@ private fun ProfileListView(
                     .clip(RoundedCornerShape(14.dp))
                     .clickable { onSelect(prof) },
                 color = VaultTokens.Surface,
-                border = BorderStroke(0.5.dp, VaultTokens.Hairline),
+                border = BorderStroke(1.dp, VaultTokens.HairlineSubtle),
                 shape = RoundedCornerShape(14.dp)
             ) {
                 Row(
@@ -744,9 +755,10 @@ private fun ProfileListView(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(VaultTokens.Elevated),
+                            .size(50.dp)
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(VaultTokens.Elevated)
+                            .border(1.dp, VaultTokens.HairlineSubtle, RoundedCornerShape(13.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         when {
@@ -876,6 +888,7 @@ private fun MediaGridView(
                     modifier = Modifier
                         .aspectRatio(1f)
                         .background(VaultTokens.Surface)
+                        .border(0.5.dp, VaultTokens.HairlineSubtle)
                         .clickable { onOpen(item) }
                 ) {
                     AsyncImage(
@@ -886,17 +899,45 @@ private fun MediaGridView(
                         modifier = Modifier.fillMaxSize()
                     )
                     if (item.isVideo) {
-                        Icon(
-                            Icons.Rounded.PlayArrow,
-                            contentDescription = "Video",
-                            tint = Color.White,
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.55f)),
+                                        startY = 120f
+                                    )
+                                )
+                        )
+                        Box(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .padding(4.dp)
-                                .size(18.dp)
-                                .background(Color.Black.copy(alpha = 0.55f), CircleShape)
-                                .padding(2.dp)
-                        )
+                                .padding(6.dp)
+                                .size(22.dp)
+                                .background(Color.Black.copy(alpha = 0.62f), CircleShape)
+                                .border(0.5.dp, Color.White.copy(alpha = 0.18f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.PlayArrow,
+                                contentDescription = "Video",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        if (item.sizeBytes > 0) {
+                            Text(
+                                formatBytes(item.sizeBytes),
+                                color = Color.White.copy(alpha = 0.9f),
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(6.dp)
+                                    .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1577,15 +1618,59 @@ private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, on
             ) {
                 Icon(Icons.Rounded.Close, "Close", tint = Color.White)
             }
-            Row(
+            Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.88f))
+                        )
+                    )
                     .navigationBarsPadding()
-                    .padding(24.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                if (item.isVideo) {
-                    Button(
+                Text(
+                    "${item.section.uppercase(Locale.US)} · ${formatBytes(item.sizeBytes)} · ${if (item.isVideo) "VIDEO" else "PHOTO"}",
+                    style = VaultTokens.MonoTabular.copy(color = Color.White.copy(alpha = 0.72f)),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    item.name,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (item.isVideo) {
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    val contentUri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        File(item.path)
+                                    )
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(contentUri, "video/*")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Play")
+                        }
+                    }
+                    OutlinedButton(
                         onClick = {
                             runCatching {
                                 val contentUri = FileProvider.getUriForFile(
@@ -1593,42 +1678,21 @@ private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, on
                                     "${context.packageName}.fileprovider",
                                     File(item.path)
                                 )
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(contentUri, "video/*")
+                                val mime = if (item.isVideo) "video/*" else "image/*"
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = mime
+                                    putExtra(Intent.EXTRA_STREAM, contentUri)
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                                context.startActivity(intent)
+                                context.startActivity(Intent.createChooser(intent, "Share media"))
                             }
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, null)
+                        Icon(Icons.Rounded.Share, null, tint = Color.White)
                         Spacer(Modifier.width(6.dp))
-                        Text("Play")
+                        Text("Share", color = Color.White)
                     }
-                }
-                OutlinedButton(
-                    onClick = {
-                        runCatching {
-                            val contentUri = FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                File(item.path)
-                            )
-                            val mime = if (item.isVideo) "video/*" else "image/*"
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = mime
-                                putExtra(Intent.EXTRA_STREAM, contentUri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(intent, "Share media"))
-                        }
-                    },
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f))
-                ) {
-                    Icon(Icons.Rounded.Share, null, tint = Color.White)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Share", color = Color.White)
                 }
             }
         }
