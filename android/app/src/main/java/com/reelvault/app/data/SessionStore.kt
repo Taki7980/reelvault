@@ -41,16 +41,29 @@ data class SessionInfo(
  */
 class SessionStore(context: Context) {
     private val securePrefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(context.applicationContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context.applicationContext,
-            "reelvault_secure_session",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+        createEncryptedPrefs(context.applicationContext)
+    }
+
+    private fun createEncryptedPrefs(appCtx: Context): SharedPreferences {
+        fun open(): SharedPreferences {
+            val masterKey = MasterKey.Builder(appCtx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                appCtx,
+                SECURE_PREFS_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+        return try {
+            open()
+        } catch (_: Exception) {
+            // Recover from invalidated Android Keystore entries without falling back to plaintext storage.
+            appCtx.deleteSharedPreferences(SECURE_PREFS_NAME)
+            open()
+        }
     }
 
     private val appPrefs: SharedPreferences =
@@ -149,6 +162,7 @@ class SessionStore(context: Context) {
     fun loadFailedJson(): String = appPrefs.getString(KEY_FAILED, "[]") ?: "[]"
 
     companion object {
+        private const val SECURE_PREFS_NAME = "reelvault_secure_session"
         private const val KEY_COOKIES = "ig_cookies_netscape"
         private const val KEY_FORMAT = "format"
         private const val KEY_LAYOUT = "layout"

@@ -3,8 +3,10 @@ package com.reelvault.app.ui
 import android.annotation.SuppressLint
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -53,6 +55,24 @@ fun InstagramLoginDialog(
     var statusText by remember { mutableStateOf("Sign in directly on Instagram. Password never leaves the WebView.") }
     var loading by remember { mutableStateOf(true) }
     var captured by remember { mutableStateOf(false) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            // Wipe WebView cookies/cache once sign-in flow closes so tokens live only in Keystore.
+            runCatching {
+                CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
+            }
+            webViewRef?.apply {
+                stopLoading()
+                clearHistory()
+                clearCache(true)
+                destroy()
+            }
+            webViewRef = null
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -119,25 +139,38 @@ fun InstagramLoginDialog(
                         .fillMaxWidth(),
                     factory = { context ->
                         WebView(context).apply {
+                            webViewRef = this
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            @Suppress("DEPRECATION")
+                            settings.allowFileAccessFromFileURLs = false
+                            @Suppress("DEPRECATION")
+                            settings.allowUniversalAccessFromFileURLs = false
+                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            settings.safeBrowsingEnabled = true
+                            settings.setSupportMultipleWindows(false)
                             settings.userAgentString =
                                 "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
                             val cm = CookieManager.getInstance()
                             cm.setAcceptCookie(true)
-                            cm.setAcceptThirdPartyCookies(this, true)
+                            cm.setAcceptThirdPartyCookies(this, false)
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(
                                     view: WebView?,
                                     request: WebResourceRequest?
-                                ): Boolean = false
+                                ): Boolean {
+                                    val uri = request?.url ?: return true
+                                    return !isAllowedAuthUrl(uri.scheme, uri.host)
+                                }
 
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     loading = false
                                     val current = url.orEmpty()
-                                    if (captured || current.contains("/accounts/login")) return
+                                    if (captured || !current.startsWith("https://www.instagram.com/") || current.contains("/accounts/login")) return
                                     cm.flush()
                                     val rawHeader = cm.getCookie("https://www.instagram.com").orEmpty()
                                     val netscape = cookieHeaderToNetscape(rawHeader)
@@ -165,6 +198,18 @@ fun InstagramLoginDialog(
     }
 }
 
+private fun isAllowedAuthUrl(scheme: String?, host: String?): Boolean {
+    if (!scheme.equals("https", ignoreCase = true) || host.isNullOrBlank()) return false
+    val h = host.lowercase()
+    return h == "instagram.com" || h.endsWith(".instagram.com") ||
+        h == "facebook.com" || h.endsWith(".facebook.com") ||
+        h == "cdninstagram.com" || h.endsWith(".cdninstagram.com") ||
+        h == "fbcdn.net" || h.endsWith(".fbcdn.net")
+}
+
+private fun sanitizeCookieToken(raw: String): String =
+    raw.replace("\r", "").replace("\n", "").replace("\t", "").trim()
+
 /**
  * Converts a CookieManager header string into Netscape cookies.txt format only when
  * sessionid and ds_user_id are both present. Returns null otherwise.
@@ -176,9 +221,9 @@ private fun cookieHeaderToNetscape(cookieHeader: String): String? {
         .mapNotNull { entry ->
             val idx = entry.indexOf('=')
             if (idx <= 0) null
-            else entry.substring(0, idx).trim() to entry.substring(idx + 1).trim()
+            else sanitizeCookieToken(entry.substring(0, idx)) to sanitizeCookieToken(entry.substring(idx + 1))
         }
-        .filter { it.second.isNotEmpty() }
+        .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
         .toMap()
 
     if (!pairs.containsKey("sessionid") || !pairs.containsKey("ds_user_id")) return null

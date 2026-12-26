@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -143,6 +144,18 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 func newClient(cookiesNetscape, mode, proxyURL string) (*instagram.Client, bool, error) {
 	workers, delay, retries := config.ModePreset(mode)
 	_ = workers
+	cleanProxy := strings.TrimSpace(proxyURL)
+	if cleanProxy != "" {
+		parsedProxy, err := url.Parse(cleanProxy)
+		if err != nil || parsedProxy.Host == "" {
+			return nil, false, fmt.Errorf("invalid proxy URL")
+		}
+		switch strings.ToLower(parsedProxy.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, false, fmt.Errorf("unsupported proxy scheme %q", parsedProxy.Scheme)
+		}
+	}
 	var jar *cookies.Jar
 	if strings.TrimSpace(cookiesNetscape) != "" {
 		parsed, err := cookies.ParseNetscape(strings.NewReader(cookiesNetscape), "webview")
@@ -158,7 +171,7 @@ func newClient(cookiesNetscape, mode, proxyURL string) (*instagram.Client, bool,
 		DelaySeconds:      delay,
 		MaxRetries:        retries,
 		RetryWait:         3 * time.Second,
-		ProxyURL:          strings.TrimSpace(proxyURL),
+		ProxyURL:          cleanProxy,
 		UseTLSFingerprint: true,
 	})
 	return client, jar != nil, nil
@@ -499,9 +512,12 @@ func SetNoMedia(outputDir string, hide bool) error {
 
 // DeleteArchive removes an archived profile folder or .zip file.
 func DeleteArchive(targetPath string) error {
-	clean := strings.TrimSpace(targetPath)
-	if clean == "" {
-		return fmt.Errorf("empty archive path")
+	clean := filepath.Clean(strings.TrimSpace(targetPath))
+	if clean == "" || clean == "." || clean == string(os.PathSeparator) || !filepath.IsAbs(clean) {
+		return fmt.Errorf("invalid archive path")
+	}
+	if clean == filepath.Dir(clean) {
+		return fmt.Errorf("refusing to delete filesystem root")
 	}
 	return os.RemoveAll(clean)
 }

@@ -320,7 +320,16 @@ object VaultRepository {
         }
     }
 
+    private fun isInsideOutputDir(path: String): Boolean = runCatching {
+        val root = outputDir.canonicalPath + File.separator
+        File(path).canonicalPath.startsWith(root)
+    }.getOrDefault(false)
+
     suspend fun deleteArchive(item: VaultProfileItem) = withContext(Dispatchers.IO) {
+        if (!isInsideOutputDir(item.path)) {
+            _state.update { it.copy(lastError = "Refused delete outside vault directory") }
+            return@withContext
+        }
         runCatching { Mobile.deleteArchive(item.path) }
             .onSuccess {
                 _state.update { it.copy(lastNotice = "Deleted @${item.username}") }
@@ -420,7 +429,8 @@ object VaultRepository {
                     val uploaded = exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath), job.target)
                     // Only remove local files after verified copy to the selected cloud folder.
                     if (uploaded && currentPrefs.autoDeleteAfterCloud) {
-                        val deleted = runCatching { Mobile.deleteArchive(uploadPath) }.isSuccess
+                        val deleted = isInsideOutputDir(uploadPath) &&
+                            runCatching { Mobile.deleteArchive(uploadPath) }.isSuccess
                         finalNotice = if (deleted) "$notice · uploaded & cleared local copy" else "$notice · uploaded (local delete failed)"
                     } else if (!uploaded) {
                         finalNotice = "$notice · cloud upload failed (local copy kept)"
