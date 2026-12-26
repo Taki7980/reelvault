@@ -404,16 +404,22 @@ object VaultRepository {
                 "Saved $downloaded items"
             }
             val currentPrefs = _state.value.prefs
+            var finalNotice = notice
             if (currentPrefs.autoUploadCloud && currentPrefs.cloudTreeUri.isNotBlank()) {
                 val uploadPath = zipPath.ifBlank { obj?.optString("archive_dir").orEmpty() }
                 if (uploadPath.isNotBlank()) {
-                    exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath))
+                    val uploaded = exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath))
+                    // Only remove local files after verified copy to the selected cloud folder.
+                    if (uploaded && currentPrefs.autoDeleteAfterCloud) {
+                        val deleted = runCatching { Mobile.deleteArchive(uploadPath) }.isSuccess
+                        finalNotice = if (deleted) "$notice · uploaded & cleared local copy" else "$notice · uploaded (local delete failed)"
+                    }
                 }
             }
             _state.update {
                 it.copy(
-                    active = ActiveProgress(phase = "done", target = job.target, message = notice),
-                    lastNotice = notice
+                    active = ActiveProgress(phase = "done", target = job.target, message = finalNotice),
+                    lastNotice = finalNotice
                 )
             }
             refreshVault()

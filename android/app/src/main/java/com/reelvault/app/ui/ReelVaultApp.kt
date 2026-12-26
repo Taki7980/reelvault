@@ -1405,14 +1405,23 @@ private fun CloudFolderSection(
                 )
             }
             if (prefs.cloudTreeUri.isNotBlank()) {
-                TextButton(onClick = { onUpdatePrefs { it.copy(cloudTreeUri = "", autoUploadCloud = false) } }) {
+                TextButton(onClick = {
+                    onUpdatePrefs {
+                        it.copy(cloudTreeUri = "", autoUploadCloud = false, autoDeleteAfterCloud = false)
+                    }
+                }) {
                     Text("Clear", color = VaultTokens.Error, fontSize = 12.sp)
                 }
             }
         }
         if (prefs.cloudTreeUri.isNotBlank()) {
             ToggleRow("Auto-upload after download", prefs.autoUploadCloud) { v ->
-                onUpdatePrefs { it.copy(autoUploadCloud = v) }
+                onUpdatePrefs { it.copy(autoUploadCloud = v, autoDeleteAfterCloud = if (v) it.autoDeleteAfterCloud else false) }
+            }
+            if (prefs.autoUploadCloud) {
+                ToggleRow("Auto-delete local copy after upload", prefs.autoDeleteAfterCloud) { v ->
+                    onUpdatePrefs { it.copy(autoDeleteAfterCloud = v) }
+                }
             }
         }
     }

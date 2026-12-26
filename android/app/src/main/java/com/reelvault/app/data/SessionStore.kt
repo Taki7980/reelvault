@@ -24,6 +24,7 @@ data class AppPrefs(
     val proxyUrl: String = "",
     val cloudTreeUri: String = "",
     val autoUploadCloud: Boolean = false,
+    val autoDeleteAfterCloud: Boolean = false,
     val recentTargets: List<String> = emptyList()
 )
 
@@ -96,6 +97,7 @@ class SessionStore(context: Context) {
             proxyUrl = appPrefs.getString(KEY_PROXY, "") ?: "",
             cloudTreeUri = appPrefs.getString(KEY_CLOUD_TREE, "") ?: "",
             autoUploadCloud = appPrefs.getBoolean(KEY_AUTO_CLOUD, false),
+            autoDeleteAfterCloud = appPrefs.getBoolean(KEY_AUTO_DELETE_CLOUD, false),
             recentTargets = recents
         )
     }
@@ -121,6 +123,7 @@ class SessionStore(context: Context) {
             .putString(KEY_PROXY, prefs.proxyUrl)
             .putString(KEY_CLOUD_TREE, prefs.cloudTreeUri)
             .putBoolean(KEY_AUTO_CLOUD, prefs.autoUploadCloud)
+            .putBoolean(KEY_AUTO_DELETE_CLOUD, prefs.autoDeleteAfterCloud)
             .putString(KEY_RECENTS, arr.toString())
             .apply()
     }
@@ -164,6 +167,7 @@ class SessionStore(context: Context) {
         private const val KEY_PROXY = "proxy_url"
         private const val KEY_CLOUD_TREE = "cloud_tree_uri"
         private const val KEY_AUTO_CLOUD = "auto_upload_cloud"
+        private const val KEY_AUTO_DELETE_CLOUD = "auto_delete_after_cloud"
         private const val KEY_RECENTS = "recent_targets"
         private const val KEY_QUEUE = "persisted_queue"
         private const val KEY_FAILED = "persisted_failed"
