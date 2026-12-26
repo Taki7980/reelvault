@@ -507,7 +507,11 @@ object VaultRepository {
             val files = if (source.isFile) listOf(source) else collectUploadFiles(source)
             val total = files.size.toLong()
             var done = 0L
-            fun reportUpload() {
+            var lastEmitMs = 0L
+            fun reportUpload(force: Boolean = false) {
+                val now = System.currentTimeMillis()
+                if (!force && done < total && now - lastEmitMs < 250L) return
+                lastEmitMs = now
                 val pct = if (total > 0) (done * 100.0) / total else 0.0
                 _state.update {
                     it.copy(
@@ -523,18 +527,18 @@ object VaultRepository {
                     )
                 }
             }
-            reportUpload()
+            reportUpload(force = true)
             if (source.isFile) {
                 copyFileToDocDir(source, root)
                 done = 1L
-                reportUpload()
+                reportUpload(force = true)
             } else {
                 val destSub = root.findFile(source.name)?.takeIf { it.isDirectory }
                     ?: root.createDirectory(source.name)
                     ?: error("Could not create folder ${source.name}")
                 copyDirToDocDir(source, destSub) {
                     done++
-                    reportUpload()
+                    reportUpload(force = done == total)
                 }
             }
             _state.update {
@@ -596,8 +600,9 @@ object VaultRepository {
             ?: error("Could not create ${srcFile.name}")
         val out = appContext.contentResolver.openOutputStream(doc.uri)
             ?: error("Could not open stream for ${srcFile.name}")
+        // 64 KB buffer improves throughput for large MP4 reels over SAF streams.
         val copied = out.use { stream ->
-            srcFile.inputStream().use { input -> input.copyTo(stream) }
+            srcFile.inputStream().use { input -> input.copyTo(stream, bufferSize = 64 * 1024) }
         }
         if (copied != srcFile.length()) {
             runCatching { doc.delete() }

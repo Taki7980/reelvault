@@ -102,6 +102,8 @@ import androidx.compose.ui.window.DialogProperties
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.decode.VideoFrameDecoder
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import com.reelvault.app.data.ActiveProgress
 import com.reelvault.app.data.AppPrefs
 import com.reelvault.app.data.FailedJob
@@ -127,6 +129,17 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
     val imageLoader = remember(context) {
         ImageLoader.Builder(context)
             .components { add(VideoFrameDecoder.Factory()) }
+            .memoryCache {
+                MemoryCache.Builder(context)
+                    .maxSizePercent(0.25)
+                    .build()
+            }
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(File(context.cacheDir, "reelvault_thumbs"))
+                    .maxSizeBytes(128L * 1024L * 1024L)
+                    .build()
+            }
             .crossfade(true)
             .build()
     }
@@ -236,12 +249,20 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                             IconButton(onClick = { selectedProfile = null }) {
                                 Icon(Icons.Rounded.ArrowBack, "Back", tint = VaultTokens.InkPrimary)
                             }
-                            Text(
-                                "@${selectedProfile!!.username}",
-                                color = VaultTokens.InkPrimary,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Bold
-                            )
+                            Column {
+                                Text(
+                                    "@${selectedProfile!!.username}",
+                                    color = VaultTokens.InkPrimary,
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    "${mediaItems.size} items · ${formatBytes(selectedProfile!!.sizeBytes)}",
+                                    style = VaultTokens.MonoTabular
+                                )
+                            }
                         }
                     } else {
                         Text(
@@ -407,7 +428,21 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 )
                 searchExpanded && searchQuery.isNotBlank() -> SearchResultsView(
                     hits = searchHits,
-                    imageLoader = imageLoader
+                    imageLoader = imageLoader,
+                    onOpen = { hit ->
+                        val f = File(hit.filePath)
+                        if (f.exists()) {
+                            val ext = f.extension.lowercase(Locale.US)
+                            viewerMedia = VaultMediaItem(
+                                path = f.absolutePath,
+                                name = f.name,
+                                section = hit.section,
+                                isVideo = ext == "mp4" || ext == "mov",
+                                sizeBytes = f.length(),
+                                modifiedUnix = f.lastModified() / 1000L
+                            )
+                        }
+                    }
                 )
                 state.profiles.isEmpty() -> EmptyVaultView(
                     onCapture = { showCapture = true },
@@ -777,21 +812,38 @@ private fun MediaGridView(
     onOpen: (VaultMediaItem) -> Unit
 ) {
     var filter by remember { mutableStateOf("All") }
-    val filtered = remember(items, filter) {
-        when (filter) {
+    var sortMode by remember { mutableStateOf("Newest") }
+    val sectionFilters = remember(items) {
+        val extras = items.map { it.section.lowercase(Locale.US) }
+            .filter { it in setOf("stories", "highlights", "tagged", "igtv") }
+            .distinct()
+            .sorted()
+            .map { it.replaceFirstChar { c -> c.uppercase(Locale.US) } }
+        listOf("All", "Photos", "Reels") + extras
+    }
+    val filtered = remember(items, filter, sortMode) {
+        val base = when (filter) {
             "Photos" -> items.filter { !it.isVideo }
             "Reels" -> items.filter { it.isVideo }
-            else -> items
+            "All" -> items
+            else -> items.filter { it.section.equals(filter, ignoreCase = true) }
+        }
+        when (sortMode) {
+            "Oldest" -> base.sortedBy { it.modifiedUnix }
+            "Largest" -> base.sortedByDescending { it.sizeBytes }
+            else -> base.sortedByDescending { it.modifiedUnix }
         }
     }
     Column(modifier = Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            listOf("All", "Photos", "Reels").forEach { label ->
+            sectionFilters.forEach { label ->
                 FilterChip(
                     selected = filter == label,
                     onClick = { filter = label },
@@ -802,6 +854,15 @@ private fun MediaGridView(
                         labelColor = VaultTokens.InkSecondary
                     )
                 )
+            }
+            TextButton(onClick = {
+                sortMode = when (sortMode) {
+                    "Newest" -> "Oldest"
+                    "Oldest" -> "Largest"
+                    else -> "Newest"
+                }
+            }) {
+                Text("Sort: $sortMode", color = VaultTokens.Accent, fontSize = 12.sp)
             }
         }
         LazyVerticalGrid(
@@ -844,7 +905,11 @@ private fun MediaGridView(
 }
 
 @Composable
-private fun SearchResultsView(hits: List<SearchHit>, imageLoader: ImageLoader) {
+private fun SearchResultsView(
+    hits: List<SearchHit>,
+    imageLoader: ImageLoader,
+    onOpen: (SearchHit) -> Unit
+) {
     if (hits.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("No matches in archive index", color = VaultTokens.InkTertiary, fontSize = 13.sp)
@@ -862,6 +927,7 @@ private fun SearchResultsView(hits: List<SearchHit>, imageLoader: ImageLoader) {
                     .clip(RoundedCornerShape(12.dp))
                     .background(VaultTokens.Surface)
                     .border(0.5.dp, VaultTokens.Hairline, RoundedCornerShape(12.dp))
+                    .clickable { onOpen(hit) }
                     .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
