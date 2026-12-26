@@ -22,6 +22,8 @@ data class AppPrefs(
     val allowPrivate: Boolean = false,
     val hideFromGallery: Boolean = true,
     val proxyUrl: String = "",
+    val cloudTreeUri: String = "",
+    val autoUploadCloud: Boolean = false,
     val recentTargets: List<String> = emptyList()
 )
 
@@ -92,6 +94,8 @@ class SessionStore(context: Context) {
             allowPrivate = appPrefs.getBoolean(KEY_ALLOW_PRIVATE, false),
             hideFromGallery = appPrefs.getBoolean(KEY_HIDE_GALLERY, true),
             proxyUrl = appPrefs.getString(KEY_PROXY, "") ?: "",
+            cloudTreeUri = appPrefs.getString(KEY_CLOUD_TREE, "") ?: "",
+            autoUploadCloud = appPrefs.getBoolean(KEY_AUTO_CLOUD, false),
             recentTargets = recents
         )
     }
@@ -115,6 +119,8 @@ class SessionStore(context: Context) {
             .putBoolean(KEY_ALLOW_PRIVATE, prefs.allowPrivate)
             .putBoolean(KEY_HIDE_GALLERY, prefs.hideFromGallery)
             .putString(KEY_PROXY, prefs.proxyUrl)
+            .putString(KEY_CLOUD_TREE, prefs.cloudTreeUri)
+            .putBoolean(KEY_AUTO_CLOUD, prefs.autoUploadCloud)
             .putString(KEY_RECENTS, arr.toString())
             .apply()
     }
@@ -156,6 +162,8 @@ class SessionStore(context: Context) {
         private const val KEY_ALLOW_PRIVATE = "allow_private"
         private const val KEY_HIDE_GALLERY = "hide_from_gallery"
         private const val KEY_PROXY = "proxy_url"
+        private const val KEY_CLOUD_TREE = "cloud_tree_uri"
+        private const val KEY_AUTO_CLOUD = "auto_upload_cloud"
         private const val KEY_RECENTS = "recent_targets"
         private const val KEY_QUEUE = "persisted_queue"
         private const val KEY_FAILED = "persisted_failed"

@@ -2,9 +2,12 @@ package com.reelvault.app.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
+import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -400,6 +403,13 @@ object VaultRepository {
             } else {
                 "Saved $downloaded items"
             }
+            val currentPrefs = _state.value.prefs
+            if (currentPrefs.autoUploadCloud && currentPrefs.cloudTreeUri.isNotBlank()) {
+                val uploadPath = zipPath.ifBlank { obj?.optString("archive_dir").orEmpty() }
+                if (uploadPath.isNotBlank()) {
+                    exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath))
+                }
+            }
             _state.update {
                 it.copy(
                     active = ActiveProgress(phase = "done", target = job.target, message = notice),
@@ -451,6 +461,57 @@ object VaultRepository {
         }.getOrElse {
             _state.update { s -> s.copy(lastError = "Export failed: ${it.message}") }
             false
+        }
+    }
+
+    /**
+     * Copies a ZIP file or archive directory into a user-selected Storage Access Framework
+     * folder (including Google Drive, OneDrive, SD card, or any document provider).
+     */
+    suspend fun exportToCloudTree(treeUriStr: String, source: File): Boolean = withContext(Dispatchers.IO) {
+        if (!source.exists() || treeUriStr.isBlank()) return@withContext false
+        runCatching {
+            val root = DocumentFile.fromTreeUri(appContext, Uri.parse(treeUriStr))
+                ?: return@withContext false
+            if (source.isFile) {
+                copyFileToDocDir(source, root)
+            } else {
+                val destSub = root.findFile(source.name)?.takeIf { it.isDirectory }
+                    ?: root.createDirectory(source.name)
+                    ?: return@withContext false
+                copyDirToDocDir(source, destSub)
+            }
+            _state.update { it.copy(lastNotice = "Uploaded ${source.name} to selected folder") }
+            true
+        }.getOrElse { err ->
+            _state.update { s -> s.copy(lastError = "Cloud upload failed: ${err.message}") }
+            false
+        }
+    }
+
+    private fun copyDirToDocDir(srcDir: File, destDir: DocumentFile) {
+        val children = srcDir.listFiles() ?: return
+        for (child in children) {
+            if (child.name == ".meta") continue
+            if (child.isDirectory) {
+                val sub = destDir.findFile(child.name)?.takeIf { it.isDirectory }
+                    ?: destDir.createDirectory(child.name)
+                    ?: continue
+                copyDirToDocDir(child, sub)
+            } else if (child.isFile) {
+                copyFileToDocDir(child, destDir)
+            }
+        }
+    }
+
+    private fun copyFileToDocDir(srcFile: File, destDir: DocumentFile) {
+        if (destDir.findFile(srcFile.name) != null) return
+        val ext = srcFile.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            ?: if (ext == "zip") "application/zip" else "application/octet-stream"
+        val doc = destDir.createFile(mime, srcFile.name) ?: return
+        appContext.contentResolver.openOutputStream(doc.uri)?.use { out ->
+            srcFile.inputStream().use { input -> input.copyTo(out) }
         }
     }
 

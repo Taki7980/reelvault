@@ -3,6 +3,8 @@ package com.reelvault.app.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
@@ -41,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderZip
@@ -412,6 +415,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 else -> ProfileListView(
                     profiles = state.profiles,
                     imageLoader = imageLoader,
+                    hasCloudFolder = state.prefs.cloudTreeUri.isNotBlank(),
                     onSelect = { prof ->
                         if (prof.isZip) {
                             scope.launch { VaultRepository.exportZipToDownloads(File(prof.path)) }
@@ -422,6 +426,9 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                     onSync = { prof -> startArchive(prof.username, fastUpdate = true) },
                     onExportZip = { prof ->
                         scope.launch { VaultRepository.exportZipToDownloads(File(prof.path)) }
+                    },
+                    onUploadCloud = { prof ->
+                        scope.launch { VaultRepository.exportToCloudTree(state.prefs.cloudTreeUri, File(prof.path)) }
                     },
                     onDelete = { prof -> pendingDelete = prof }
                 )
@@ -673,9 +680,11 @@ private fun EmptyVaultView(onCapture: () -> Unit, onSignIn: () -> Unit, isAuthed
 private fun ProfileListView(
     profiles: List<VaultProfileItem>,
     imageLoader: ImageLoader,
+    hasCloudFolder: Boolean,
     onSelect: (VaultProfileItem) -> Unit,
     onSync: (VaultProfileItem) -> Unit,
     onExportZip: (VaultProfileItem) -> Unit,
+    onUploadCloud: (VaultProfileItem) -> Unit,
     onDelete: (VaultProfileItem) -> Unit
 ) {
     LazyColumn(
@@ -735,6 +744,11 @@ private fun ProfileListView(
                             "${prof.mediaCount} items · ${formatBytes(prof.sizeBytes)}"
                         }
                         Text(meta, style = VaultTokens.MonoTabular)
+                    }
+                    if (hasCloudFolder) {
+                        IconButton(onClick = { onUploadCloud(prof) }) {
+                            Icon(Icons.Rounded.CloudUpload, "Upload to Drive folder", tint = VaultTokens.Accent)
+                        }
                     }
                     if (prof.isZip) {
                         IconButton(onClick = { onExportZip(prof) }) {
@@ -1333,6 +1347,8 @@ private fun SessionAndSettingsSheet(
             onUpdatePrefs { it.copy(hideFromGallery = v) }
         }
         Spacer(Modifier.height(10.dp))
+        CloudFolderSection(prefs = prefs, onUpdatePrefs = onUpdatePrefs)
+        Spacer(Modifier.height(10.dp))
         Text("PROXY URL (OPTIONAL)", color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
         Spacer(Modifier.height(4.dp))
         OutlinedTextField(
@@ -1344,6 +1360,61 @@ private fun SessionAndSettingsSheet(
             colors = textFieldColors(),
             modifier = Modifier.fillMaxWidth()
         )
+    }
+}
+
+@Composable
+private fun CloudFolderSection(
+    prefs: AppPrefs,
+    onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit
+) {
+    val context = LocalContext.current
+    val picker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            onUpdatePrefs { it.copy(cloudTreeUri = uri.toString()) }
+        }
+    }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text("GOOGLE DRIVE / CLOUD FOLDER", color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                onClick = { picker.launch(null) },
+                border = BorderStroke(1.dp, VaultTokens.Hairline),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Rounded.CloudUpload, null, tint = VaultTokens.Accent, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (prefs.cloudTreeUri.isBlank()) "Choose Drive Folder" else "Change Folder",
+                    color = VaultTokens.InkPrimary,
+                    fontSize = 12.sp
+                )
+            }
+            if (prefs.cloudTreeUri.isNotBlank()) {
+                TextButton(onClick = { onUpdatePrefs { it.copy(cloudTreeUri = "", autoUploadCloud = false) } }) {
+                    Text("Clear", color = VaultTokens.Error, fontSize = 12.sp)
+                }
+            }
+        }
+        if (prefs.cloudTreeUri.isNotBlank()) {
+            ToggleRow("Auto-upload after download", prefs.autoUploadCloud) { v ->
+                onUpdatePrefs { it.copy(autoUploadCloud = v) }
+            }
+        }
     }
 }
 
