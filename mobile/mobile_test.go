@@ -117,7 +117,7 @@ func TestNewEngineSetsAndroidEnvFallback(t *testing.T) {
 	t.Setenv("TMPDIR", "")
 
 	dataDir := t.TempDir()
-	_ = NewEngine(dataDir)
+	applyMobileEnv(dataDir)
 
 	if got := os.Getenv("HOME"); got != dataDir {
 		t.Fatalf("expected HOME=%q, got %q", dataDir, got)
@@ -132,7 +132,7 @@ func TestNewEngineSetsAndroidEnvFallback(t *testing.T) {
 		t.Fatalf("expected TMPDIR under dataDir, got %q", got)
 	}
 	if _, err := store.IndexDir(t.TempDir()); err != nil {
-		t.Fatalf("store.IndexDir failed after NewEngine: %v", err)
+		t.Fatalf("store.IndexDir failed after applyMobileEnv: %v", err)
 	}
 }
 

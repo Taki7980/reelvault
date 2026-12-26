@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -41,21 +42,25 @@ type Engine struct {
 // NewEngine creates a mobile engine backed by dataDir for internal state and FTS5 indexes.
 func NewEngine(dataDir string) *Engine {
 	cleanDir := strings.TrimSpace(dataDir)
-	if cleanDir != "" {
-		// Android app sandboxes do not define $HOME, $XDG_*_HOME, or a writable $TMPDIR.
-		// Point Go's cache/config/temp lookups at app-private persistent storage.
-		cacheDir := filepath.Join(cleanDir, "cache")
-		configDir := filepath.Join(cleanDir, "config")
-		tmpDir := filepath.Join(cleanDir, "tmp")
-		for _, d := range []string{cleanDir, cacheDir, configDir, tmpDir} {
-			_ = os.MkdirAll(d, 0o700)
-		}
-		setEnvIfEmpty("HOME", cleanDir)
-		setEnvIfEmpty("XDG_CACHE_HOME", cacheDir)
-		setEnvIfEmpty("XDG_CONFIG_HOME", configDir)
-		setEnvIfEmpty("TMPDIR", tmpDir)
+	if cleanDir != "" && runtime.GOOS == "android" {
+		applyMobileEnv(cleanDir)
 	}
 	return &Engine{dataDir: cleanDir}
+}
+
+// applyMobileEnv points Go's cache/config/temp lookups at app-private persistent storage.
+// Android app sandboxes do not define $HOME, $XDG_*_HOME, or a writable $TMPDIR.
+func applyMobileEnv(cleanDir string) {
+	cacheDir := filepath.Join(cleanDir, "cache")
+	configDir := filepath.Join(cleanDir, "config")
+	tmpDir := filepath.Join(cleanDir, "tmp")
+	for _, d := range []string{cleanDir, cacheDir, configDir, tmpDir} {
+		_ = os.MkdirAll(d, 0o700)
+	}
+	setEnvIfEmpty("HOME", cleanDir)
+	setEnvIfEmpty("XDG_CACHE_HOME", cacheDir)
+	setEnvIfEmpty("XDG_CONFIG_HOME", configDir)
+	setEnvIfEmpty("TMPDIR", tmpDir)
 }
 
 func setEnvIfEmpty(key, val string) {
