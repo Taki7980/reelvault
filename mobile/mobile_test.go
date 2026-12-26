@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Taki7980/reelvault/internal/store"
 )
 
 func TestCheckSession(t *testing.T) {
@@ -104,6 +106,32 @@ func TestSyncDateValidation(t *testing.T) {
 		if _, err := eng.Sync(cfg, "", nil); err == nil {
 			t.Errorf("expected Sync(%s) to reject invalid dates", cfg)
 		}
+	}
+}
+
+func TestNewEngineSetsAndroidEnvFallback(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("TMPDIR", "")
+
+	dataDir := t.TempDir()
+	_ = NewEngine(dataDir)
+
+	if got := os.Getenv("HOME"); got != dataDir {
+		t.Fatalf("expected HOME=%q, got %q", dataDir, got)
+	}
+	if got := os.Getenv("XDG_CACHE_HOME"); got != filepath.Join(dataDir, "cache") {
+		t.Fatalf("expected XDG_CACHE_HOME under dataDir, got %q", got)
+	}
+	if got := os.Getenv("XDG_CONFIG_HOME"); got != filepath.Join(dataDir, "config") {
+		t.Fatalf("expected XDG_CONFIG_HOME under dataDir, got %q", got)
+	}
+	if got := os.Getenv("TMPDIR"); got != filepath.Join(dataDir, "tmp") {
+		t.Fatalf("expected TMPDIR under dataDir, got %q", got)
+	}
+	if _, err := store.IndexDir(t.TempDir()); err != nil {
+		t.Fatalf("store.IndexDir failed after NewEngine: %v", err)
 	}
 }
 

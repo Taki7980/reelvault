@@ -39,7 +39,28 @@ type Engine struct {
 
 // NewEngine creates a mobile engine backed by dataDir for internal state and FTS5 indexes.
 func NewEngine(dataDir string) *Engine {
-	return &Engine{dataDir: strings.TrimSpace(dataDir)}
+	cleanDir := strings.TrimSpace(dataDir)
+	if cleanDir != "" {
+		// Android app sandboxes do not define $HOME, $XDG_*_HOME, or a writable $TMPDIR.
+		// Point Go's cache/config/temp lookups at app-private persistent storage.
+		cacheDir := filepath.Join(cleanDir, "cache")
+		configDir := filepath.Join(cleanDir, "config")
+		tmpDir := filepath.Join(cleanDir, "tmp")
+		for _, d := range []string{cleanDir, cacheDir, configDir, tmpDir} {
+			_ = os.MkdirAll(d, 0o700)
+		}
+		setEnvIfEmpty("HOME", cleanDir)
+		setEnvIfEmpty("XDG_CACHE_HOME", cacheDir)
+		setEnvIfEmpty("XDG_CONFIG_HOME", configDir)
+		setEnvIfEmpty("TMPDIR", tmpDir)
+	}
+	return &Engine{dataDir: cleanDir}
+}
+
+func setEnvIfEmpty(key, val string) {
+	if strings.TrimSpace(os.Getenv(key)) == "" {
+		_ = os.Setenv(key, val)
+	}
 }
 
 // Cancel stops any running lookup or sync operation cleanly.
