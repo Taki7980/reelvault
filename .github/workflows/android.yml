@@ -58,18 +58,48 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
-      - name: Build Android APK
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.REELVAULT_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.REELVAULT_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.REELVAULT_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.REELVAULT_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/reelvault-release.jks"
+            echo "REELVAULT_KEYSTORE_PATH=$RUNNER_TEMP/reelvault-release.jks" >> "$GITHUB_ENV"
+            echo "REELVAULT_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "REELVAULT_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "REELVAULT_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Using repository release signing keystore."
+          else
+            EPHEMERAL_PASS="$(openssl rand -hex 24)"
+            keytool -genkeypair -v \
+              -keystore "$RUNNER_TEMP/reelvault-ephemeral.jks" \
+              -storepass "$EPHEMERAL_PASS" \
+              -keypass "$EPHEMERAL_PASS" \
+              -alias reelvault \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=ReelVault, O=ReelVault, C=US"
+            echo "REELVAULT_KEYSTORE_PATH=$RUNNER_TEMP/reelvault-ephemeral.jks" >> "$GITHUB_ENV"
+            echo "REELVAULT_KEYSTORE_PASSWORD=$EPHEMERAL_PASS" >> "$GITHUB_ENV"
+            echo "REELVAULT_KEY_ALIAS=reelvault" >> "$GITHUB_ENV"
+            echo "REELVAULT_KEY_PASSWORD=$EPHEMERAL_PASS" >> "$GITHUB_ENV"
+            echo "::warning::REELVAULT_KEYSTORE_* secrets not set; signed with ephemeral CI key (updates require uninstalling old build unless you configure a permanent keystore secret)."
+          fi
+
+      - name: Build production Android APK (release)
         working-directory: android
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          gradle --no-daemon assembleDebug
+          gradle --no-daemon assembleRelease
 
       - name: Upload APK and AAR artifacts
         uses: actions/upload-artifact@v7
         with:
           name: reelvault-android-apk
           path: |
-            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/app-release.apk
             android/app/libs/reelvault.aar
           retention-days: 14
 
@@ -78,5 +108,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk "reelvault-${GITHUB_REF_NAME}-android-arm64-debug.apk"
-          gh release upload "$GITHUB_REF_NAME" "reelvault-${GITHUB_REF_NAME}-android-arm64-debug.apk" --clobber
+          cp android/app/build/outputs/apk/release/app-release.apk "reelvault-${GITHUB_REF_NAME}-android-arm64.apk"
+          gh release upload "$GITHUB_REF_NAME" "reelvault-${GITHUB_REF_NAME}-android-arm64.apk" --clobber

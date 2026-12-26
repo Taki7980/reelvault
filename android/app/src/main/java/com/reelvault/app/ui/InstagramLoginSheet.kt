@@ -1,12 +1,16 @@
 package com.reelvault.app.ui
 
 import android.annotation.SuppressLint
+import android.graphics.Bitmap
 import android.webkit.CookieManager
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -56,6 +60,35 @@ fun InstagramLoginDialog(
     var loading by remember { mutableStateOf(true) }
     var captured by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun tryCaptureCookies() {
+        if (captured) return
+        val cm = CookieManager.getInstance()
+        cm.flush()
+        val combined = listOf(
+            cm.getCookie("https://www.instagram.com").orEmpty(),
+            cm.getCookie("https://instagram.com").orEmpty()
+        ).filter { it.isNotBlank() }.joinToString("; ")
+        val netscape = cookieHeaderToNetscape(combined) ?: return
+        captured = true
+        statusText = "Verifying session..."
+        onCookiesCaptured(netscape) { ok, msg ->
+            if (ok) {
+                onDismiss()
+            } else {
+                captured = false
+                statusText = msg
+            }
+        }
+    }
+
+    // Instagram is a React SPA: login transitions via history.pushState and may not trigger onPageFinished.
+    LaunchedEffect(Unit) {
+        while (!captured) {
+            delay(1200L)
+            tryCaptureCookies()
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -156,7 +189,8 @@ fun InstagramLoginDialog(
 
                             val cm = CookieManager.getInstance()
                             cm.setAcceptCookie(true)
-                            cm.setAcceptThirdPartyCookies(this, false)
+                            // Required for Meta Accounts Center cross-domain login/2FA cookies; wiped on dispose.
+                            cm.setAcceptThirdPartyCookies(this, true)
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(
@@ -167,25 +201,29 @@ fun InstagramLoginDialog(
                                     return !isAllowedAuthUrl(uri.scheme, uri.host)
                                 }
 
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    loading = true
+                                }
+
+                                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                    super.doUpdateVisitedHistory(view, url, isReload)
+                                    tryCaptureCookies()
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: WebResourceError?
+                                ) {
+                                    if (request?.isForMainFrame == true) {
+                                        loading = false
+                                        statusText = "Could not load Instagram (${error?.description ?: "network error"})"
+                                    }
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     loading = false
-                                    val current = url.orEmpty()
-                                    if (captured || !current.startsWith("https://www.instagram.com/") || current.contains("/accounts/login")) return
-                                    cm.flush()
-                                    val rawHeader = cm.getCookie("https://www.instagram.com").orEmpty()
-                                    val netscape = cookieHeaderToNetscape(rawHeader)
-                                    if (netscape != null) {
-                                        captured = true
-                                        statusText = "Verifying session..."
-                                        onCookiesCaptured(netscape) { ok, msg ->
-                                            if (ok) {
-                                                onDismiss()
-                                            } else {
-                                                captured = false
-                                                statusText = msg
-                                            }
-                                        }
-                                    }
+                                    tryCaptureCookies()
                                 }
                             }
                             loadUrl(IG_LOGIN_URL)
@@ -203,8 +241,13 @@ private fun isAllowedAuthUrl(scheme: String?, host: String?): Boolean {
     val h = host.lowercase()
     return h == "instagram.com" || h.endsWith(".instagram.com") ||
         h == "facebook.com" || h.endsWith(".facebook.com") ||
+        h == "fbsbx.com" || h.endsWith(".fbsbx.com") ||
+        h == "meta.com" || h.endsWith(".meta.com") ||
         h == "cdninstagram.com" || h.endsWith(".cdninstagram.com") ||
-        h == "fbcdn.net" || h.endsWith(".fbcdn.net")
+        h == "fbcdn.net" || h.endsWith(".fbcdn.net") ||
+        h == "recaptcha.net" || h.endsWith(".recaptcha.net") ||
+        h == "gstatic.com" || h.endsWith(".gstatic.com") ||
+        h == "google.com" || h.endsWith(".google.com")
 }
 
 private fun sanitizeCookieToken(raw: String): String =

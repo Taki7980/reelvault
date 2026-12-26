@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer rounded vault frame -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M34,26 L74,26 A10,10 0 0,1 84,36 L84,72 A10,10 0 0,1 74,82 L34,82 A10,10 0 0,1 24,72 L24,36 A10,10 0 0,1 34,26 Z"
+        android:strokeWidth="5">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="84"
+                android:endY="82"
+                android:startX="24"
+                android:startY="26"
+                android:type="linear">
+                <item
+                    android:color="#FF818CF8"
+                    android:offset="0" />
+                <item
+                    android:color="#FF4F46E5"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Inner centered reel play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M46,40.5 L68,54 L46,67.5 Z" />
+    <!-- Subtle vault locking bar along bottom -->
+    <path
+        android:fillColor="#FF818CF8"
+        android:pathData="M41,72.5 L67,72.5 A1.5,1.5 0 0,1 67,75.5 L41,75.5 A1.5,1.5 0 0,1 41,72.5 Z" />
+</vector>
