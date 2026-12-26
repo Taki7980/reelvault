@@ -20,7 +20,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -41,7 +44,7 @@ class SyncService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_CANCEL) {
-            VaultRepository.cancelActive()
+            VaultRepository.cancelAll()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -55,22 +58,33 @@ class SyncService : Service() {
 
         if (workerJob?.isActive != true) {
             acquireLocks()
+            var lastNotifyMs = 0L
             val progressObserver = serviceScope.launch {
-                VaultRepository.state.collectLatest { st ->
-                    val act = st.active
-                    if (act.isActive) {
-                        val title = if (act.section.isNotBlank()) "${act.target} · ${act.section}" else act.target
-                        val body = if (act.totalItems > 0) "${act.doneItems} / ${act.totalItems} items" else act.message
-                        val pct = act.donePercent.toInt().coerceIn(0, 100)
-                        notify(buildNotification("$title — $body", pct, act.totalItems <= 0))
+                VaultRepository.state
+                    .map { it.active }
+                    .distinctUntilChanged()
+                    .collectLatest { act ->
+                        val now = System.currentTimeMillis()
+                        if (act.isActive && now - lastNotifyMs >= 1000L) {
+                            lastNotifyMs = now
+                            val title = if (act.section.isNotBlank()) "${act.target} · ${act.section}" else act.target
+                            val body = if (act.totalItems > 0) "${act.doneItems} / ${act.totalItems} items" else act.message
+                            val pct = act.donePercent.toInt().coerceIn(0, 100)
+                            notify(buildNotification("$title — $body", pct, act.totalItems <= 0))
+                        }
                     }
-                }
             }
             workerJob = serviceScope.launch {
                 try {
+                    var completedCount = 0
                     while (true) {
                         val next = VaultRepository.popNextJob() ?: break
+                        // Inter-account cooldown protects phone IP from burst 429s during batch syncs.
+                        if (completedCount > 0) {
+                            delay(6_000L)
+                        }
                         VaultRepository.runJobBlocking(next)
+                        completedCount++
                     }
                 } finally {
                     progressObserver.cancel()
@@ -81,6 +95,12 @@ class SyncService : Service() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 enforces a 6-hour daily dataSync foreground limit.
+        VaultRepository.cancelAll()
+        stopSelf()
     }
 
     private fun acquireLocks() {

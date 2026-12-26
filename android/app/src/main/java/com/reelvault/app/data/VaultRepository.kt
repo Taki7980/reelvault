@@ -76,10 +76,17 @@ data class QueuedJob(
     val sections: List<String>,
     val mediaFilter: String = "all",
     val maxCount: Int = 0,
+    val since: String = "",
+    val until: String = "",
     val dedupeReels: Boolean = true,
     val allowPrivate: Boolean,
     val proxyUrl: String = "",
     val fastUpdate: Boolean = false
+)
+
+data class FailedJob(
+    val job: QueuedJob,
+    val reason: String
 )
 
 data class VaultUiState(
@@ -88,6 +95,8 @@ data class VaultUiState(
     val profiles: List<VaultProfileItem> = emptyList(),
     val active: ActiveProgress = ActiveProgress(),
     val queue: List<QueuedJob> = emptyList(),
+    val failed: List<FailedJob> = emptyList(),
+    val stopRequested: Boolean = false,
     val lastError: String? = null,
     val lastNotice: String? = null,
     val isLoadingVault: Boolean = false
@@ -126,7 +135,9 @@ object VaultRepository {
             val dataDir = File(appContext.filesDir, "reelvault_data").apply { mkdirs() }
             engine = Mobile.newEngine(dataDir.absolutePath)
             val prefs = sessionStore.loadPrefs()
-            _state.update { it.copy(prefs = prefs) }
+            val savedQueue = decodeQueue(sessionStore.loadQueueJson())
+            val savedFailed = decodeFailed(sessionStore.loadFailedJson())
+            _state.update { it.copy(prefs = prefs, queue = savedQueue, failed = savedFailed) }
             initialized = true
             scope.launch {
                 runCatching { Mobile.setNoMedia(outputDir.absolutePath, prefs.hideFromGallery) }
@@ -231,29 +242,79 @@ object VaultRepository {
     fun enqueue(job: QueuedJob) {
         sessionStore.pushRecentTarget(job.target)
         _state.update {
+            val next = it.queue + job
+            persistQueue(next)
             it.copy(
                 prefs = sessionStore.loadPrefs(),
-                queue = it.queue + job,
+                queue = next,
+                stopRequested = false,
                 lastError = null
             )
         }
     }
 
     fun removeFromQueue(jobId: String) {
-        _state.update { s -> s.copy(queue = s.queue.filterNot { it.id == jobId }) }
+        _state.update { s ->
+            val next = s.queue.filterNot { it.id == jobId }
+            persistQueue(next)
+            s.copy(queue = next)
+        }
     }
 
     fun popNextJob(): QueuedJob? {
+        if (_state.value.stopRequested) return null
         val current = _state.value.queue
         if (current.isEmpty()) return null
         val next = current.first()
-        _state.update { it.copy(queue = it.queue.drop(1)) }
+        val remaining = current.drop(1)
+        persistQueue(remaining)
+        _state.update { it.copy(queue = remaining) }
         return next
     }
 
-    fun cancelActive() {
+    fun skipActive() {
         engine.cancel()
-        _state.update { it.copy(active = ActiveProgress(phase = "cancelled", message = "Cancelled")) }
+        _state.update { it.copy(active = ActiveProgress(phase = "cancelled", message = "Skipped")) }
+    }
+
+    fun cancelAll() {
+        _state.update { it.copy(stopRequested = true) }
+        engine.cancel()
+        _state.update { it.copy(active = ActiveProgress(phase = "cancelled", message = "Batch paused")) }
+    }
+
+    fun retryFailed() {
+        val toRetry = _state.value.failed.map { it.job }
+        if (toRetry.isEmpty()) return
+        persistFailed(emptyList())
+        _state.update { s ->
+            val next = s.queue + toRetry
+            persistQueue(next)
+            s.copy(queue = next, failed = emptyList(), stopRequested = false, lastError = null)
+        }
+    }
+
+    fun clearFailed() {
+        persistFailed(emptyList())
+        _state.update { it.copy(failed = emptyList()) }
+    }
+
+    suspend fun lookupPreview(rawTarget: String): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cookies = sessionStore.loadCookiesNetscape()
+            val raw = engine.lookup(rawTarget.trim(), cookies, _state.value.prefs.mode, false, null)
+            val o = JSONObject(raw)
+            val prof = o.optJSONObject("profile")
+            if (prof != null) {
+                val handle = prof.optString("username", rawTarget)
+                val priv = if (prof.optBoolean("is_private")) "Private" else "Public"
+                val posts = prof.optLong("media_count", 0L)
+                val followers = prof.optLong("follower_count", 0L)
+                "@$handle · $priv · $posts posts · $followers followers"
+            } else {
+                "Media link ready to archive"
+            }
+        }
     }
 
     suspend fun deleteArchive(item: VaultProfileItem) = withContext(Dispatchers.IO) {
@@ -282,6 +343,8 @@ object VaultRepository {
             .put("layout", job.layout)
             .put("mode", job.mode)
             .put("max_count", job.maxCount)
+            .put("since", job.since)
+            .put("until", job.until)
             .put("only_videos", job.mediaFilter == "videos")
             .put("only_photos", job.mediaFilter == "photos")
             .put("dedupe_reels", job.dedupeReels)
@@ -346,10 +409,16 @@ object VaultRepository {
             refreshVault()
         }.onFailure { err ->
             val msg = err.message ?: "Archive stopped"
+            val hitLimit = msg.contains("429") || msg.contains("rate", true) ||
+                msg.contains("challenge", true) || msg.contains("checkpoint", true)
+            val updatedFailed = _state.value.failed + FailedJob(job, msg)
+            persistFailed(updatedFailed)
             _state.update {
                 it.copy(
                     active = ActiveProgress(phase = "error", target = job.target, message = msg),
-                    lastError = msg
+                    failed = updatedFailed,
+                    stopRequested = it.stopRequested || hitLimit,
+                    lastError = if (hitLimit) "Rate limit or challenge — queue paused: $msg" else msg
                 )
             }
             refreshVault()
@@ -394,6 +463,80 @@ object VaultRepository {
             cookieCount = o.optInt("cookie_count")
         )
     }
+
+    private fun persistQueue(items: List<QueuedJob>) {
+        val arr = JSONArray()
+        items.forEach { arr.put(encodeJob(it)) }
+        sessionStore.saveQueueJson(arr.toString())
+    }
+
+    private fun persistFailed(items: List<FailedJob>) {
+        val arr = JSONArray()
+        items.forEach { f ->
+            arr.put(JSONObject().put("reason", f.reason).put("job", encodeJob(f.job)))
+        }
+        sessionStore.saveFailedJson(arr.toString())
+    }
+
+    private fun encodeJob(j: QueuedJob): JSONObject = JSONObject()
+        .put("id", j.id)
+        .put("target", j.target)
+        .put("format", j.format)
+        .put("layout", j.layout)
+        .put("mode", j.mode)
+        .put("sections", JSONArray().apply { j.sections.forEach(::put) })
+        .put("mediaFilter", j.mediaFilter)
+        .put("maxCount", j.maxCount)
+        .put("since", j.since)
+        .put("until", j.until)
+        .put("dedupeReels", j.dedupeReels)
+        .put("allowPrivate", j.allowPrivate)
+        .put("proxyUrl", j.proxyUrl)
+        .put("fastUpdate", j.fastUpdate)
+
+    private fun decodeJob(o: JSONObject): QueuedJob {
+        val secArr = o.optJSONArray("sections") ?: JSONArray()
+        val secs = buildList {
+            for (i in 0 until secArr.length()) secArr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+        }.ifEmpty { listOf("profile", "posts", "reels") }
+        return QueuedJob(
+            id = o.optString("id", UUID.randomUUID().toString()),
+            target = o.optString("target"),
+            format = o.optString("format", "folder"),
+            layout = o.optString("layout", "clean"),
+            mode = o.optString("mode", "balanced"),
+            sections = secs,
+            mediaFilter = o.optString("mediaFilter", "all"),
+            maxCount = o.optInt("maxCount", 0),
+            since = o.optString("since"),
+            until = o.optString("until"),
+            dedupeReels = o.optBoolean("dedupeReels", true),
+            allowPrivate = o.optBoolean("allowPrivate", false),
+            proxyUrl = o.optString("proxyUrl"),
+            fastUpdate = o.optBoolean("fastUpdate", false)
+        )
+    }
+
+    private fun decodeQueue(raw: String): List<QueuedJob> = runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val j = decodeJob(arr.getJSONObject(i))
+                if (j.target.isNotBlank()) add(j)
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun decodeFailed(raw: String): List<FailedJob> = runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val jobObj = o.optJSONObject("job") ?: continue
+                add(FailedJob(decodeJob(jobObj), o.optString("reason")))
+            }
+        }
+    }.getOrDefault(emptyList())
 
     private fun parseVaultProfiles(raw: String): List<VaultProfileItem> {
         val arr = JSONArray(raw)

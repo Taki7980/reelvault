@@ -127,6 +127,18 @@ class SessionStore(context: Context) {
         savePrefs(current.copy(recentTargets = updated.take(12)))
     }
 
+    fun saveQueueJson(json: String) {
+        appPrefs.edit().putString(KEY_QUEUE, json).apply()
+    }
+
+    fun loadQueueJson(): String = appPrefs.getString(KEY_QUEUE, "[]") ?: "[]"
+
+    fun saveFailedJson(json: String) {
+        appPrefs.edit().putString(KEY_FAILED, json).apply()
+    }
+
+    fun loadFailedJson(): String = appPrefs.getString(KEY_FAILED, "[]") ?: "[]"
+
     companion object {
         private const val KEY_COOKIES = "ig_cookies_netscape"
         private const val KEY_FORMAT = "format"
@@ -145,5 +157,7 @@ class SessionStore(context: Context) {
         private const val KEY_HIDE_GALLERY = "hide_from_gallery"
         private const val KEY_PROXY = "proxy_url"
         private const val KEY_RECENTS = "recent_targets"
+        private const val KEY_QUEUE = "persisted_queue"
+        private const val KEY_FAILED = "persisted_failed"
     }
 }

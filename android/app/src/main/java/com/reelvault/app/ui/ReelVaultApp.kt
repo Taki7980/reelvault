@@ -99,6 +99,7 @@ import coil.compose.AsyncImage
 import coil.decode.VideoFrameDecoder
 import com.reelvault.app.data.ActiveProgress
 import com.reelvault.app.data.AppPrefs
+import com.reelvault.app.data.FailedJob
 import com.reelvault.app.data.QueuedJob
 import com.reelvault.app.data.SearchHit
 import com.reelvault.app.data.VaultMediaItem
@@ -167,7 +168,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
         }
     }
 
-    fun startArchive(rawInput: String, fastUpdate: Boolean = false) {
+    fun startArchive(rawInput: String, fastUpdate: Boolean = false, since: String = "", until: String = "") {
         val targets = rawInput
             .split(',', '\n', ';', ' ')
             .map { it.trim() }
@@ -195,6 +196,8 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                     sections = sections,
                     mediaFilter = p.mediaFilter,
                     maxCount = p.maxCount,
+                    since = since.trim(),
+                    until = until.trim(),
                     dedupeReels = p.dedupeReels,
                     allowPrivate = p.allowPrivate,
                     proxyUrl = p.proxyUrl,
@@ -337,7 +340,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                     MiniActiveBar(
                         active = state.active,
                         onClick = { showActiveSheet = true },
-                        onCancel = { VaultRepository.cancelActive() }
+                        onCancel = { VaultRepository.cancelAll() }
                     )
                 }
                 Row(
@@ -383,8 +386,14 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 tab == 1 -> QueueView(
                     active = state.active,
                     queue = state.queue,
+                    failed = state.failed,
                     onRemove = { VaultRepository.removeFromQueue(it) },
-                    onOpenActive = { showActiveSheet = true }
+                    onOpenActive = { showActiveSheet = true },
+                    onRetryFailed = {
+                        VaultRepository.retryFailed()
+                        SyncService.start(context)
+                    },
+                    onClearFailed = { VaultRepository.clearFailed() }
                 )
                 selectedProfile != null -> MediaGridView(
                     items = mediaItems,
@@ -432,7 +441,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 prefs = state.prefs,
                 isAuthed = state.session.authenticated,
                 onUpdatePrefs = { VaultRepository.updatePrefs(it) },
-                onStart = { startArchive(captureInput) },
+                onStart = { since, until -> startArchive(captureInput, since = since, until = until) },
                 onClose = { showCapture = false }
             )
         }
@@ -446,8 +455,12 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
             ActiveJobSheet(
                 active = state.active,
                 queueCount = state.queue.size,
-                onCancel = {
-                    VaultRepository.cancelActive()
+                onSkip = {
+                    VaultRepository.skipActive()
+                    showActiveSheet = false
+                },
+                onCancelAll = {
+                    VaultRepository.cancelAll()
                     showActiveSheet = false
                 }
             )
@@ -866,10 +879,13 @@ private fun SearchResultsView(hits: List<SearchHit>, imageLoader: ImageLoader) {
 private fun QueueView(
     active: ActiveProgress,
     queue: List<QueuedJob>,
+    failed: List<FailedJob>,
     onRemove: (String) -> Unit,
-    onOpenActive: () -> Unit
+    onOpenActive: () -> Unit,
+    onRetryFailed: () -> Unit,
+    onClearFailed: () -> Unit
 ) {
-    if (!active.isActive && queue.isEmpty()) {
+    if (!active.isActive && queue.isEmpty() && failed.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("Queue is clear", color = VaultTokens.InkTertiary, fontSize = 14.sp)
         }
@@ -924,6 +940,34 @@ private fun QueueView(
                 }
             }
         }
+        if (failed.isNotEmpty()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("FAILED (${failed.size})", color = VaultTokens.Error, fontSize = 11.sp, letterSpacing = 0.8.sp)
+                    Row {
+                        TextButton(onClick = onRetryFailed) { Text("Retry All", color = VaultTokens.Accent, fontSize = 12.sp) }
+                        TextButton(onClick = onClearFailed) { Text("Clear", color = VaultTokens.InkSecondary, fontSize = 12.sp) }
+                    }
+                }
+            }
+            items(failed, key = { "failed-${it.job.id}" }) { f ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(VaultTokens.Error.copy(alpha = 0.08f))
+                        .border(0.5.dp, VaultTokens.Error.copy(alpha = 0.3f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Text(f.job.target, color = VaultTokens.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(f.reason, color = VaultTokens.Error, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 
@@ -934,11 +978,16 @@ private fun CaptureSheetContent(
     prefs: AppPrefs,
     isAuthed: Boolean,
     onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
-    onStart: () -> Unit,
+    onStart: (since: String, until: String) -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showOptions by remember { mutableStateOf(false) }
+    var sinceText by remember { mutableStateOf("") }
+    var untilText by remember { mutableStateOf("") }
+    var previewText by remember { mutableStateOf<String?>(null) }
+    var previewLoading by remember { mutableStateOf(false) }
     val clipboardText = remember {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
@@ -983,6 +1032,36 @@ private fun CaptureSheetContent(
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = { onInputChange(clipboardText) }) {
                 Text("Paste copied Instagram link", color = VaultTokens.Accent, fontSize = 12.sp)
+            }
+        }
+        if (parsedCount == 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    previewText ?: if (previewLoading) "Checking profile…" else "",
+                    color = VaultTokens.InkSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                TextButton(
+                    enabled = !previewLoading,
+                    onClick = {
+                        previewLoading = true
+                        previewText = null
+                        scope.launch {
+                            val res = VaultRepository.lookupPreview(input)
+                            previewText = res.getOrElse { it.message ?: "Lookup failed" }
+                            previewLoading = false
+                        }
+                    }
+                ) {
+                    Text("Preview", color = VaultTokens.Accent, fontSize = 12.sp)
+                }
             }
         }
         if (prefs.recentTargets.isNotEmpty()) {
@@ -1049,6 +1128,26 @@ private fun CaptureSheetContent(
             ChipRow("Max Items", listOf("0", "25", "50", "100"), prefs.maxCount.toString()) { v ->
                 onUpdatePrefs { it.copy(maxCount = v.toIntOrNull() ?: 0) }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                OutlinedTextField(
+                    value = sinceText,
+                    onValueChange = { sinceText = it },
+                    placeholder = { Text("Since YYYY-MM-DD", color = VaultTokens.InkTertiary, fontSize = 11.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = textFieldColors(),
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = untilText,
+                    onValueChange = { untilText = it },
+                    placeholder = { Text("Until YYYY-MM-DD", color = VaultTokens.InkTertiary, fontSize = 11.sp) },
+                    singleLine = true,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = textFieldColors(),
+                    modifier = Modifier.weight(1f)
+                )
+            }
             ChipRow("Format", listOf("folder", "zip"), prefs.format) { v ->
                 onUpdatePrefs { it.copy(format = v) }
             }
@@ -1067,7 +1166,7 @@ private fun CaptureSheetContent(
         }
         Spacer(Modifier.height(18.dp))
         Button(
-            onClick = onStart,
+            onClick = { onStart(sinceText, untilText) },
             enabled = parsedCount > 0,
             colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
             shape = RoundedCornerShape(14.dp),
@@ -1083,7 +1182,12 @@ private fun CaptureSheetContent(
 }
 
 @Composable
-private fun ActiveJobSheet(active: ActiveProgress, queueCount: Int, onCancel: () -> Unit) {
+private fun ActiveJobSheet(
+    active: ActiveProgress,
+    queueCount: Int,
+    onSkip: () -> Unit,
+    onCancelAll: () -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1111,13 +1215,25 @@ private fun ActiveJobSheet(active: ActiveProgress, queueCount: Int, onCancel: ()
             Text("$queueCount more queued", color = VaultTokens.InkTertiary, fontSize = 12.sp)
         }
         Spacer(Modifier.height(18.dp))
-        OutlinedButton(
-            onClick = onCancel,
-            border = BorderStroke(1.dp, VaultTokens.Error.copy(alpha = 0.5f)),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().height(48.dp)
-        ) {
-            Text("Cancel Job", color = VaultTokens.Error)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (queueCount > 0) {
+                OutlinedButton(
+                    onClick = onSkip,
+                    border = BorderStroke(1.dp, VaultTokens.Hairline),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f).height(48.dp)
+                ) {
+                    Text("Skip Current", color = VaultTokens.InkPrimary)
+                }
+            }
+            OutlinedButton(
+                onClick = onCancelAll,
+                border = BorderStroke(1.dp, VaultTokens.Error.copy(alpha = 0.5f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f).height(48.dp)
+            ) {
+                Text(if (queueCount > 0) "Pause Batch" else "Cancel Job", color = VaultTokens.Error)
+            }
         }
     }
 }
