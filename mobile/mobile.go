@@ -262,15 +262,22 @@ func (e *Engine) Sync(configJSON, cookiesNetscape string, listener ProgressListe
 	}
 	var sincePtr, untilPtr *time.Time
 	if s := strings.TrimSpace(cfg.Since); s != "" {
-		if ts, pErr := time.Parse("2006-01-02", s); pErr == nil {
-			sincePtr = &ts
+		ts, pErr := time.Parse("2006-01-02", s)
+		if pErr != nil {
+			return "", fmt.Errorf("invalid since date %q (expected YYYY-MM-DD)", s)
 		}
+		sincePtr = &ts
 	}
 	if u := strings.TrimSpace(cfg.Until); u != "" {
-		if ts, pErr := time.Parse("2006-01-02", u); pErr == nil {
-			end := ts.Add(24*time.Hour - time.Second)
-			untilPtr = &end
+		ts, pErr := time.Parse("2006-01-02", u)
+		if pErr != nil {
+			return "", fmt.Errorf("invalid until date %q (expected YYYY-MM-DD)", u)
 		}
+		end := ts.Add(24*time.Hour - time.Second)
+		untilPtr = &end
+	}
+	if sincePtr != nil && untilPtr != nil && sincePtr.After(*untilPtr) {
+		return "", fmt.Errorf("since date %s cannot be after until date %s", cfg.Since, cfg.Until)
 	}
 	workers, delay, retries := config.ModePreset(cfg.Mode)
 	formatMode := strings.ToLower(strings.TrimSpace(cfg.Format))

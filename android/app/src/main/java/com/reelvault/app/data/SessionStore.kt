@@ -40,11 +40,11 @@ data class SessionInfo(
  * Raw cookie values are never logged or written to plaintext files.
  */
 class SessionStore(context: Context) {
-    private val securePrefs: SharedPreferences by lazy {
+    private val securePrefs: SharedPreferences? by lazy {
         createEncryptedPrefs(context.applicationContext)
     }
 
-    private fun createEncryptedPrefs(appCtx: Context): SharedPreferences {
+    private fun createEncryptedPrefs(appCtx: Context): SharedPreferences? {
         fun open(): SharedPreferences {
             val masterKey = MasterKey.Builder(appCtx)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -61,25 +61,36 @@ class SessionStore(context: Context) {
             open()
         } catch (_: Exception) {
             // Recover from invalidated Android Keystore entries without falling back to plaintext storage.
-            appCtx.deleteSharedPreferences(SECURE_PREFS_NAME)
-            open()
+            runCatching { appCtx.deleteSharedPreferences(SECURE_PREFS_NAME) }
+            runCatching { open() }.getOrNull()
         }
     }
 
     private val appPrefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("reelvault_prefs", Context.MODE_PRIVATE)
 
-    fun saveCookiesNetscape(netscape: String) {
-        securePrefs.edit().putString(KEY_COOKIES, netscape).apply()
+    fun saveCookiesNetscape(netscape: String): Boolean {
+        val prefs = securePrefs ?: return false
+        return runCatching {
+            prefs.edit().putString(KEY_COOKIES, netscape).commit()
+        }.getOrDefault(false)
     }
 
     fun loadCookiesNetscape(): String {
-        return securePrefs.getString(KEY_COOKIES, "") ?: ""
+        val prefs = securePrefs ?: return ""
+        return runCatching {
+            prefs.getString(KEY_COOKIES, "") ?: ""
+        }.getOrDefault("")
     }
 
     fun clearCookies() {
-        securePrefs.edit().remove(KEY_COOKIES).apply()
+        val prefs = securePrefs ?: return
+        runCatching {
+            prefs.edit().remove(KEY_COOKIES).commit()
+        }
     }
+
+    fun isSecureStoreAvailable(): Boolean = securePrefs != null
 
     fun loadPrefs(): AppPrefs {
         val recentsJson = appPrefs.getString(KEY_RECENTS, "[]") ?: "[]"
@@ -92,12 +103,21 @@ class SessionStore(context: Context) {
             }
         }.getOrDefault(emptyList())
 
+        val format = (appPrefs.getString(KEY_FORMAT, "folder") ?: "folder")
+            .takeIf { it == "folder" || it == "zip" } ?: "folder"
+        val layout = (appPrefs.getString(KEY_LAYOUT, "clean") ?: "clean")
+            .takeIf { it == "clean" || it == "organized" || it == "flat" } ?: "clean"
+        val mode = (appPrefs.getString(KEY_MODE, "balanced") ?: "balanced")
+            .takeIf { it == "safe" || it == "balanced" || it == "fast" } ?: "balanced"
+        val mediaFilter = (appPrefs.getString(KEY_MEDIA_FILTER, "all") ?: "all")
+            .takeIf { it == "all" || it == "photos" || it == "videos" } ?: "all"
+
         return AppPrefs(
-            format = appPrefs.getString(KEY_FORMAT, "folder") ?: "folder",
-            layout = appPrefs.getString(KEY_LAYOUT, "clean") ?: "clean",
-            mode = appPrefs.getString(KEY_MODE, "balanced") ?: "balanced",
-            mediaFilter = appPrefs.getString(KEY_MEDIA_FILTER, "all") ?: "all",
-            maxCount = appPrefs.getInt(KEY_MAX_COUNT, 0),
+            format = format,
+            layout = layout,
+            mode = mode,
+            mediaFilter = mediaFilter,
+            maxCount = appPrefs.getInt(KEY_MAX_COUNT, 0).coerceAtLeast(0),
             includePosts = appPrefs.getBoolean(KEY_POSTS, true),
             includeReels = appPrefs.getBoolean(KEY_REELS, true),
             includeStories = appPrefs.getBoolean(KEY_STORIES, false),
@@ -150,13 +170,13 @@ class SessionStore(context: Context) {
     }
 
     fun saveQueueJson(json: String) {
-        appPrefs.edit().putString(KEY_QUEUE, json).apply()
+        appPrefs.edit().putString(KEY_QUEUE, json).commit()
     }
 
     fun loadQueueJson(): String = appPrefs.getString(KEY_QUEUE, "[]") ?: "[]"
 
     fun saveFailedJson(json: String) {
-        appPrefs.edit().putString(KEY_FAILED, json).apply()
+        appPrefs.edit().putString(KEY_FAILED, json).commit()
     }
 
     fun loadFailedJson(): String = appPrefs.getString(KEY_FAILED, "[]") ?: "[]"

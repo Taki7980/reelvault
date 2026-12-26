@@ -117,6 +117,8 @@ import com.reelvault.app.service.SyncService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.net.URI
+import java.time.LocalDate
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -224,7 +226,9 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 )
             )
         }
-        SyncService.start(context)
+        if (!SyncService.start(context)) {
+            VaultRepository.reportError("Could not start background sync service (Android restriction)")
+        }
         showCapture = false
         captureInput = ""
     }
@@ -428,7 +432,9 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                     onOpenActive = { showActiveSheet = true },
                     onRetryFailed = {
                         VaultRepository.retryFailed()
-                        SyncService.start(context)
+                        if (!SyncService.start(context)) {
+                            VaultRepository.reportError("Could not start background sync service (Android restriction)")
+                        }
                     },
                     onClearFailed = { VaultRepository.clearFailed() }
                 )
@@ -1112,10 +1118,20 @@ private fun CaptureSheetContent(
     var previewText by remember { mutableStateOf<String?>(null) }
     var previewLoading by remember { mutableStateOf(false) }
     val clipboardText = remember {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            } else {
+                ""
+            }
+        }.getOrDefault("")
     }
     val hasClipboardIG = clipboardText.contains("instagram.com", true)
+    val dateError = remember(sinceText, untilText) {
+        validateDateRange(sinceText, untilText)
+    }
 
     Column(
         modifier = Modifier
@@ -1257,6 +1273,7 @@ private fun CaptureSheetContent(
                     onValueChange = { sinceText = it },
                     placeholder = { Text("Since YYYY-MM-DD", color = VaultTokens.InkTertiary, fontSize = 11.sp) },
                     singleLine = true,
+                    isError = sinceText.isNotBlank() && parseStrictDate(sinceText) == null,
                     shape = RoundedCornerShape(10.dp),
                     colors = textFieldColors(),
                     modifier = Modifier.weight(1f)
@@ -1266,10 +1283,14 @@ private fun CaptureSheetContent(
                     onValueChange = { untilText = it },
                     placeholder = { Text("Until YYYY-MM-DD", color = VaultTokens.InkTertiary, fontSize = 11.sp) },
                     singleLine = true,
+                    isError = untilText.isNotBlank() && parseStrictDate(untilText) == null,
                     shape = RoundedCornerShape(10.dp),
                     colors = textFieldColors(),
                     modifier = Modifier.weight(1f)
                 )
+            }
+            if (dateError != null) {
+                Text(dateError, color = VaultTokens.Error, fontSize = 11.sp, modifier = Modifier.padding(top = 2.dp))
             }
             ChipRow("Format", listOf("folder", "zip"), prefs.format) { v ->
                 onUpdatePrefs { it.copy(format = v) }
@@ -1289,8 +1310,8 @@ private fun CaptureSheetContent(
         }
         Spacer(Modifier.height(18.dp))
         Button(
-            onClick = { onStart(sinceText, untilText) },
-            enabled = parsedCount > 0,
+            onClick = { onStart(sinceText.trim(), untilText.trim()) },
+            enabled = parsedCount > 0 && dateError == null,
             colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth().height(52.dp)
@@ -1460,15 +1481,20 @@ private fun SessionAndSettingsSheet(
         Spacer(Modifier.height(10.dp))
         Text("PROXY URL (OPTIONAL)", color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
         Spacer(Modifier.height(4.dp))
+        val proxyError = remember(prefs.proxyUrl) { validateProxyUrl(prefs.proxyUrl) }
         OutlinedTextField(
             value = prefs.proxyUrl,
             onValueChange = { v -> onUpdatePrefs { it.copy(proxyUrl = v.trim()) } },
             placeholder = { Text("http:// or socks5://...", color = VaultTokens.InkTertiary) },
             singleLine = true,
+            isError = proxyError != null,
             shape = RoundedCornerShape(12.dp),
             colors = textFieldColors(),
             modifier = Modifier.fillMaxWidth()
         )
+        if (proxyError != null) {
+            Text(proxyError, color = VaultTokens.Error, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+        }
     }
 }
 
@@ -1661,6 +1687,8 @@ private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, on
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
                                     context.startActivity(intent)
+                                }.onFailure { err ->
+                                    VaultRepository.reportError("No video player available: ${err.message}")
                                 }
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
@@ -1685,6 +1713,8 @@ private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, on
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 context.startActivity(Intent.createChooser(intent, "Share media"))
+                            }.onFailure { err ->
+                                VaultRepository.reportError("Could not share media: ${err.message}")
                             }
                         },
                         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f))
@@ -1724,4 +1754,37 @@ private fun formatBytes(bytes: Long): String {
 private fun formatSpeed(bps: Double): String {
     if (bps <= 0) return "—"
     return "${formatBytes(bps.toLong())}/s"
+}
+
+private val DATE_REGEX = Regex("""^\d{4}-\d{2}-\d{2}$""")
+
+private fun parseStrictDate(raw: String): LocalDate? {
+    val clean = raw.trim()
+    if (!DATE_REGEX.matches(clean)) return null
+    return runCatching { LocalDate.parse(clean) }.getOrNull()
+}
+
+private fun validateDateRange(sinceRaw: String, untilRaw: String): String? {
+    val sinceBlank = sinceRaw.trim().isEmpty()
+    val untilBlank = untilRaw.trim().isEmpty()
+    val since = if (sinceBlank) null else parseStrictDate(sinceRaw)
+    val until = if (untilBlank) null else parseStrictDate(untilRaw)
+    if (!sinceBlank && since == null) return "Invalid Since date (use YYYY-MM-DD)"
+    if (!untilBlank && until == null) return "Invalid Until date (use YYYY-MM-DD)"
+    if (since != null && until != null && since.isAfter(until)) {
+        return "Since date cannot be after Until date"
+    }
+    return null
+}
+
+private fun validateProxyUrl(raw: String): String? {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return null
+    val uri = runCatching { URI(clean) }.getOrNull() ?: return "Malformed proxy URL"
+    val scheme = uri.scheme?.lowercase(Locale.US).orEmpty()
+    if (scheme !in setOf("http", "https", "socks5", "socks5h")) {
+        return "Proxy must use http, https, socks5, or socks5h"
+    }
+    if (uri.host.isNullOrBlank()) return "Proxy URL missing host"
+    return null
 }

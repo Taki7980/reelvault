@@ -2,7 +2,9 @@ package com.reelvault.app.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -59,20 +61,27 @@ fun InstagramLoginDialog(
     var statusText by remember { mutableStateOf("Sign in directly on Instagram. Password never leaves the WebView.") }
     var loading by remember { mutableStateOf(true) }
     var captured by remember { mutableStateOf(false) }
+    var disposed by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     fun tryCaptureCookies() {
-        if (captured) return
-        val cm = CookieManager.getInstance()
-        cm.flush()
-        val combined = listOf(
-            cm.getCookie("https://www.instagram.com").orEmpty(),
-            cm.getCookie("https://instagram.com").orEmpty()
-        ).filter { it.isNotBlank() }.joinToString("; ")
+        if (captured || disposed) return
+        val combined = runCatching {
+            val cm = CookieManager.getInstance()
+            cm.flush()
+            listOf(
+                cm.getCookie("https://www.instagram.com").orEmpty(),
+                cm.getCookie("https://instagram.com").orEmpty()
+            ).filter { it.isNotBlank() }.joinToString("; ")
+        }.getOrElse { err ->
+            statusText = "WebView cookie error: ${err.message ?: "unavailable"}"
+            return
+        }
         val netscape = cookieHeaderToNetscape(combined) ?: return
         captured = true
         statusText = "Verifying session..."
         onCookiesCaptured(netscape) { ok, msg ->
+            if (disposed) return@onCookiesCaptured
             if (ok) {
                 onDismiss()
             } else {
@@ -84,7 +93,7 @@ fun InstagramLoginDialog(
 
     // Instagram is a React SPA: login transitions via history.pushState and may not trigger onPageFinished.
     LaunchedEffect(Unit) {
-        while (!captured) {
+        while (!captured && !disposed) {
             delay(1200L)
             tryCaptureCookies()
         }
@@ -92,6 +101,7 @@ fun InstagramLoginDialog(
 
     DisposableEffect(Unit) {
         onDispose {
+            disposed = true
             // Wipe WebView cookies/cache once sign-in flow closes so tokens live only in Keystore.
             runCatching {
                 CookieManager.getInstance().removeAllCookies(null)
@@ -221,6 +231,17 @@ fun InstagramLoginDialog(
                                     }
                                 }
 
+                                override fun onReceivedSslError(
+                                    view: WebView?,
+                                    handler: SslErrorHandler?,
+                                    error: SslError?
+                                ) {
+                                    // Never bypass TLS errors on login traffic.
+                                    handler?.cancel()
+                                    loading = false
+                                    statusText = "Blocked insecure TLS connection. Check device date/time or network."
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     loading = false
                                     tryCaptureCookies()
@@ -269,7 +290,9 @@ private fun cookieHeaderToNetscape(cookieHeader: String): String? {
         .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
         .toMap()
 
-    if (!pairs.containsKey("sessionid") || !pairs.containsKey("ds_user_id")) return null
+    val sessionId = pairs["sessionid"].orEmpty()
+    val userId = pairs["ds_user_id"].orEmpty()
+    if (sessionId.isBlank() || userId.isBlank() || !userId.all(Char::isDigit)) return null
 
     val expiry = (System.currentTimeMillis() / 1000L) + (90L * 24L * 3600L)
     val sb = StringBuilder("# Netscape HTTP Cookie File\n")

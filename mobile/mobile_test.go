@@ -78,6 +78,35 @@ func TestListVaultAndCacheSearch(t *testing.T) {
 	}
 }
 
+func TestDeleteArchiveAndProxyValidation(t *testing.T) {
+	badPaths := []string{"", "   ", ".", "relative/path", string(filepath.Separator)}
+	for _, p := range badPaths {
+		if err := DeleteArchive(p); err == nil {
+			t.Errorf("expected DeleteArchive(%q) to fail", p)
+		}
+	}
+	if _, _, err := newClient("", "balanced", "ftp://example.com:21"); err == nil {
+		t.Error("expected unsupported proxy scheme error")
+	}
+	if _, _, err := newClient("", "balanced", "http://"); err == nil {
+		t.Error("expected empty proxy host error")
+	}
+}
+
+func TestSyncDateValidation(t *testing.T) {
+	eng := NewEngine(t.TempDir())
+	cases := []string{
+		`{"target":"alice","since":"2026-99-99"}`,
+		`{"target":"alice","until":"not-a-date"}`,
+		`{"target":"alice","since":"2026-12-10","until":"2026-12-01"}`,
+	}
+	for _, cfg := range cases {
+		if _, err := eng.Sync(cfg, "", nil); err == nil {
+			t.Errorf("expected Sync(%s) to reject invalid dates", cfg)
+		}
+	}
+}
+
 func contains(haystack, needle string) bool {
 	return len(needle) > 0 && len(haystack) >= len(needle) && (func() bool {
 		for i := 0; i <= len(haystack)-len(needle); i++ {

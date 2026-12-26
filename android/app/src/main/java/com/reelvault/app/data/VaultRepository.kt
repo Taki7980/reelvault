@@ -8,6 +8,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -117,7 +118,8 @@ object VaultRepository {
     private var initialized = false
     private lateinit var appContext: Context
     private lateinit var sessionStore: SessionStore
-    private lateinit var engine: Engine
+    private val queueLock = Any()
+    private var engine: Engine? = null
 
     val outputDir: File
         get() {
@@ -136,16 +138,22 @@ object VaultRepository {
             sessionStore = SessionStore(appContext)
             // Persistent filesDir prevents Android cache cleanup from wiping the FTS5 index.
             val dataDir = File(appContext.filesDir, "reelvault_data").apply { mkdirs() }
-            engine = Mobile.newEngine(dataDir.absolutePath)
+            engine = runCatching { Mobile.newEngine(dataDir.absolutePath) }
+                .onFailure { err ->
+                    _state.update { it.copy(lastError = "Engine init failed: ${err.message}") }
+                }
+                .getOrNull()
             val prefs = sessionStore.loadPrefs()
             val savedQueue = decodeQueue(sessionStore.loadQueueJson())
             val savedFailed = decodeFailed(sessionStore.loadFailedJson())
             _state.update { it.copy(prefs = prefs, queue = savedQueue, failed = savedFailed) }
             initialized = true
-            scope.launch {
-                runCatching { Mobile.setNoMedia(outputDir.absolutePath, prefs.hideFromGallery) }
-                refreshSession()
-                refreshVault()
+            if (engine != null) {
+                scope.launch {
+                    runCatching { Mobile.setNoMedia(outputDir.absolutePath, prefs.hideFromGallery) }
+                    refreshSession()
+                    refreshVault()
+                }
             }
         }
     }
@@ -169,9 +177,14 @@ object VaultRepository {
                 return@launch
             }
             if (info.authenticated) {
-                sessionStore.saveCookiesNetscape(netscape)
-                _state.update { it.copy(session = info, lastNotice = "Instagram session verified") }
-                withContext(Dispatchers.Main) { onVerified(true, "Verified") }
+                val saved = sessionStore.saveCookiesNetscape(netscape)
+                if (saved) {
+                    _state.update { it.copy(session = info, lastNotice = "Instagram session verified") }
+                    withContext(Dispatchers.Main) { onVerified(true, "Verified") }
+                } else {
+                    _state.update { it.copy(lastError = "Could not persist encrypted session on device") }
+                    withContext(Dispatchers.Main) { onVerified(false, "Encrypted storage unavailable") }
+                }
             } else {
                 withContext(Dispatchers.Main) { onVerified(false, "Session cookies incomplete") }
             }
@@ -192,11 +205,15 @@ object VaultRepository {
 
     suspend fun refreshVault() = withContext(Dispatchers.IO) {
         _state.update { it.copy(isLoadingVault = true) }
-        val items = runCatching {
+        val result = runCatching {
             val raw = Mobile.listVault(outputDir.absolutePath)
             parseVaultProfiles(raw)
-        }.getOrDefault(emptyList())
-        _state.update { it.copy(profiles = items, isLoadingVault = false) }
+        }.onFailure { if (it is CancellationException) throw it }
+        result.onSuccess { items ->
+            _state.update { it.copy(profiles = items, isLoadingVault = false) }
+        }.onFailure { err ->
+            _state.update { it.copy(isLoadingVault = false, lastError = "Could not read vault: ${err.message}") }
+        }
     }
 
     suspend fun loadMedia(archiveDir: String): List<VaultMediaItem> = withContext(Dispatchers.IO) {
@@ -218,13 +235,17 @@ object VaultRepository {
                     )
                 }
             }.sortedByDescending { it.modifiedUnix }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            _state.update { it.copy(lastError = "Could not load archive media: ${err.message}") }
         }.getOrDefault(emptyList())
     }
 
     suspend fun searchVault(query: String): List<SearchHit> = withContext(Dispatchers.IO) {
+        val eng = engine ?: return@withContext emptyList()
         if (query.isBlank()) return@withContext emptyList()
         runCatching {
-            val raw = engine.searchVault(query, 40)
+            val raw = eng.searchVault(query, 40)
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -239,73 +260,91 @@ object VaultRepository {
                     )
                 }
             }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            _state.update { it.copy(lastError = "Search failed: ${err.message}") }
         }.getOrDefault(emptyList())
     }
 
     fun enqueue(job: QueuedJob) {
-        sessionStore.pushRecentTarget(job.target)
-        _state.update {
-            val next = it.queue + job
-            persistQueue(next)
-            it.copy(
-                prefs = sessionStore.loadPrefs(),
-                queue = next,
-                stopRequested = false,
-                lastError = null
-            )
+        synchronized(queueLock) {
+            sessionStore.pushRecentTarget(job.target)
+            _state.update {
+                val next = it.queue + job
+                persistQueue(next)
+                it.copy(
+                    prefs = sessionStore.loadPrefs(),
+                    queue = next,
+                    stopRequested = false,
+                    lastError = null
+                )
+            }
         }
     }
 
     fun removeFromQueue(jobId: String) {
-        _state.update { s ->
-            val next = s.queue.filterNot { it.id == jobId }
-            persistQueue(next)
-            s.copy(queue = next)
+        synchronized(queueLock) {
+            _state.update { s ->
+                val next = s.queue.filterNot { it.id == jobId }
+                persistQueue(next)
+                s.copy(queue = next)
+            }
         }
     }
 
     fun popNextJob(): QueuedJob? {
-        if (_state.value.stopRequested) return null
-        val current = _state.value.queue
-        if (current.isEmpty()) return null
-        val next = current.first()
-        val remaining = current.drop(1)
-        persistQueue(remaining)
-        _state.update { it.copy(queue = remaining) }
-        return next
+        synchronized(queueLock) {
+            if (_state.value.stopRequested) return null
+            val current = _state.value.queue
+            if (current.isEmpty()) return null
+            val next = current.first()
+            val remaining = current.drop(1)
+            persistQueue(remaining)
+            _state.update { it.copy(queue = remaining) }
+            return next
+        }
     }
 
     fun skipActive() {
-        engine.cancel()
+        engine?.cancel()
         _state.update { it.copy(active = ActiveProgress(phase = "cancelled", message = "Skipped")) }
     }
 
     fun cancelAll() {
         _state.update { it.copy(stopRequested = true) }
-        engine.cancel()
+        engine?.cancel()
         _state.update { it.copy(active = ActiveProgress(phase = "cancelled", message = "Batch paused")) }
     }
 
     fun retryFailed() {
-        val toRetry = _state.value.failed.map { it.job }
-        if (toRetry.isEmpty()) return
-        persistFailed(emptyList())
-        _state.update { s ->
-            val next = s.queue + toRetry
-            persistQueue(next)
-            s.copy(queue = next, failed = emptyList(), stopRequested = false, lastError = null)
+        synchronized(queueLock) {
+            val toRetry = _state.value.failed.map { it.job }
+            if (toRetry.isEmpty()) return
+            persistFailed(emptyList())
+            _state.update { s ->
+                val next = s.queue + toRetry
+                persistQueue(next)
+                s.copy(queue = next, failed = emptyList(), stopRequested = false, lastError = null)
+            }
         }
     }
 
     fun clearFailed() {
-        persistFailed(emptyList())
-        _state.update { it.copy(failed = emptyList()) }
+        synchronized(queueLock) {
+            persistFailed(emptyList())
+            _state.update { it.copy(failed = emptyList()) }
+        }
+    }
+
+    fun reportError(message: String) {
+        _state.update { it.copy(lastError = message) }
     }
 
     suspend fun lookupPreview(rawTarget: String): Result<String> = withContext(Dispatchers.IO) {
+        val eng = engine ?: return@withContext Result.failure(IllegalStateException("Engine not initialized"))
         runCatching {
             val cookies = sessionStore.loadCookiesNetscape()
-            val raw = engine.lookup(rawTarget.trim(), cookies, _state.value.prefs.mode, false, null)
+            val raw = eng.lookup(rawTarget.trim(), cookies, _state.value.prefs.mode, false, null)
             val o = JSONObject(raw)
             val prof = o.optJSONObject("profile")
             if (prof != null) {
@@ -317,7 +356,7 @@ object VaultRepository {
             } else {
                 "Media link ready to archive"
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     private fun isInsideOutputDir(path: String): Boolean = runCatching {
@@ -402,7 +441,13 @@ object VaultRepository {
             }
         }
 
-        val result = runCatching { engine.sync(cfg.toString(), cookies, listener) }
+        val eng = engine
+        if (eng == null) {
+            _state.update { it.copy(lastError = "Engine not initialized — restart the app") }
+            return@withContext
+        }
+        val result = runCatching { eng.sync(cfg.toString(), cookies, listener) }
+            .onFailure { if (it is CancellationException) throw it }
         result.onSuccess { raw ->
             val obj = runCatching { JSONObject(raw) }.getOrNull()
             val downloaded = obj?.optLong("downloaded") ?: 0L
@@ -448,22 +493,28 @@ object VaultRepository {
             val msg = err.message ?: "Archive stopped"
             val hitLimit = msg.contains("429") || msg.contains("rate", true) ||
                 msg.contains("challenge", true) || msg.contains("checkpoint", true)
-            val updatedFailed = _state.value.failed + FailedJob(job, msg)
-            persistFailed(updatedFailed)
-            _state.update {
-                it.copy(
-                    active = ActiveProgress(phase = "error", target = job.target, message = msg),
-                    failed = updatedFailed,
-                    stopRequested = it.stopRequested || hitLimit,
-                    lastError = if (hitLimit) "Rate limit or challenge — queue paused: $msg" else msg
-                )
+            synchronized(queueLock) {
+                val updatedFailed = _state.value.failed + FailedJob(job, msg)
+                persistFailed(updatedFailed)
+                _state.update {
+                    it.copy(
+                        active = ActiveProgress(phase = "error", target = job.target, message = msg),
+                        failed = updatedFailed,
+                        stopRequested = it.stopRequested || hitLimit,
+                        lastError = if (hitLimit) "Rate limit or challenge — queue paused: $msg" else msg
+                    )
+                }
             }
             refreshVault()
         }
     }
 
     suspend fun exportZipToDownloads(file: File): Boolean = withContext(Dispatchers.IO) {
-        if (!file.exists()) return@withContext false
+        if (!file.exists()) {
+            _state.update { it.copy(lastError = "ZIP file no longer exists on disk") }
+            return@withContext false
+        }
+        var insertedUri: Uri? = null
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -472,10 +523,16 @@ object VaultRepository {
                     put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ReelVault")
                 }
                 val uri = appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                    ?: return@withContext false
-                appContext.contentResolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { input -> input.copyTo(out) }
-                } ?: return@withContext false
+                    ?: error("Could not create MediaStore entry")
+                insertedUri = uri
+                val out = appContext.contentResolver.openOutputStream(uri)
+                    ?: error("Could not open Downloads output stream")
+                val copied = out.use { stream ->
+                    file.inputStream().use { input -> input.copyTo(stream, bufferSize = 64 * 1024) }
+                }
+                if (copied != file.length()) {
+                    error("Incomplete export ($copied/${file.length()} bytes)")
+                }
             } else {
                 val destDir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
@@ -485,8 +542,14 @@ object VaultRepository {
             }
             _state.update { it.copy(lastNotice = "Exported ${file.name} to Downloads/ReelVault") }
             true
-        }.getOrElse {
-            _state.update { s -> s.copy(lastError = "Export failed: ${it.message}") }
+        }.getOrElse { err ->
+            if (err is CancellationException) {
+                insertedUri?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
+                throw err
+            }
+            // Remove orphan 0-byte or partial MediaStore entry on failure.
+            insertedUri?.let { runCatching { appContext.contentResolver.delete(it, null, null) } }
+            _state.update { s -> s.copy(lastError = "Export failed: ${err.message}") }
             false
         }
     }

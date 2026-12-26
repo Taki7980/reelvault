@@ -51,10 +51,16 @@ class SyncService : Service() {
         }
 
         val notification = buildNotification("Starting archive…", 0, true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        val started = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        }
+        if (started.isFailure) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (workerJob?.isActive != true) {
@@ -89,8 +95,9 @@ class SyncService : Service() {
                     }
                 } finally {
                     progressObserver.cancel()
+                    workerJob = null
                     releaseLocks()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                     stopSelf()
                 }
             }
@@ -137,8 +144,10 @@ class SyncService : Service() {
     }
 
     private fun notify(notification: Notification) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, notification)
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID, notification)
+        }
     }
 
     private fun buildNotification(text: String, progress: Int, indeterminate: Boolean): Notification {
@@ -179,13 +188,16 @@ class SyncService : Service() {
         private const val NOTIF_ID = 4101
         private const val ACTION_CANCEL = "com.reelvault.app.CANCEL"
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean {
             val intent = Intent(context, SyncService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            }.getOrDefault(false)
         }
     }
 }
