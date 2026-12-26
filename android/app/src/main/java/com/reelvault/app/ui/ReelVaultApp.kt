@@ -3,6 +3,8 @@ package com.reelvault.app.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
@@ -1382,8 +1384,18 @@ private fun CloudFolderSection(
             onUpdatePrefs { it.copy(cloudTreeUri = uri.toString()) }
         }
     }
+    val folderName = remember(prefs.cloudTreeUri) {
+        if (prefs.cloudTreeUri.isBlank()) ""
+        else runCatching {
+            DocumentFile.fromTreeUri(context, Uri.parse(prefs.cloudTreeUri))?.name.orEmpty()
+        }.getOrDefault("")
+    }
     Column(modifier = Modifier.fillMaxWidth()) {
         Text("GOOGLE DRIVE / CLOUD FOLDER", color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
+        if (folderName.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text("Selected: $folderName", color = VaultTokens.Ok, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Spacer(Modifier.height(6.dp))
         Row(
             modifier = Modifier.fillMaxWidth(),

@@ -67,7 +67,7 @@ data class ActiveProgress(
     val message: String = ""
 ) {
     val isActive: Boolean
-        get() = phase == "lookup" || phase == "scanning" || phase == "download" || phase == "zip" || phase == "organize"
+        get() = phase == "lookup" || phase == "scanning" || phase == "download" || phase == "zip" || phase == "organize" || phase == "upload"
 }
 
 data class QueuedJob(
@@ -408,11 +408,22 @@ object VaultRepository {
             if (currentPrefs.autoUploadCloud && currentPrefs.cloudTreeUri.isNotBlank()) {
                 val uploadPath = zipPath.ifBlank { obj?.optString("archive_dir").orEmpty() }
                 if (uploadPath.isNotBlank()) {
-                    val uploaded = exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath))
+                    _state.update {
+                        it.copy(
+                            active = ActiveProgress(
+                                target = job.target,
+                                phase = "upload",
+                                message = "Uploading to selected folder…"
+                            )
+                        )
+                    }
+                    val uploaded = exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath), job.target)
                     // Only remove local files after verified copy to the selected cloud folder.
                     if (uploaded && currentPrefs.autoDeleteAfterCloud) {
                         val deleted = runCatching { Mobile.deleteArchive(uploadPath) }.isSuccess
                         finalNotice = if (deleted) "$notice · uploaded & cleared local copy" else "$notice · uploaded (local delete failed)"
+                    } else if (!uploaded) {
+                        finalNotice = "$notice · cloud upload failed (local copy kept)"
                     }
                 }
             }
@@ -474,50 +485,113 @@ object VaultRepository {
      * Copies a ZIP file or archive directory into a user-selected Storage Access Framework
      * folder (including Google Drive, OneDrive, SD card, or any document provider).
      */
-    suspend fun exportToCloudTree(treeUriStr: String, source: File): Boolean = withContext(Dispatchers.IO) {
+    suspend fun exportToCloudTree(
+        treeUriStr: String,
+        source: File,
+        label: String = source.name
+    ): Boolean = withContext(Dispatchers.IO) {
         if (!source.exists() || treeUriStr.isBlank()) return@withContext false
         runCatching {
             val root = DocumentFile.fromTreeUri(appContext, Uri.parse(treeUriStr))
-                ?: return@withContext false
+                ?: error("Selected folder is no longer accessible")
+            val files = if (source.isFile) listOf(source) else collectUploadFiles(source)
+            val total = files.size.toLong()
+            var done = 0L
+            fun reportUpload() {
+                val pct = if (total > 0) (done * 100.0) / total else 0.0
+                _state.update {
+                    it.copy(
+                        active = ActiveProgress(
+                            target = label,
+                            phase = "upload",
+                            section = "drive",
+                            doneItems = done,
+                            totalItems = total,
+                            donePercent = pct,
+                            message = "Uploading $done / $total files…"
+                        )
+                    )
+                }
+            }
+            reportUpload()
             if (source.isFile) {
                 copyFileToDocDir(source, root)
+                done = 1L
+                reportUpload()
             } else {
                 val destSub = root.findFile(source.name)?.takeIf { it.isDirectory }
                     ?: root.createDirectory(source.name)
-                    ?: return@withContext false
-                copyDirToDocDir(source, destSub)
+                    ?: error("Could not create folder ${source.name}")
+                copyDirToDocDir(source, destSub) {
+                    done++
+                    reportUpload()
+                }
             }
-            _state.update { it.copy(lastNotice = "Uploaded ${source.name} to selected folder") }
+            _state.update {
+                it.copy(
+                    active = ActiveProgress(phase = "done", target = label, message = "Uploaded ${source.name}"),
+                    lastNotice = "Uploaded ${source.name} to selected folder"
+                )
+            }
             true
         }.getOrElse { err ->
-            _state.update { s -> s.copy(lastError = "Cloud upload failed: ${err.message}") }
+            _state.update { s ->
+                s.copy(
+                    active = ActiveProgress(phase = "error", target = label, message = err.message ?: "Upload failed"),
+                    lastError = "Cloud upload failed: ${err.message}"
+                )
+            }
             false
         }
     }
 
-    private fun copyDirToDocDir(srcDir: File, destDir: DocumentFile) {
+    private fun collectUploadFiles(dir: File): List<File> {
+        val out = ArrayList<File>()
+        val children = dir.listFiles() ?: return out
+        for (child in children) {
+            if (child.name == ".meta") continue
+            if (child.isDirectory) out.addAll(collectUploadFiles(child))
+            else if (child.isFile) out.add(child)
+        }
+        return out
+    }
+
+    private fun copyDirToDocDir(srcDir: File, destDir: DocumentFile, onFileDone: () -> Unit) {
         val children = srcDir.listFiles() ?: return
         for (child in children) {
             if (child.name == ".meta") continue
             if (child.isDirectory) {
                 val sub = destDir.findFile(child.name)?.takeIf { it.isDirectory }
                     ?: destDir.createDirectory(child.name)
-                    ?: continue
-                copyDirToDocDir(child, sub)
+                    ?: error("Could not create folder ${child.name}")
+                copyDirToDocDir(child, sub, onFileDone)
             } else if (child.isFile) {
                 copyFileToDocDir(child, destDir)
+                onFileDone()
             }
         }
     }
 
     private fun copyFileToDocDir(srcFile: File, destDir: DocumentFile) {
-        if (destDir.findFile(srcFile.name) != null) return
+        val existing = destDir.findFile(srcFile.name)
+        if (existing != null) {
+            // Skip only when remote size matches local size; otherwise replace partial copy.
+            if (existing.isFile && existing.length() == srcFile.length()) return
+            if (!existing.delete()) error("Could not replace partial file ${srcFile.name}")
+        }
         val ext = srcFile.extension.lowercase()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
             ?: if (ext == "zip") "application/zip" else "application/octet-stream"
-        val doc = destDir.createFile(mime, srcFile.name) ?: return
-        appContext.contentResolver.openOutputStream(doc.uri)?.use { out ->
-            srcFile.inputStream().use { input -> input.copyTo(out) }
+        val doc = destDir.createFile(mime, srcFile.name)
+            ?: error("Could not create ${srcFile.name}")
+        val out = appContext.contentResolver.openOutputStream(doc.uri)
+            ?: error("Could not open stream for ${srcFile.name}")
+        val copied = out.use { stream ->
+            srcFile.inputStream().use { input -> input.copyTo(stream) }
+        }
+        if (copied != srcFile.length()) {
+            runCatching { doc.delete() }
+            error("Incomplete copy for ${srcFile.name} ($copied/${srcFile.length()} bytes)")
         }
     }
 
