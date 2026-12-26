@@ -180,7 +180,10 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
         }
     }
 
-    LaunchedEffect(selectedProfile) {
+    val selectedStats = selectedProfile?.let { sel ->
+        state.profiles.firstOrNull { it.path == sel.path }
+    }
+    LaunchedEffect(selectedProfile?.path, selectedStats?.mediaCount, selectedStats?.sizeBytes) {
         val prof = selectedProfile
         mediaItems = if (prof != null && !prof.isZip) {
             VaultRepository.loadMedia(prof.path)
@@ -198,6 +201,11 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
         if (targets.isEmpty()) return
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val p = state.prefs
+        val proxyErr = validateProxyUrl(p.proxyUrl)
+        if (proxyErr != null) {
+            VaultRepository.reportError(proxyErr)
+            return
+        }
         val sections = buildList {
             add("profile")
             if (p.includePosts) add("posts")
@@ -579,6 +587,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 TextButton(onClick = {
                     val target = prof
                     pendingDelete = null
+                    if (selectedProfile?.path == target.path) selectedProfile = null
                     scope.launch { VaultRepository.deleteArchive(target) }
                 }) {
                     Text("Delete", color = VaultTokens.Error)

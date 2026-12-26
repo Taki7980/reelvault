@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Taki7980/reelvault/internal/store"
+	"github.com/Taki7980/reelvault/internal/target"
 )
 
 func TestCheckSession(t *testing.T) {
@@ -132,6 +133,32 @@ func TestNewEngineSetsAndroidEnvFallback(t *testing.T) {
 	}
 	if _, err := store.IndexDir(t.TempDir()); err != nil {
 		t.Fatalf("store.IndexDir failed after NewEngine: %v", err)
+	}
+}
+
+func TestBeginContextSequenceSafetyAndURLParse(t *testing.T) {
+	eng := NewEngine(t.TempDir())
+	ctx1, cleanup1 := eng.beginContext()
+	ctx2, cleanup2 := eng.beginContext()
+	if ctx1.Err() == nil {
+		t.Fatal("expected first context to be canceled when second begins")
+	}
+	cleanup1()
+	if ctx2.Err() != nil {
+		t.Fatal("expected second context to remain active after stale cleanup1")
+	}
+	eng.Cancel()
+	if ctx2.Err() == nil {
+		t.Fatal("expected Cancel to cancel active ctx2 even after stale cleanup1")
+	}
+	cleanup2()
+
+	parsed, err := target.ParseTarget("https://www.instagram.com/888_afreen_khan?bqrl=ODlwajJ3MjZ1bDRh")
+	if err != nil {
+		t.Fatalf("ParseTarget failed on shared profile URL with query param: %v", err)
+	}
+	if parsed.Kind != target.KindProfile || parsed.Username != "888_afreen_khan" {
+		t.Fatalf("unexpected parsed target: %+v", parsed)
 	}
 }
 

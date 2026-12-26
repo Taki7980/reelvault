@@ -459,6 +459,7 @@ object VaultRepository {
             }
             val currentPrefs = _state.value.prefs
             var finalNotice = notice
+            var cloudFailed = false
             if (currentPrefs.autoUploadCloud && currentPrefs.cloudTreeUri.isNotBlank()) {
                 val uploadPath = zipPath.ifBlank { obj?.optString("archive_dir").orEmpty() }
                 if (uploadPath.isNotBlank()) {
@@ -478,15 +479,21 @@ object VaultRepository {
                             runCatching { Mobile.deleteArchive(uploadPath) }.isSuccess
                         finalNotice = if (deleted) "$notice · uploaded & cleared local copy" else "$notice · uploaded (local delete failed)"
                     } else if (!uploaded) {
-                        finalNotice = "$notice · cloud upload failed (local copy kept)"
+                        cloudFailed = true
                     }
                 }
             }
-            _state.update {
-                it.copy(
-                    active = ActiveProgress(phase = "done", target = job.target, message = finalNotice),
-                    lastNotice = finalNotice
-                )
+            if (!cloudFailed) {
+                _state.update {
+                    it.copy(
+                        active = ActiveProgress(phase = "done", target = job.target, message = finalNotice),
+                        lastNotice = finalNotice
+                    )
+                }
+            } else {
+                _state.update {
+                    it.copy(lastNotice = "$notice · local copy kept (cloud upload failed)")
+                }
             }
             refreshVault()
         }.onFailure { err ->

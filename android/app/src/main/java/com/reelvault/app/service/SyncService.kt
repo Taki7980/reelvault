@@ -86,6 +86,8 @@ class SyncService : Service() {
                     var completedCount = 0
                     while (true) {
                         val next = VaultRepository.popNextJob() ?: break
+                        // Refresh WakeLock per job so long multi-profile batches do not expire at 30m.
+                        runCatching { wakeLock?.acquire(30 * 60 * 1000L) }
                         // Inter-account cooldown protects phone IP from burst 429s during batch syncs.
                         if (completedCount > 0) {
                             delay(6_000L)

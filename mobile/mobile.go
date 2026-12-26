@@ -34,6 +34,7 @@ type ProgressListener interface {
 type Engine struct {
 	mu       sync.Mutex
 	cancelFn context.CancelFunc
+	runSeq   uint64
 	dataDir  string
 }
 
@@ -78,12 +79,14 @@ func (e *Engine) beginContext() (context.Context, func()) {
 	if e.cancelFn != nil {
 		e.cancelFn()
 	}
+	e.runSeq++
+	seq := e.runSeq
 	ctx, cancel := context.WithCancel(context.Background())
 	e.cancelFn = cancel
 	e.mu.Unlock()
 	return ctx, func() {
 		e.mu.Lock()
-		if e.cancelFn != nil {
+		if e.runSeq == seq {
 			e.cancelFn = nil
 		}
 		e.mu.Unlock()
@@ -257,7 +260,8 @@ func (e *Engine) Lookup(rawTarget, cookiesNetscape, mode string, fullPreview boo
 	if err != nil {
 		return "", err
 	}
-	ctx, cleanup := e.beginContext()
+	// Use an independent timeout context so previewing never cancels an active Sync job.
+	ctx, cleanup := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cleanup()
 	summary, err := client.LookupProfile(ctx, t, fullPreview, &sinkAdapter{listener: listener})
 	if err != nil {
