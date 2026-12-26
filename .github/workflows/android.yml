@@ -50,6 +50,7 @@ jobs:
 
       - name: Build Go Android AAR (arm64)
         run: |
+          go get -tool golang.org/x/mobile/cmd/gobind
           mkdir -p android/app/libs
           CGO_LDFLAGS="-O2 -s -w" gomobile bind -target=android/arm64 -androidapi=26 -o android/app/libs/reelvault.aar ./mobile
 

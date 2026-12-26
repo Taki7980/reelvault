@@ -306,6 +306,8 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 		isPinned = true
 	}
 
+	isTrial := asBool(m["is_trial"]) || len(asMap(m["trial_params"])) > 0
+
 	item := MediaItem{
 		Section:     section,
 		PostID:      postID,
@@ -316,6 +318,7 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 		Caption:     caption,
 		TakenAt:     takenAt,
 		IsPinned:    isPinned,
+		IsTrial:     isTrial,
 		ProductType: strings.ToLower(asString(m["product_type"])),
 		LikeCount:   firstNonZero(asInt64(m["like_count"]), asInt64(nestedVal(m, "edge_liked_by", "count")), asInt64(nestedVal(m, "edge_media_preview_like", "count"))),
 		CommentCnt:  firstNonZero(asInt64(m["comment_count"]), asInt64(nestedVal(m, "edge_media_to_comment", "count"))),

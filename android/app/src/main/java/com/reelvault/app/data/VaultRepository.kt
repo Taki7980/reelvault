@@ -74,6 +74,9 @@ data class QueuedJob(
     val layout: String,
     val mode: String,
     val sections: List<String>,
+    val mediaFilter: String = "all",
+    val maxCount: Int = 0,
+    val dedupeReels: Boolean = true,
     val allowPrivate: Boolean,
     val fastUpdate: Boolean = false
 )
@@ -266,6 +269,10 @@ object VaultRepository {
             .put("format", job.format)
             .put("layout", job.layout)
             .put("mode", job.mode)
+            .put("max_count", job.maxCount)
+            .put("only_videos", job.mediaFilter == "videos")
+            .put("only_photos", job.mediaFilter == "photos")
+            .put("dedupe_reels", job.dedupeReels)
             .put("allow_private", job.allowPrivate)
             .put("fast_update", job.fastUpdate)
             .put("no_gallery", false)

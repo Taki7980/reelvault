@@ -10,8 +10,15 @@ data class AppPrefs(
     val format: String = "folder",      // "folder" or "zip"
     val layout: String = "clean",       // "clean", "organized", "flat"
     val mode: String = "balanced",      // "safe", "balanced", "fast"
+    val mediaFilter: String = "all",    // "all", "photos", "videos"
+    val maxCount: Int = 0,              // 0 = unlimited
+    val includePosts: Boolean = true,
+    val includeReels: Boolean = true,
     val includeStories: Boolean = false,
     val includeHighlights: Boolean = false,
+    val includeTagged: Boolean = false,
+    val includeIgtv: Boolean = false,
+    val dedupeReels: Boolean = true,
     val allowPrivate: Boolean = false,
     val hideFromGallery: Boolean = true,
     val recentTargets: List<String> = emptyList()
@@ -72,8 +79,15 @@ class SessionStore(context: Context) {
             format = appPrefs.getString(KEY_FORMAT, "folder") ?: "folder",
             layout = appPrefs.getString(KEY_LAYOUT, "clean") ?: "clean",
             mode = appPrefs.getString(KEY_MODE, "balanced") ?: "balanced",
+            mediaFilter = appPrefs.getString(KEY_MEDIA_FILTER, "all") ?: "all",
+            maxCount = appPrefs.getInt(KEY_MAX_COUNT, 0),
+            includePosts = appPrefs.getBoolean(KEY_POSTS, true),
+            includeReels = appPrefs.getBoolean(KEY_REELS, true),
             includeStories = appPrefs.getBoolean(KEY_STORIES, false),
             includeHighlights = appPrefs.getBoolean(KEY_HIGHLIGHTS, false),
+            includeTagged = appPrefs.getBoolean(KEY_TAGGED, false),
+            includeIgtv = appPrefs.getBoolean(KEY_IGTV, false),
+            dedupeReels = appPrefs.getBoolean(KEY_DEDUPE_REELS, true),
             allowPrivate = appPrefs.getBoolean(KEY_ALLOW_PRIVATE, false),
             hideFromGallery = appPrefs.getBoolean(KEY_HIDE_GALLERY, true),
             recentTargets = recents
@@ -87,8 +101,15 @@ class SessionStore(context: Context) {
             .putString(KEY_FORMAT, prefs.format)
             .putString(KEY_LAYOUT, prefs.layout)
             .putString(KEY_MODE, prefs.mode)
+            .putString(KEY_MEDIA_FILTER, prefs.mediaFilter)
+            .putInt(KEY_MAX_COUNT, prefs.maxCount)
+            .putBoolean(KEY_POSTS, prefs.includePosts)
+            .putBoolean(KEY_REELS, prefs.includeReels)
             .putBoolean(KEY_STORIES, prefs.includeStories)
             .putBoolean(KEY_HIGHLIGHTS, prefs.includeHighlights)
+            .putBoolean(KEY_TAGGED, prefs.includeTagged)
+            .putBoolean(KEY_IGTV, prefs.includeIgtv)
+            .putBoolean(KEY_DEDUPE_REELS, prefs.dedupeReels)
             .putBoolean(KEY_ALLOW_PRIVATE, prefs.allowPrivate)
             .putBoolean(KEY_HIDE_GALLERY, prefs.hideFromGallery)
             .putString(KEY_RECENTS, arr.toString())
@@ -108,8 +129,15 @@ class SessionStore(context: Context) {
         private const val KEY_FORMAT = "format"
         private const val KEY_LAYOUT = "layout"
         private const val KEY_MODE = "mode"
+        private const val KEY_MEDIA_FILTER = "media_filter"
+        private const val KEY_MAX_COUNT = "max_count"
+        private const val KEY_POSTS = "include_posts"
+        private const val KEY_REELS = "include_reels"
         private const val KEY_STORIES = "include_stories"
         private const val KEY_HIGHLIGHTS = "include_highlights"
+        private const val KEY_TAGGED = "include_tagged"
+        private const val KEY_IGTV = "include_igtv"
+        private const val KEY_DEDUPE_REELS = "dedupe_reels"
         private const val KEY_ALLOW_PRIVATE = "allow_private"
         private const val KEY_HIDE_GALLERY = "hide_from_gallery"
         private const val KEY_RECENTS = "recent_targets"

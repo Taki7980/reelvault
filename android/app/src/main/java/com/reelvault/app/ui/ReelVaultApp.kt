@@ -171,11 +171,13 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
         val p = state.prefs
         val sections = buildList {
             add("profile")
-            add("posts")
-            add("reels")
+            if (p.includePosts) add("posts")
+            if (p.includeReels) add("reels")
             if (p.includeStories && state.session.authenticated) add("stories")
             if (p.includeHighlights && state.session.authenticated) add("highlights")
-        }
+            if (p.includeTagged && state.session.authenticated) add("tagged")
+            if (p.includeIgtv && state.session.authenticated) add("igtv")
+        }.let { if (it.size == 1) listOf("profile", "posts", "reels") else it }
         VaultRepository.enqueue(
             QueuedJob(
                 target = clean,
@@ -183,6 +185,9 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 layout = p.layout,
                 mode = p.mode,
                 sections = sections,
+                mediaFilter = p.mediaFilter,
+                maxCount = p.maxCount,
+                dedupeReels = p.dedupeReels,
                 allowPrivate = p.allowPrivate,
                 fastUpdate = fastUpdate
             )
@@ -939,10 +944,18 @@ private fun CaptureSheetContent(
         }
         Spacer(Modifier.height(12.dp))
         val summary = buildString {
-            append("Posts + Reels")
-            if (prefs.includeStories && isAuthed) append(" + Stories")
-            if (prefs.includeHighlights && isAuthed) append(" + Highlights")
-            append(" · ${prefs.layout} · ${prefs.mode} · ${prefs.format.uppercase(Locale.US)}")
+            val parts = buildList {
+                if (prefs.includePosts) add("Posts")
+                if (prefs.includeReels) add("Reels")
+                if (prefs.includeStories && isAuthed) add("Stories")
+                if (prefs.includeHighlights && isAuthed) add("Highlights")
+                if (prefs.includeTagged && isAuthed) add("Tagged")
+                if (prefs.includeIgtv && isAuthed) add("IGTV")
+            }
+            append(if (parts.isEmpty()) "Posts + Reels" else parts.joinToString(" + "))
+            if (prefs.mediaFilter != "all") append(" · ${prefs.mediaFilter}")
+            if (prefs.maxCount > 0) append(" · max ${prefs.maxCount}")
+            append(" · ${prefs.format.uppercase(Locale.US)}")
         }
         Row(
             modifier = Modifier
@@ -954,11 +967,30 @@ private fun CaptureSheetContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(summary, style = VaultTokens.MonoTabular, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(if (showOptions) "Hide" else "Edit", color = VaultTokens.Accent, fontSize = 12.sp)
+            Text(summary, style = VaultTokens.MonoTabular, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            Text(if (showOptions) "Hide" else "Customize", color = VaultTokens.Accent, fontSize = 12.sp)
         }
         if (showOptions) {
             Spacer(Modifier.height(10.dp))
+            Text("WHAT TO DOWNLOAD", color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                SectionToggleChip("Posts", prefs.includePosts) { v -> onUpdatePrefs { it.copy(includePosts = v) } }
+                SectionToggleChip("Reels & Trial", prefs.includeReels) { v -> onUpdatePrefs { it.copy(includeReels = v) } }
+                SectionToggleChip("Stories", prefs.includeStories, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeStories = v) } }
+                SectionToggleChip("Highlights", prefs.includeHighlights, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeHighlights = v) } }
+                SectionToggleChip("Tagged", prefs.includeTagged, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeTagged = v) } }
+                SectionToggleChip("IGTV", prefs.includeIgtv, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeIgtv = v) } }
+            }
+            ChipRow("Media Type", listOf("all", "photos", "videos"), prefs.mediaFilter) { v ->
+                onUpdatePrefs { it.copy(mediaFilter = v) }
+            }
+            ChipRow("Max Items", listOf("0", "25", "50", "100"), prefs.maxCount.toString()) { v ->
+                onUpdatePrefs { it.copy(maxCount = v.toIntOrNull() ?: 0) }
+            }
             ChipRow("Format", listOf("folder", "zip"), prefs.format) { v ->
                 onUpdatePrefs { it.copy(format = v) }
             }
@@ -968,6 +1000,12 @@ private fun CaptureSheetContent(
             ChipRow("Speed", listOf("safe", "balanced", "fast"), prefs.mode) { v ->
                 onUpdatePrefs { it.copy(mode = v) }
             }
+            Text(
+                "Trial reels are included automatically when visible to your signed-in account or pasted as a direct reel link.",
+                color = VaultTokens.InkTertiary,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 4.dp)
+            )
         }
         Spacer(Modifier.height(18.dp))
         Button(
@@ -1086,11 +1124,29 @@ private fun SessionAndSettingsSheet(
         ChipRow("Speed Preset", listOf("safe", "balanced", "fast"), prefs.mode) { v ->
             onUpdatePrefs { it.copy(mode = v) }
         }
-        ToggleRow("Include Stories", prefs.includeStories) { v ->
+        ToggleRow("Include Posts", prefs.includePosts) { v ->
+            onUpdatePrefs { it.copy(includePosts = v) }
+        }
+        ToggleRow("Include Reels & Trial Reels", prefs.includeReels) { v ->
+            onUpdatePrefs { it.copy(includeReels = v) }
+        }
+        ToggleRow("Include Stories (Signed in)", prefs.includeStories) { v ->
             onUpdatePrefs { it.copy(includeStories = v) }
         }
-        ToggleRow("Include Highlights", prefs.includeHighlights) { v ->
+        ToggleRow("Include Highlights (Signed in)", prefs.includeHighlights) { v ->
             onUpdatePrefs { it.copy(includeHighlights = v) }
+        }
+        ToggleRow("Include Tagged (Signed in)", prefs.includeTagged) { v ->
+            onUpdatePrefs { it.copy(includeTagged = v) }
+        }
+        ToggleRow("Include IGTV (Signed in)", prefs.includeIgtv) { v ->
+            onUpdatePrefs { it.copy(includeIgtv = v) }
+        }
+        ToggleRow("Dedupe Duplicate Reels", prefs.dedupeReels) { v ->
+            onUpdatePrefs { it.copy(dedupeReels = v) }
+        }
+        ChipRow("Media Type", listOf("all", "photos", "videos"), prefs.mediaFilter) { v ->
+            onUpdatePrefs { it.copy(mediaFilter = v) }
         }
         ToggleRow("Allow Private (Following)", prefs.allowPrivate) { v ->
             onUpdatePrefs { it.copy(allowPrivate = v) }
@@ -1102,6 +1158,25 @@ private fun SessionAndSettingsSheet(
 }
 
 @Composable
+private fun SectionToggleChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean = true,
+    onToggle: (Boolean) -> Unit
+) {
+    FilterChip(
+        selected = selected && enabled,
+        enabled = enabled,
+        onClick = { onToggle(!selected) },
+        label = { Text(label, fontSize = 12.sp) },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = VaultTokens.Accent.copy(alpha = 0.24f),
+            selectedLabelColor = VaultTokens.InkPrimary
+        )
+    )
+}
+
+@Composable
 private fun ChipRow(label: String, options: List<String>, selected: String, onSelect: (String) -> Unit) {
     Column(modifier = Modifier.padding(vertical = 4.dp)) {
         Text(label.uppercase(Locale.US), color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
@@ -1110,7 +1185,10 @@ private fun ChipRow(label: String, options: List<String>, selected: String, onSe
                 FilterChip(
                     selected = opt == selected,
                     onClick = { onSelect(opt) },
-                    label = { Text(opt.replaceFirstChar { it.uppercase() }, fontSize = 12.sp) },
+                    label = {
+                        val text = if (opt == "0") "All" else opt.replaceFirstChar { it.uppercase() }
+                        Text(text, fontSize = 12.sp)
+                    },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = VaultTokens.Accent.copy(alpha = 0.22f),
                         selectedLabelColor = VaultTokens.InkPrimary

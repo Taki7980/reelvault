@@ -201,6 +201,9 @@ type syncConfig struct {
 	Layout       string   `json:"layout"` // "clean", "organized", or "flat"
 	Mode         string   `json:"mode"`   // "safe", "balanced", or "fast"
 	MaxCount     int      `json:"max_count"`
+	OnlyVideos   bool     `json:"only_videos"`
+	OnlyPhotos   bool     `json:"only_photos"`
+	DedupeReels  bool     `json:"dedupe_reels"`
 	AllowPrivate bool     `json:"allow_private"`
 	FastUpdate   bool     `json:"fast_update"`
 	NoGallery    bool     `json:"no_gallery"`
@@ -256,6 +259,9 @@ func (e *Engine) Sync(configJSON, cookiesNetscape string, listener ProgressListe
 		OutputDir:       cfg.OutputDir,
 		Sections:        sections,
 		MaxCount:        cfg.MaxCount,
+		OnlyVideos:      cfg.OnlyVideos,
+		OnlyPhotos:      cfg.OnlyPhotos,
+		DedupeReels:     cfg.DedupeReels,
 		AllowPrivate:    cfg.AllowPrivate,
 		FastUpdate:      cfg.FastUpdate,
 		ZipOnly:         zipOnly,
