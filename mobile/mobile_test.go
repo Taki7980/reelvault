@@ -1,0 +1,90 @@
+package mobile
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestCheckSession(t *testing.T) {
+	emptyJSON, err := CheckSession("")
+	if err != nil {
+		t.Fatalf("empty CheckSession failed: %v", err)
+	}
+	var empty map[string]any
+	if err := json.Unmarshal([]byte(emptyJSON), &empty); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if empty["authenticated"] != false {
+		t.Fatalf("expected unauthenticated, got %v", empty["authenticated"])
+	}
+
+	netscape := "# Netscape HTTP Cookie File\n" +
+		".instagram.com\tTRUE\t/\tTRUE\t1999999999\tsessionid\tsecret-token-value\n" +
+		".instagram.com\tTRUE\t/\tTRUE\t1999999999\tds_user_id\t12345678\n" +
+		".instagram.com\tTRUE\t/\tTRUE\t1999999999\tcsrftoken\tabcdef\n"
+	outJSON, err := CheckSession(netscape)
+	if err != nil {
+		t.Fatalf("valid CheckSession failed: %v", err)
+	}
+	if len(outJSON) == 0 {
+		t.Fatal("expected non-empty json")
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(outJSON), &parsed); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if parsed["authenticated"] != true || parsed["user_id"] != "12345678" {
+		t.Fatalf("unexpected session summary: %s", outJSON)
+	}
+	if contains(outJSON, "secret-token-value") {
+		t.Fatal("session secret leaked into JSON output")
+	}
+}
+
+func TestListVaultAndCacheSearch(t *testing.T) {
+	tmp := t.TempDir()
+	profileDir := filepath.Join(tmp, "alice")
+	if err := os.MkdirAll(filepath.Join(profileDir, "posts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profileDir, "posts", "2026-01-01_123.jpg"), []byte("img"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "bob.zip"), []byte("zipdata"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := ListVault(tmp)
+	if err != nil {
+		t.Fatalf("ListVault failed: %v", err)
+	}
+	var list []VaultProfile
+	if err := json.Unmarshal([]byte(raw), &list); err != nil {
+		t.Fatalf("decode vault json: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("expected 2 entries, got %d: %s", len(list), raw)
+	}
+
+	eng := NewEngine(t.TempDir())
+	sr, err := eng.SearchVault("sunset", 10)
+	if err != nil {
+		t.Fatalf("SearchVault on empty cache failed: %v", err)
+	}
+	if sr != "[]" {
+		t.Fatalf("expected empty search results, got %s", sr)
+	}
+}
+
+func contains(haystack, needle string) bool {
+	return len(needle) > 0 && len(haystack) >= len(needle) && (func() bool {
+		for i := 0; i <= len(haystack)-len(needle); i++ {
+			if haystack[i:i+len(needle)] == needle {
+				return true
+			}
+		}
+		return false
+	})()
+}

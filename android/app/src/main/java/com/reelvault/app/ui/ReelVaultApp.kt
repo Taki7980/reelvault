@@ -1,0 +1,1207 @@
+package com.reelvault.app.ui
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.FileProvider
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Queue
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.decode.VideoFrameDecoder
+import com.reelvault.app.data.ActiveProgress
+import com.reelvault.app.data.AppPrefs
+import com.reelvault.app.data.QueuedJob
+import com.reelvault.app.data.SearchHit
+import com.reelvault.app.data.VaultMediaItem
+import com.reelvault.app.data.VaultProfileItem
+import com.reelvault.app.data.VaultRepository
+import com.reelvault.app.service.SyncService
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+    val state by VaultRepository.state.collectAsState()
+
+    val imageLoader = remember(context) {
+        ImageLoader.Builder(context)
+            .components { add(VideoFrameDecoder.Factory()) }
+            .crossfade(true)
+            .build()
+    }
+
+    var tab by remember { mutableIntStateOf(0) } // 0 = Vault, 1 = Queue
+    var selectedProfile by remember { mutableStateOf<VaultProfileItem?>(null) }
+    var mediaItems by remember { mutableStateOf<List<VaultMediaItem>>(emptyList()) }
+    var viewerMedia by remember { mutableStateOf<VaultMediaItem?>(null) }
+
+    var showCapture by remember { mutableStateOf(false) }
+    var captureInput by remember { mutableStateOf("") }
+    var showActiveSheet by remember { mutableStateOf(false) }
+    var showSessionSheet by remember { mutableStateOf(false) }
+    var showLoginDialog by remember { mutableStateOf(false) }
+
+    var searchExpanded by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchHits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+
+    LaunchedEffect(sharedTarget) {
+        if (!sharedTarget.isNullOrBlank()) {
+            captureInput = sharedTarget
+            showCapture = true
+            onConsumeSharedTarget()
+        }
+    }
+
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isBlank()) {
+            searchHits = emptyList()
+        } else {
+            delay(150)
+            searchHits = VaultRepository.searchVault(searchQuery)
+        }
+    }
+
+    LaunchedEffect(selectedProfile) {
+        val prof = selectedProfile
+        mediaItems = if (prof != null && !prof.isZip) {
+            VaultRepository.loadMedia(prof.path)
+        } else {
+            emptyList()
+        }
+    }
+
+    fun startArchive(target: String, fastUpdate: Boolean = false) {
+        val clean = target.trim()
+        if (clean.isEmpty()) return
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        val p = state.prefs
+        val sections = buildList {
+            add("profile")
+            add("posts")
+            add("reels")
+            if (p.includeStories && state.session.authenticated) add("stories")
+            if (p.includeHighlights && state.session.authenticated) add("highlights")
+        }
+        VaultRepository.enqueue(
+            QueuedJob(
+                target = clean,
+                format = p.format,
+                layout = p.layout,
+                mode = p.mode,
+                sections = sections,
+                allowPrivate = p.allowPrivate,
+                fastUpdate = fastUpdate
+            )
+        )
+        SyncService.start(context)
+        showCapture = false
+        captureInput = ""
+    }
+
+    Scaffold(
+        containerColor = VaultTokens.Void,
+        topBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(VaultTokens.Void)
+                    .statusBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    if (selectedProfile != null && tab == 0) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(onClick = { selectedProfile = null }) {
+                                Icon(Icons.Rounded.ArrowBack, "Back", tint = VaultTokens.InkPrimary)
+                            }
+                            Text(
+                                "@${selectedProfile!!.username}",
+                                color = VaultTokens.InkPrimary,
+                                fontSize = 20.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    } else {
+                        Text(
+                            if (tab == 0) "Vault" else "Queue",
+                            color = VaultTokens.InkPrimary,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = (-0.5).sp
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (tab == 0 && selectedProfile == null) {
+                            IconButton(onClick = {
+                                searchExpanded = !searchExpanded
+                                if (!searchExpanded) searchQuery = ""
+                            }) {
+                                Icon(
+                                    if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                                    "Search",
+                                    tint = VaultTokens.InkSecondary
+                                )
+                            }
+                        }
+                        if (tab == 0 && selectedProfile != null && !selectedProfile!!.isZip) {
+                            IconButton(onClick = { startArchive(selectedProfile!!.username, fastUpdate = true) }) {
+                                Icon(Icons.Rounded.Sync, "Fast Update", tint = VaultTokens.Accent)
+                            }
+                        }
+                        // Session status dot — replaces bloated Settings bottom tab.
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .clickable { showSessionSheet = true }
+                                .padding(8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(CircleShape)
+                                    .background(VaultTokens.Elevated)
+                                    .border(1.dp, VaultTokens.Hairline, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(9.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (state.session.authenticated) VaultTokens.Ok
+                                            else VaultTokens.InkTertiary
+                                        )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = searchExpanded && tab == 0 && selectedProfile == null) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search captions & hashtags…", color = VaultTokens.InkTertiary) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = textFieldColors()
+                    )
+                }
+
+                state.lastError?.let { err ->
+                    BannerStrip(err, VaultTokens.Error) { VaultRepository.clearBanner() }
+                }
+                state.lastNotice?.let { note ->
+                    BannerStrip(note, VaultTokens.Ok) { VaultRepository.clearBanner() }
+                }
+            }
+        },
+        bottomBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(VaultTokens.Void)
+                    .navigationBarsPadding()
+            ) {
+                AnimatedVisibility(
+                    visible = state.active.isActive,
+                    enter = fadeIn(),
+                    exit = fadeOut()
+                ) {
+                    MiniActiveBar(
+                        active = state.active,
+                        onClick = { showActiveSheet = true },
+                        onCancel = { VaultRepository.cancelActive() }
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .background(VaultTokens.Surface)
+                        .border(0.5.dp, VaultTokens.Hairline),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    NavSlot(
+                        icon = Icons.Rounded.GridView,
+                        label = "Vault",
+                        selected = tab == 0,
+                        onClick = { tab = 0 }
+                    )
+                    FloatingActionButton(
+                        onClick = { showCapture = true },
+                        containerColor = VaultTokens.Accent,
+                        contentColor = Color.White,
+                        shape = CircleShape,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Add, "New Archive")
+                    }
+                    NavSlot(
+                        icon = Icons.Rounded.Queue,
+                        label = if (state.queue.isEmpty()) "Queue" else "Queue (${state.queue.size})",
+                        selected = tab == 1,
+                        onClick = { tab = 1 }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            when {
+                tab == 1 -> QueueView(
+                    active = state.active,
+                    queue = state.queue,
+                    onRemove = { VaultRepository.removeFromQueue(it) },
+                    onOpenActive = { showActiveSheet = true }
+                )
+                selectedProfile != null -> MediaGridView(
+                    items = mediaItems,
+                    imageLoader = imageLoader,
+                    onOpen = { viewerMedia = it }
+                )
+                searchExpanded && searchQuery.isNotBlank() -> SearchResultsView(
+                    hits = searchHits,
+                    imageLoader = imageLoader
+                )
+                state.profiles.isEmpty() -> EmptyVaultView(
+                    onCapture = { showCapture = true },
+                    onSignIn = { showLoginDialog = true },
+                    isAuthed = state.session.authenticated
+                )
+                else -> ProfileListView(
+                    profiles = state.profiles,
+                    imageLoader = imageLoader,
+                    onSelect = { prof ->
+                        if (prof.isZip) {
+                            scope.launch { VaultRepository.exportZipToDownloads(File(prof.path)) }
+                        } else {
+                            selectedProfile = prof
+                        }
+                    },
+                    onSync = { prof -> startArchive(prof.username, fastUpdate = true) },
+                    onExportZip = { prof ->
+                        scope.launch { VaultRepository.exportZipToDownloads(File(prof.path)) }
+                    }
+                )
+            }
+        }
+    }
+
+    if (showCapture) {
+        ModalBottomSheet(
+            onDismissRequest = { showCapture = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = VaultTokens.Surface
+        ) {
+            CaptureSheetContent(
+                input = captureInput,
+                onInputChange = { captureInput = it },
+                prefs = state.prefs,
+                isAuthed = state.session.authenticated,
+                onUpdatePrefs = { VaultRepository.updatePrefs(it) },
+                onStart = { startArchive(captureInput) },
+                onClose = { showCapture = false }
+            )
+        }
+    }
+
+    if (showActiveSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showActiveSheet = false },
+            containerColor = VaultTokens.Surface
+        ) {
+            ActiveJobSheet(
+                active = state.active,
+                queueCount = state.queue.size,
+                onCancel = {
+                    VaultRepository.cancelActive()
+                    showActiveSheet = false
+                }
+            )
+        }
+    }
+
+    if (showSessionSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showSessionSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = VaultTokens.Surface
+        ) {
+            SessionAndSettingsSheet(
+                session = state.session,
+                prefs = state.prefs,
+                onUpdatePrefs = { VaultRepository.updatePrefs(it) },
+                onSignIn = {
+                    showSessionSheet = false
+                    showLoginDialog = true
+                },
+                onClearSession = { VaultRepository.clearSession() }
+            )
+        }
+    }
+
+    if (showLoginDialog) {
+        InstagramLoginDialog(
+            onCookiesCaptured = { netscape, cb ->
+                VaultRepository.saveCookiesAndVerify(netscape, cb)
+            },
+            onDismiss = { showLoginDialog = false }
+        )
+    }
+
+    viewerMedia?.let { item ->
+        MediaViewerDialog(
+            item = item,
+            imageLoader = imageLoader,
+            onDismiss = { viewerMedia = null }
+        )
+    }
+}
+
+@Composable
+private fun NavSlot(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val tint = if (selected) VaultTokens.InkPrimary else VaultTokens.InkTertiary
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.height(2.dp))
+        Text(label, color = tint, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun MiniActiveBar(active: ActiveProgress, onClick: () -> Unit, onCancel: () -> Unit) {
+    val isBackoff = active.message.contains("rate", true) || active.message.contains("retry", true)
+    val accent = if (isBackoff) VaultTokens.Warn else VaultTokens.Accent
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(VaultTokens.Elevated)
+            .clickable(onClick = onClick)
+    ) {
+        LinearProgressIndicator(
+            progress = { (active.donePercent / 100.0).toFloat().coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth().height(2.dp),
+            color = accent,
+            trackColor = VaultTokens.Hairline
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    active.target.ifBlank { "Archiving" },
+                    color = VaultTokens.InkPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = buildString {
+                    if (active.section.isNotBlank()) append("${active.section} · ")
+                    if (active.totalItems > 0) append("${active.doneItems}/${active.totalItems}")
+                    else append(active.phase)
+                    if (active.speedBps > 0) append(" · ${formatSpeed(active.speedBps)}")
+                }
+                Text(meta, style = VaultTokens.MonoTabular, maxLines = 1)
+            }
+            IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Close, "Cancel", tint = VaultTokens.InkSecondary, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun BannerStrip(text: String, color: Color, onDismiss: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(color.copy(alpha = 0.14f))
+            .border(0.5.dp, color.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, color = color, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
+        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
+            Icon(Icons.Rounded.Close, "Dismiss", tint = color, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun EmptyVaultView(onCapture: () -> Unit, onSignIn: () -> Unit, isAuthed: Boolean) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(VaultTokens.Elevated)
+                .border(1.dp, VaultTokens.Hairline, RoundedCornerShape(18.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.GridView, null, tint = VaultTokens.InkSecondary, modifier = Modifier.size(28.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("Your archive is empty", color = VaultTokens.InkPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Paste an Instagram handle or share any link straight to ReelVault.",
+            color = VaultTokens.InkSecondary,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = onCapture,
+            colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp)
+        ) {
+            Text("Archive a Profile", fontWeight = FontWeight.SemiBold)
+        }
+        if (!isAuthed) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onSignIn,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, VaultTokens.Hairline),
+                modifier = Modifier.fillMaxWidth().height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Lock, null, tint = VaultTokens.InkSecondary, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Sign in to Instagram", color = VaultTokens.InkPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProfileListView(
+    profiles: List<VaultProfileItem>,
+    imageLoader: ImageLoader,
+    onSelect: (VaultProfileItem) -> Unit,
+    onSync: (VaultProfileItem) -> Unit,
+    onExportZip: (VaultProfileItem) -> Unit
+) {
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(profiles, key = { it.path }) { prof ->
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable { onSelect(prof) },
+                color = VaultTokens.Surface,
+                border = BorderStroke(0.5.dp, VaultTokens.Hairline),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(VaultTokens.Elevated),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when {
+                            prof.isZip -> Icon(Icons.Rounded.FolderZip, null, tint = VaultTokens.Accent)
+                            prof.avatarPath.isNotBlank() -> AsyncImage(
+                                model = File(prof.avatarPath),
+                                imageLoader = imageLoader,
+                                contentDescription = prof.username,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            else -> Text(
+                                prof.username.take(1).uppercase(Locale.US),
+                                color = VaultTokens.InkPrimary,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "@${prof.username}",
+                            color = VaultTokens.InkPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val meta = if (prof.isZip) {
+                            "ZIP · ${formatBytes(prof.sizeBytes)}"
+                        } else {
+                            "${prof.mediaCount} items · ${formatBytes(prof.sizeBytes)}"
+                        }
+                        Text(meta, style = VaultTokens.MonoTabular)
+                    }
+                    if (prof.isZip) {
+                        IconButton(onClick = { onExportZip(prof) }) {
+                            Icon(Icons.Rounded.Download, "Save to Downloads", tint = VaultTokens.Accent)
+                        }
+                    } else {
+                        IconButton(onClick = { onSync(prof) }) {
+                            Icon(Icons.Rounded.Sync, "Sync new", tint = VaultTokens.InkSecondary)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaGridView(
+    items: List<VaultMediaItem>,
+    imageLoader: ImageLoader,
+    onOpen: (VaultMediaItem) -> Unit
+) {
+    var filter by remember { mutableStateOf("All") }
+    val filtered = remember(items, filter) {
+        when (filter) {
+            "Photos" -> items.filter { !it.isVideo }
+            "Reels" -> items.filter { it.isVideo }
+            else -> items
+        }
+    }
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("All", "Photos", "Reels").forEach { label ->
+                FilterChip(
+                    selected = filter == label,
+                    onClick = { filter = label },
+                    label = { Text(label, fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = VaultTokens.Elevated,
+                        selectedLabelColor = VaultTokens.InkPrimary,
+                        labelColor = VaultTokens.InkSecondary
+                    )
+                )
+            }
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            items(filtered, key = { it.path }) { item ->
+                Box(
+                    modifier = Modifier
+                        .aspectRatio(1f)
+                        .background(VaultTokens.Surface)
+                        .clickable { onOpen(item) }
+                ) {
+                    AsyncImage(
+                        model = File(item.path),
+                        imageLoader = imageLoader,
+                        contentDescription = item.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (item.isVideo) {
+                        Icon(
+                            Icons.Rounded.PlayArrow,
+                            contentDescription = "Video",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(4.dp)
+                                .size(18.dp)
+                                .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                                .padding(2.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchResultsView(hits: List<SearchHit>, imageLoader: ImageLoader) {
+    if (hits.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("No matches in archive index", color = VaultTokens.InkTertiary, fontSize = 13.sp)
+        }
+        return
+    }
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(hits) { hit ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(VaultTokens.Surface)
+                    .border(0.5.dp, VaultTokens.Hairline, RoundedCornerShape(12.dp))
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AsyncImage(
+                    model = File(hit.filePath),
+                    imageLoader = imageLoader,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.size(52.dp).clip(RoundedCornerShape(8.dp))
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "@${hit.username} · ${hit.section}",
+                        style = VaultTokens.MonoTabular
+                    )
+                    Text(
+                        hit.caption.ifBlank { hit.filePath.substringAfterLast('/') },
+                        color = VaultTokens.InkPrimary,
+                        fontSize = 13.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueueView(
+    active: ActiveProgress,
+    queue: List<QueuedJob>,
+    onRemove: (String) -> Unit,
+    onOpenActive: () -> Unit
+) {
+    if (!active.isActive && queue.isEmpty()) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text("Queue is clear", color = VaultTokens.InkTertiary, fontSize = 14.sp)
+        }
+        return
+    }
+    LazyColumn(
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (active.isActive) {
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenActive),
+                    color = VaultTokens.Elevated,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(0.5.dp, VaultTokens.Accent.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("ACTIVE · ${active.target}", color = VaultTokens.InkPrimary, fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { (active.donePercent / 100.0).toFloat().coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = VaultTokens.Accent,
+                            trackColor = VaultTokens.Hairline
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "${active.section} · ${active.doneItems}/${active.totalItems} · ${formatSpeed(active.speedBps)}",
+                            style = VaultTokens.MonoTabular
+                        )
+                    }
+                }
+            }
+        }
+        items(queue, key = { it.id }) { job ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(VaultTokens.Surface)
+                    .border(0.5.dp, VaultTokens.Hairline, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(job.target, color = VaultTokens.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text("${job.format.uppercase(Locale.US)} · ${job.mode}", style = VaultTokens.MonoTabular)
+                }
+                IconButton(onClick = { onRemove(job.id) }) {
+                    Icon(Icons.Rounded.DeleteOutline, "Remove", tint = VaultTokens.InkTertiary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CaptureSheetContent(
+    input: String,
+    onInputChange: (String) -> Unit,
+    prefs: AppPrefs,
+    isAuthed: Boolean,
+    onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
+    onStart: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    var showOptions by remember { mutableStateOf(false) }
+    val clipboardText = remember {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+    }
+    val hasClipboardIG = clipboardText.contains("instagram.com", true)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
+            .animateContentSize()
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("New Archive", color = VaultTokens.InkPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            IconButton(onClick = onClose) {
+                Icon(Icons.Rounded.Close, "Close", tint = VaultTokens.InkSecondary)
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = input,
+            onValueChange = onInputChange,
+            placeholder = { Text("@username or instagram.com/…", color = VaultTokens.InkTertiary) },
+            singleLine = true,
+            shape = RoundedCornerShape(14.dp),
+            colors = textFieldColors(),
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (hasClipboardIG && input != clipboardText) {
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { onInputChange(clipboardText) }) {
+                Text("Paste copied Instagram link", color = VaultTokens.Accent, fontSize = 12.sp)
+            }
+        }
+        if (prefs.recentTargets.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                prefs.recentTargets.take(8).forEach { target ->
+                    FilterChip(
+                        selected = false,
+                        onClick = { onInputChange(target) },
+                        label = { Text(target, fontSize = 12.sp) }
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        val summary = buildString {
+            append("Posts + Reels")
+            if (prefs.includeStories && isAuthed) append(" + Stories")
+            if (prefs.includeHighlights && isAuthed) append(" + Highlights")
+            append(" · ${prefs.layout} · ${prefs.mode} · ${prefs.format.uppercase(Locale.US)}")
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(VaultTokens.Elevated)
+                .clickable { showOptions = !showOptions }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(summary, style = VaultTokens.MonoTabular, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(if (showOptions) "Hide" else "Edit", color = VaultTokens.Accent, fontSize = 12.sp)
+        }
+        if (showOptions) {
+            Spacer(Modifier.height(10.dp))
+            ChipRow("Format", listOf("folder", "zip"), prefs.format) { v ->
+                onUpdatePrefs { it.copy(format = v) }
+            }
+            ChipRow("Layout", listOf("clean", "organized", "flat"), prefs.layout) { v ->
+                onUpdatePrefs { it.copy(layout = v) }
+            }
+            ChipRow("Speed", listOf("safe", "balanced", "fast"), prefs.mode) { v ->
+                onUpdatePrefs { it.copy(mode = v) }
+            }
+        }
+        Spacer(Modifier.height(18.dp))
+        Button(
+            onClick = onStart,
+            enabled = input.isNotBlank(),
+            colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) {
+            Text("Start Archive", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+        }
+    }
+}
+
+@Composable
+private fun ActiveJobSheet(active: ActiveProgress, queueCount: Int, onCancel: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
+    ) {
+        Text(active.target.ifBlank { "Archive Job" }, color = VaultTokens.InkPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(active.message.ifBlank { "Working…" }, color = VaultTokens.InkSecondary, fontSize = 13.sp)
+        Spacer(Modifier.height(14.dp))
+        LinearProgressIndicator(
+            progress = { (active.donePercent / 100.0).toFloat().coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+            color = VaultTokens.Accent,
+            trackColor = VaultTokens.Elevated
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("${active.doneItems} / ${active.totalItems}", style = VaultTokens.MonoTabular)
+            Text("Down ${active.downloaded} · Skip ${active.skipped}", style = VaultTokens.MonoTabular)
+            Text(formatSpeed(active.speedBps), style = VaultTokens.MonoTabular)
+        }
+        if (queueCount > 0) {
+            Spacer(Modifier.height(8.dp))
+            Text("$queueCount more queued", color = VaultTokens.InkTertiary, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(18.dp))
+        OutlinedButton(
+            onClick = onCancel,
+            border = BorderStroke(1.dp, VaultTokens.Error.copy(alpha = 0.5f)),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp)
+        ) {
+            Text("Cancel Job", color = VaultTokens.Error)
+        }
+    }
+}
+
+@Composable
+private fun SessionAndSettingsSheet(
+    session: com.reelvault.app.data.SessionInfo,
+    prefs: AppPrefs,
+    onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
+    onSignIn: () -> Unit,
+    onClearSession: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
+    ) {
+        Text("Session & Settings", color = VaultTokens.InkPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        Surface(
+            color = VaultTokens.Elevated,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        if (session.authenticated) "Instagram Verified" else "Public Mode",
+                        color = if (session.authenticated) VaultTokens.Ok else VaultTokens.InkPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        if (session.authenticated) "User ID ${session.userId} · Keystore encrypted"
+                        else "Sign in for reels, stories, highlights & private accounts",
+                        color = VaultTokens.InkSecondary,
+                        fontSize = 12.sp
+                    )
+                }
+                if (session.authenticated) {
+                    TextButton(onClick = onClearSession) {
+                        Text("Sign out", color = VaultTokens.Error)
+                    }
+                } else {
+                    Button(
+                        onClick = onSignIn,
+                        colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
+                    ) {
+                        Text("Sign in")
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        ChipRow("Output Format", listOf("folder", "zip"), prefs.format) { v ->
+            onUpdatePrefs { it.copy(format = v) }
+        }
+        ChipRow("Folder Layout", listOf("clean", "organized", "flat"), prefs.layout) { v ->
+            onUpdatePrefs { it.copy(layout = v) }
+        }
+        ChipRow("Speed Preset", listOf("safe", "balanced", "fast"), prefs.mode) { v ->
+            onUpdatePrefs { it.copy(mode = v) }
+        }
+        ToggleRow("Include Stories", prefs.includeStories) { v ->
+            onUpdatePrefs { it.copy(includeStories = v) }
+        }
+        ToggleRow("Include Highlights", prefs.includeHighlights) { v ->
+            onUpdatePrefs { it.copy(includeHighlights = v) }
+        }
+        ToggleRow("Allow Private (Following)", prefs.allowPrivate) { v ->
+            onUpdatePrefs { it.copy(allowPrivate = v) }
+        }
+        ToggleRow("Hide from Gallery (.nomedia)", prefs.hideFromGallery) { v ->
+            onUpdatePrefs { it.copy(hideFromGallery = v) }
+        }
+    }
+}
+
+@Composable
+private fun ChipRow(label: String, options: List<String>, selected: String, onSelect: (String) -> Unit) {
+    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+        Text(label.uppercase(Locale.US), color = VaultTokens.InkTertiary, fontSize = 11.sp, letterSpacing = 0.8.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            options.forEach { opt ->
+                FilterChip(
+                    selected = opt == selected,
+                    onClick = { onSelect(opt) },
+                    label = { Text(opt.replaceFirstChar { it.uppercase() }, fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = VaultTokens.Accent.copy(alpha = 0.22f),
+                        selectedLabelColor = VaultTokens.InkPrimary
+                    )
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = VaultTokens.InkPrimary, fontSize = 14.sp)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun MediaViewerDialog(item: VaultMediaItem, imageLoader: ImageLoader, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+            AsyncImage(
+                model = File(item.path),
+                imageLoader = imageLoader,
+                contentDescription = item.name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(12.dp)
+            ) {
+                Icon(Icons.Rounded.Close, "Close", tint = Color.White)
+            }
+            if (item.isVideo) {
+                Button(
+                    onClick = {
+                        runCatching {
+                            val contentUri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                File(item.path)
+                            )
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                setDataAndType(contentUri, "video/*")
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            context.startActivity(intent)
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
+                    modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(24.dp)
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Open Video")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun textFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedBorderColor = VaultTokens.Accent,
+    unfocusedBorderColor = VaultTokens.Hairline,
+    focusedTextColor = VaultTokens.InkPrimary,
+    unfocusedTextColor = VaultTokens.InkPrimary,
+    focusedContainerColor = VaultTokens.Elevated,
+    unfocusedContainerColor = VaultTokens.Elevated
+)
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes <= 0) return "0 B"
+    val units = arrayOf("B", "KB", "MB", "GB")
+    var value = bytes.toDouble()
+    var idx = 0
+    while (value >= 1024 && idx < units.lastIndex) {
+        value /= 1024
+        idx++
+    }
+    return String.format(Locale.US, if (idx == 0) "%.0f %s" else "%.1f %s", value, units[idx])
+}
+
+private fun formatSpeed(bps: Double): String {
+    if (bps <= 0) return "—"
+    return "${formatBytes(bps.toLong())}/s"
+}

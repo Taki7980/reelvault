@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="vault_media" path="ReelVault/" />
+    <files-path name="internal_media" path="ReelVault/" />
+</paths>

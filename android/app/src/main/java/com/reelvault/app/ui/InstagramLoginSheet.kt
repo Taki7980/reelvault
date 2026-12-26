@@ -1,0 +1,198 @@
+package com.reelvault.app.ui
+
+import android.annotation.SuppressLint
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+
+private const val IG_LOGIN_URL = "https://www.instagram.com/accounts/login/"
+
+/**
+ * Embedded WebView for manual Instagram authentication (including 2FA and checkpoints).
+ * Once sessionid + ds_user_id exist after leaving /accounts/login, cookies are flushed,
+ * converted to Netscape format, verified by Go, and persisted in Android Keystore.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun InstagramLoginDialog(
+    onCookiesCaptured: (String, (Boolean, String) -> Unit) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var statusText by remember { mutableStateOf("Sign in directly on Instagram. Password never leaves the WebView.") }
+    var loading by remember { mutableStateOf(true) }
+    var captured by remember { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = VaultTokens.Void
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(VaultTokens.Surface)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = VaultTokens.Ok)
+                        Column {
+                            Text(
+                                "Instagram Sign In",
+                                color = VaultTokens.InkPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 16.sp
+                            )
+                            Text(
+                                "Encrypted on device only",
+                                color = VaultTokens.InkSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = VaultTokens.InkSecondary)
+                    }
+                }
+
+                if (loading) {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = VaultTokens.Accent,
+                        trackColor = VaultTokens.Elevated
+                    )
+                }
+
+                Text(
+                    text = statusText,
+                    color = VaultTokens.InkSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(VaultTokens.Elevated, RoundedCornerShape(0.dp))
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+
+                AndroidView(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    factory = { context ->
+                        WebView(context).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.userAgentString =
+                                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            cm.setAcceptThirdPartyCookies(this, true)
+
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean = false
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    loading = false
+                                    val current = url.orEmpty()
+                                    if (captured || current.contains("/accounts/login")) return
+                                    cm.flush()
+                                    val rawHeader = cm.getCookie("https://www.instagram.com").orEmpty()
+                                    val netscape = cookieHeaderToNetscape(rawHeader)
+                                    if (netscape != null) {
+                                        captured = true
+                                        statusText = "Verifying session..."
+                                        onCookiesCaptured(netscape) { ok, msg ->
+                                            if (ok) {
+                                                onDismiss()
+                                            } else {
+                                                captured = false
+                                                statusText = msg
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            loadUrl(IG_LOGIN_URL)
+                        }
+                    }
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Converts a CookieManager header string into Netscape cookies.txt format only when
+ * sessionid and ds_user_id are both present. Returns null otherwise.
+ */
+private fun cookieHeaderToNetscape(cookieHeader: String): String? {
+    if (cookieHeader.isBlank()) return null
+    val pairs = cookieHeader.split(";")
+        .map { it.trim() }
+        .mapNotNull { entry ->
+            val idx = entry.indexOf('=')
+            if (idx <= 0) null
+            else entry.substring(0, idx).trim() to entry.substring(idx + 1).trim()
+        }
+        .filter { it.second.isNotEmpty() }
+        .toMap()
+
+    if (!pairs.containsKey("sessionid") || !pairs.containsKey("ds_user_id")) return null
+
+    val expiry = (System.currentTimeMillis() / 1000L) + (90L * 24L * 3600L)
+    val sb = StringBuilder("# Netscape HTTP Cookie File\n")
+    pairs.forEach { (name, value) ->
+        sb.append(".instagram.com\tTRUE\t/\tTRUE\t")
+            .append(expiry)
+            .append('\t')
+            .append(name)
+            .append('\t')
+            .append(value)
+            .append('\n')
+    }
+    return sb.toString()
+}

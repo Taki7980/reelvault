@@ -1,0 +1,117 @@
+package com.reelvault.app.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import org.json.JSONArray
+
+data class AppPrefs(
+    val format: String = "folder",      // "folder" or "zip"
+    val layout: String = "clean",       // "clean", "organized", "flat"
+    val mode: String = "balanced",      // "safe", "balanced", "fast"
+    val includeStories: Boolean = false,
+    val includeHighlights: Boolean = false,
+    val allowPrivate: Boolean = false,
+    val hideFromGallery: Boolean = true,
+    val recentTargets: List<String> = emptyList()
+)
+
+data class SessionInfo(
+    val authenticated: Boolean = false,
+    val userId: String = "",
+    val expiresAt: String = "",
+    val cookieCount: Int = 0
+)
+
+/**
+ * Hardware-backed storage for Instagram Netscape cookies and non-secret app preferences.
+ * Raw cookie values are never logged or written to plaintext files.
+ */
+class SessionStore(context: Context) {
+    private val securePrefs: SharedPreferences by lazy {
+        val masterKey = MasterKey.Builder(context.applicationContext)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build()
+        EncryptedSharedPreferences.create(
+            context.applicationContext,
+            "reelvault_secure_session",
+            masterKey,
+            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+        )
+    }
+
+    private val appPrefs: SharedPreferences =
+        context.applicationContext.getSharedPreferences("reelvault_prefs", Context.MODE_PRIVATE)
+
+    fun saveCookiesNetscape(netscape: String) {
+        securePrefs.edit().putString(KEY_COOKIES, netscape).apply()
+    }
+
+    fun loadCookiesNetscape(): String {
+        return securePrefs.getString(KEY_COOKIES, "") ?: ""
+    }
+
+    fun clearCookies() {
+        securePrefs.edit().remove(KEY_COOKIES).apply()
+    }
+
+    fun loadPrefs(): AppPrefs {
+        val recentsJson = appPrefs.getString(KEY_RECENTS, "[]") ?: "[]"
+        val recents = runCatching {
+            val arr = JSONArray(recentsJson)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                }
+            }
+        }.getOrDefault(emptyList())
+
+        return AppPrefs(
+            format = appPrefs.getString(KEY_FORMAT, "folder") ?: "folder",
+            layout = appPrefs.getString(KEY_LAYOUT, "clean") ?: "clean",
+            mode = appPrefs.getString(KEY_MODE, "balanced") ?: "balanced",
+            includeStories = appPrefs.getBoolean(KEY_STORIES, false),
+            includeHighlights = appPrefs.getBoolean(KEY_HIGHLIGHTS, false),
+            allowPrivate = appPrefs.getBoolean(KEY_ALLOW_PRIVATE, false),
+            hideFromGallery = appPrefs.getBoolean(KEY_HIDE_GALLERY, true),
+            recentTargets = recents
+        )
+    }
+
+    fun savePrefs(prefs: AppPrefs) {
+        val arr = JSONArray()
+        prefs.recentTargets.take(12).forEach { arr.put(it) }
+        appPrefs.edit()
+            .putString(KEY_FORMAT, prefs.format)
+            .putString(KEY_LAYOUT, prefs.layout)
+            .putString(KEY_MODE, prefs.mode)
+            .putBoolean(KEY_STORIES, prefs.includeStories)
+            .putBoolean(KEY_HIGHLIGHTS, prefs.includeHighlights)
+            .putBoolean(KEY_ALLOW_PRIVATE, prefs.allowPrivate)
+            .putBoolean(KEY_HIDE_GALLERY, prefs.hideFromGallery)
+            .putString(KEY_RECENTS, arr.toString())
+            .apply()
+    }
+
+    fun pushRecentTarget(raw: String) {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return
+        val current = loadPrefs()
+        val updated = listOf(clean) + current.recentTargets.filterNot { it.equals(clean, ignoreCase = true) }
+        savePrefs(current.copy(recentTargets = updated.take(12)))
+    }
+
+    companion object {
+        private const val KEY_COOKIES = "ig_cookies_netscape"
+        private const val KEY_FORMAT = "format"
+        private const val KEY_LAYOUT = "layout"
+        private const val KEY_MODE = "mode"
+        private const val KEY_STORIES = "include_stories"
+        private const val KEY_HIGHLIGHTS = "include_highlights"
+        private const val KEY_ALLOW_PRIVATE = "allow_private"
+        private const val KEY_HIDE_GALLERY = "hide_from_gallery"
+        private const val KEY_RECENTS = "recent_targets"
+    }
+}
