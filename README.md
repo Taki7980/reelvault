@@ -56,6 +56,8 @@ curl -fsSL https://raw.githubusercontent.com/Taki7980/reelvault/main/install.sh 
 
 The installer places `reelvault` in `~/.local/bin` (or upgrades the copy already on your `PATH`) and verifies the binary against the release `SHA256SUMS`.
 
+**Android (arm64 phones, Android 8 or newer):** open the [latest release](https://github.com/Taki7980/reelvault/releases/latest) on your phone, download the file ending in `android-arm64.apk`, and open it to install.
+
 ### Updating Later
 
 Just run:
@@ -67,7 +69,7 @@ reelvault update --force  # Reinstall the latest release
 reelvault version         # Print the installed version
 ```
 
-Every push to `main` that passes CI automatically publishes a new GitHub Release via `.github/workflows/release.yml` (cross-compiled static binaries + `SHA256SUMS`), so `reelvault update` always pulls the latest version — matching the `ai-workflow update` workflow.
+Every push to `main` that passes CI automatically publishes a new GitHub Release via `.github/workflows/release.yml` (cross-compiled static binaries + `SHA256SUMS` + the Android app), so `reelvault update` always pulls the latest version — matching the `ai-workflow update` workflow.
 
 ### Build from Source
 

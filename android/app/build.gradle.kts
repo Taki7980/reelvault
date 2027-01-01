@@ -13,6 +13,12 @@ val hasReleaseSigning = releaseStoreFile != null &&
     releaseKeyAlias != null &&
     releaseKeyPassword != null
 
+// Release builds pass the tag (v1.2.3) so the app and the CLI share one version,
+// and Android accepts each release as an update of the previous one.
+val appVersion = System.getenv("REELVAULT_VERSION")?.removePrefix("v")?.takeIf { it.isNotBlank() } ?: "1.0.9"
+val appVersionCode = appVersion.split(".").map { it.toInt() }
+    .let { (major, minor, patch) -> major * 1_000_000 + minor * 1_000 + patch }
+
 android {
     namespace = "com.reelvault.app"
     compileSdk = 35
@@ -21,8 +27,8 @@ android {
         applicationId = "com.reelvault.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.9"
+        versionCode = appVersionCode
+        versionName = appVersion
 
         ndk {
             abiFilters += listOf("arm64-v8a")

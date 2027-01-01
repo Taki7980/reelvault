@@ -122,3 +122,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$SHA" --generate-notes
+
+  android:
+    needs: [version, release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/android.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      sha: ${{ needs.version.outputs.sha }}
+    secrets: inherit
