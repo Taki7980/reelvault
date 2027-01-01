@@ -78,4 +78,32 @@ func TestFTSIndexSearchAndRebuild(t *testing.T) {
 	if err != nil || len(hits) != 1 || hits[0].Username != "creator" || hits[0].Section != "reels" {
 		t.Fatalf("Search(Shibuya) got hits=%+v err=%v", hits, err)
 	}
+
+	// Clean layout .meta/metadata/reposts fallback (no catalog.json) and root flat file.
+	repostDir := filepath.Join(dir, "clean_reposts")
+	repostMeta := filepath.Join(repostDir, ".meta", "metadata", "reposts")
+	if err := os.MkdirAll(repostMeta, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repostMeta, "2026-07-01_12-00-00_777.json"), []byte(`{"code":"REP7","caption":{"text":"Reposted architecture shot"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repostDir, ".meta", "internal.json"), []byte(`{"caption":{"text":"shouldbeignored"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repostDir, "2026-07-02_12-00-00_888.json"), []byte(`{"code":"FLAT8","caption":{"text":"Flatroot caption"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	n, err = st.RebuildFTSFromArchive(ctx, repostDir, "bob")
+	if err != nil || n != 2 {
+		t.Fatalf("RebuildFTSFromArchive(repostDir) got n=%d err=%v", n, err)
+	}
+	hits, err = st.Search(ctx, "architecture", 10)
+	if err != nil || len(hits) != 1 || hits[0].Section != "reposts" {
+		t.Fatalf("Search(architecture) got hits=%+v err=%v", hits, err)
+	}
+	hits, err = st.Search(ctx, "Flatroot", 10)
+	if err != nil || len(hits) != 1 || hits[0].Section != "posts" {
+		t.Fatalf("Search(Flatroot) got hits=%+v err=%v", hits, err)
+	}
 }

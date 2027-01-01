@@ -30,7 +30,7 @@ type Result struct {
 }
 
 // Import imports either an official Meta Instagram ZIP export or an Instaloader folder
-// into ReelVault's organized numbered layout, SQLite DB, FTS5 search index, and gallery.html.
+// into ReelVault's clean layout, SQLite DB, FTS5 search index, and gallery.html.
 func Import(ctx context.Context, srcPath, destRoot, archiveName string) (Result, error) {
 	fi, err := os.Stat(srcPath)
 	if err != nil {
@@ -95,17 +95,23 @@ func importMetaZip(ctx context.Context, zipPath, archiveDir string, st *store.St
 		sec := classifyMetaSection(slash)
 		base := filepath.Base(f.Name)
 		// Guard against zip-slip: always use filepath.Base inside our managed layout.
-		sub := "photos"
 		mtype := "image"
 		if layout.IsVideoFile(base) {
-			sub = "videos"
 			mtype = "video"
 		}
-		dest := filepath.Join(layout.SectionFolder(archiveDir, sec, false), sub, base)
-		if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
-			res.Skipped++
-			continue
-		}
+		takenAt, id, slideIdx, slideCount, mark := derivePlacementFields(base, f.Modified)
+		ext := filepath.Ext(base)
+		dest := layout.MediaPath(archiveDir, layout.Placement{
+			Section:    sec,
+			Mode:       layout.LayoutClean,
+			TakenAt:    takenAt,
+			PostID:     id,
+			MediaID:    id,
+			SlideIndex: slideIdx,
+			SlideCount: slideCount,
+			Ext:        ext,
+			Mark:       mark,
+		})
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return res, err
 		}
@@ -113,23 +119,27 @@ func importMetaZip(ctx context.Context, zipPath, archiveDir string, st *store.St
 		if err != nil {
 			return res, err
 		}
-		written, sha, err := copyWithSHA(dest, rc)
+		finalDest, written, sha, skipped, err := writeWithoutOverwrite(dest, rc)
 		_ = rc.Close()
 		if err != nil {
 			return res, err
 		}
-		rel, _ := filepath.Rel(archiveDir, dest)
-		id := strings.TrimSuffix(base, filepath.Ext(base))
+		if skipped {
+			res.Skipped++
+			continue
+		}
+		rel, _ := filepath.Rel(archiveDir, finalDest)
+		finalID := strings.TrimSuffix(filepath.Base(finalDest), filepath.Ext(finalDest))
 		recs = append(recs, store.MediaRecord{
-			Entry:      store.ArchiveKey(sec, id, id, false),
+			Entry:      store.ArchiveKey(sec, finalID, finalID, false),
 			Section:    sec,
-			PostID:     id,
-			MediaID:    id,
+			PostID:     finalID,
+			MediaID:    finalID,
 			RelPath:    filepath.ToSlash(rel),
 			SHA256:     sha,
 			SizeBytes:  written,
 			MediaType:  mtype,
-			TakenAt:    f.Modified.UTC().Unix(),
+			TakenAt:    takenAt.UTC().Unix(),
 			ArchivedAt: time.Now().UTC().Unix(),
 		})
 		res.Imported++
@@ -157,17 +167,27 @@ func importFolder(ctx context.Context, srcDir, archiveDir string, st *store.Stor
 		}
 		relSrc, _ := filepath.Rel(srcDir, path)
 		sec := classifyMetaSection(strings.ToLower(filepath.ToSlash(relSrc)))
-		sub := "photos"
 		mtype := "image"
 		if layout.IsVideoFile(name) {
-			sub = "videos"
 			mtype = "video"
 		}
-		dest := filepath.Join(layout.SectionFolder(archiveDir, sec, false), sub, name)
-		if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 {
-			res.Skipped++
-			return nil
+		fi, _ := d.Info()
+		fallbackTime := time.Now().UTC()
+		if fi != nil {
+			fallbackTime = fi.ModTime().UTC()
 		}
+		takenAt, id, slideIdx, slideCount, mark := derivePlacementFields(name, fallbackTime)
+		dest := layout.MediaPath(archiveDir, layout.Placement{
+			Section:    sec,
+			Mode:       layout.LayoutClean,
+			TakenAt:    takenAt,
+			PostID:     id,
+			MediaID:    id,
+			SlideIndex: slideIdx,
+			SlideCount: slideCount,
+			Ext:        filepath.Ext(name),
+			Mark:       mark,
+		})
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return err
 		}
@@ -175,41 +195,45 @@ func importFolder(ctx context.Context, srcDir, archiveDir string, st *store.Stor
 		if err != nil {
 			return err
 		}
-		written, sha, err := copyWithSHA(dest, f)
+		finalDest, written, sha, skipped, err := writeWithoutOverwrite(dest, f)
 		_ = f.Close()
 		if err != nil {
 			return err
 		}
-		rel, _ := filepath.Rel(archiveDir, dest)
-		id := strings.TrimSuffix(name, filepath.Ext(name))
-		// Attempt to copy sibling caption .txt or .json if present (Instaloader convention).
+		if skipped {
+			res.Skipped++
+			return nil
+		}
+		rel, _ := filepath.Rel(archiveDir, finalDest)
+		finalStem := strings.TrimSuffix(filepath.Base(finalDest), filepath.Ext(finalDest))
+		// Attempt to copy sibling caption .txt if present (Instaloader convention).
 		capPath := strings.TrimSuffix(path, filepath.Ext(path)) + ".txt"
 		capText := ""
 		if b, err := os.ReadFile(capPath); err == nil {
 			capText = strings.TrimSpace(string(b))
 		}
 		if capText != "" {
-			metaDir := filepath.Join(layout.SectionFolder(archiveDir, sec, false), "metadata")
-			if os.MkdirAll(metaDir, 0o755) == nil {
-				raw, _ := json.MarshalIndent(map[string]any{"caption": map[string]any{"text": capText}, "id": id}, "", "  ")
-				_ = os.WriteFile(filepath.Join(metaDir, id+".json"), raw, 0o644)
+			metaPath := layout.MetadataPathWithLayout(archiveDir, sec, layout.LayoutClean, takenAt, id, "")
+			if finalDest != dest {
+				metaPath = filepath.Join(filepath.Dir(metaPath), finalStem+".json")
+			}
+			if _, statErr := os.Stat(metaPath); os.IsNotExist(statErr) {
+				if os.MkdirAll(filepath.Dir(metaPath), 0o755) == nil {
+					raw, _ := json.MarshalIndent(map[string]any{"caption": map[string]any{"text": capText}, "id": finalStem}, "", "  ")
+					_ = os.WriteFile(metaPath, raw, 0o644)
+				}
 			}
 		}
-		fi, _ := d.Info()
-		takenUnix := time.Now().UTC().Unix()
-		if fi != nil {
-			takenUnix = fi.ModTime().UTC().Unix()
-		}
 		recs = append(recs, store.MediaRecord{
-			Entry:      store.ArchiveKey(sec, id, id, false),
+			Entry:      store.ArchiveKey(sec, finalStem, finalStem, false),
 			Section:    sec,
-			PostID:     id,
-			MediaID:    id,
+			PostID:     finalStem,
+			MediaID:    finalStem,
 			RelPath:    filepath.ToSlash(rel),
 			SHA256:     sha,
 			SizeBytes:  written,
 			MediaType:  mtype,
-			TakenAt:    takenUnix,
+			TakenAt:    takenAt.UTC().Unix(),
 			ArchivedAt: time.Now().UTC().Unix(),
 		})
 		res.Imported++
@@ -224,6 +248,8 @@ func importFolder(ctx context.Context, srcDir, archiveDir string, st *store.Stor
 
 func classifyMetaSection(lowerSlash string) string {
 	switch {
+	case strings.Contains(lowerSlash, "repost"):
+		return "reposts"
 	case strings.Contains(lowerSlash, "stories"):
 		return "stories"
 	case strings.Contains(lowerSlash, "highlight"):
@@ -243,26 +269,102 @@ func classifyMetaSection(lowerSlash string) string {
 	}
 }
 
-func copyWithSHA(dest string, r io.Reader) (int64, string, error) {
-	tmp := dest + ".part"
-	f, err := os.Create(tmp)
-	if err != nil {
-		return 0, "", err
-	}
-	h := sha256.New()
-	mw := io.MultiWriter(f, h)
-	n, err := io.Copy(mw, r)
-	cerr := f.Close()
-	if err != nil || cerr != nil {
-		_ = os.Remove(tmp)
-		if err != nil {
-			return 0, "", err
+func derivePlacementFields(base string, fallbackTime time.Time) (takenAt time.Time, id string, slideIdx, slideCount int, mark string) {
+	takenAt = fallbackTime.UTC()
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if in, ok := layout.ParseItemName(base); ok {
+		if ts, err := time.Parse("2006-01-02_15-04-05", in.Date); err == nil {
+			takenAt = ts.UTC()
 		}
-		return 0, "", cerr
+		id = in.ID
+		if in.Slide != "" {
+			if n := atoiSimple(in.Slide); n > 0 {
+				slideIdx = n
+				slideCount = 2
+			}
+		}
+		mark = in.Mark
+		return takenAt, id, slideIdx, slideCount, mark
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
-		return 0, "", err
+	// Instaloader convention: 2026-01-01_12-00-00_UTC.jpg
+	if len(stem) > 20 && stem[4] == '-' && stem[7] == '-' && stem[10] == '_' && stem[13] == '-' && stem[16] == '-' && stem[19] == '_' {
+		if ts, err := time.Parse("2006-01-02_15-04-05", stem[:19]); err == nil {
+			return ts.UTC(), stem[20:], 0, 0, ""
+		}
 	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+	return takenAt, stem, 0, 0, ""
+}
+
+func atoiSimple(s string) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+	}
+	return n
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// writeWithoutOverwrite streams r into a temp file, skips exact SHA-256 matches,
+// and picks a suffixed sibling name rather than overwriting a different existing file.
+func writeWithoutOverwrite(dest string, r io.Reader) (finalDest string, written int64, sha string, skipped bool, err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".rv-import-*.part")
+	if err != nil {
+		return "", 0, "", false, err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	h := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmp, h), r)
+	closeErr := tmp.Close()
+	if copyErr != nil || closeErr != nil {
+		if copyErr != nil {
+			return "", 0, "", false, copyErr
+		}
+		return "", 0, "", false, closeErr
+	}
+	sha = hex.EncodeToString(h.Sum(nil))
+
+	ext := filepath.Ext(dest)
+	stem := strings.TrimSuffix(dest, ext)
+	candidate := dest
+	for n := 2; ; n++ {
+		fi, statErr := os.Stat(candidate)
+		if os.IsNotExist(statErr) {
+			break
+		}
+		if statErr != nil {
+			return "", 0, "", false, statErr
+		}
+		if fi.Size() == written {
+			if existingSHA, hErr := fileSHA256(candidate); hErr == nil && existingSHA == sha {
+				return candidate, written, sha, true, nil
+			}
+		}
+		candidate = fmt.Sprintf("%s_%d%s", stem, n, ext)
+	}
+	if err := os.Rename(tmpName, candidate); err != nil {
+		return "", 0, "", false, err
+	}
+	cleanup = false
+	return candidate, written, sha, false, nil
 }

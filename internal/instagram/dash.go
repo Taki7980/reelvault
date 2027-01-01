@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/Taki7980/reelvault/internal/mp4mux"
 )
 
 // DASHStream represents a single video or audio representation extracted from an Instagram MPD manifest.
@@ -125,10 +127,11 @@ func dashVideoBetter(cand, cur DASHStream) bool {
 	return cand.Bandwidth > cur.Bandwidth
 }
 
-// shouldPreferDASH returns true when ffmpeg is available and DASH offers a stream
-// when progressive MP4 is absent OR strictly higher resolution than the progressive MP4.
-func shouldPreferDASH(sl Slide, ffmpegPath string) (DASHStream, DASHStream, bool) {
-	if ffmpegPath == "" || strings.TrimSpace(sl.DashManifest) == "" {
+// shouldPreferDASH returns true when DASH offers a stream and either progressive MP4
+// is absent or DASH is strictly higher resolution/bitrate than the progressive MP4.
+// ReelVault muxes DASH streams in pure Go (internal/mp4mux), so FFmpeg is not required.
+func shouldPreferDASH(sl Slide, _ string) (DASHStream, DASHStream, bool) {
+	if strings.TrimSpace(sl.DashManifest) == "" {
 		return DASHStream{}, DASHStream{}, false
 	}
 	v, a, ok := BestDASHStreams(sl.DashManifest)
@@ -149,8 +152,10 @@ func shouldPreferDASH(sl Slide, ffmpegPath string) (DASHStream, DASHStream, bool
 	return DASHStream{}, DASHStream{}, false
 }
 
-// downloadAndMuxDASH downloads separated DASH video (and optional audio) streams to temp files
-// inside destPath's directory and remuxes them losslessly into destPath via ffmpeg -c copy.
+// downloadAndMuxDASH downloads separated DASH video (and audio when present) to temp files
+// inside destPath's directory and remuxes them losslessly into a faststart MP4.
+// It uses the pure-Go mp4mux package first and falls back to ffmpeg only if supplied.
+// If the manifest includes an audio track, audio download failure returns an error so audio is never silently dropped.
 func (c *Client) downloadAndMuxDASH(
 	ctx context.Context,
 	ffmpegPath string,
@@ -162,11 +167,13 @@ func (c *Client) downloadAndMuxDASH(
 		return DownloadResult{}, err
 	}
 	vidTmp := destPath + ".dash_video.tmp"
-	audTmp := destPath + ".dash_audio.tmp"
+	audTmp := ""
 	outTmp := destPath + ".dash_mux.part"
 	defer func() {
 		_ = os.Remove(vidTmp)
-		_ = os.Remove(audTmp)
+		if audTmp != "" {
+			_ = os.Remove(audTmp)
+		}
 		_ = os.Remove(outTmp)
 	}()
 
@@ -174,24 +181,33 @@ func (c *Client) downloadAndMuxDASH(
 	if err != nil {
 		return DownloadResult{}, fmt.Errorf("download DASH video stream: %w", err)
 	}
-	args := []string{"-y", "-loglevel", "error", "-i", vidTmp}
 	if audio.URL != "" {
-		if _, aErr := c.DownloadFile(ctx, audio.URL, audTmp, nil); aErr == nil {
-			args = append(args, "-i", audTmp, "-c", "copy", "-movflags", "+faststart", outTmp)
-		} else {
-			args = append(args, "-c", "copy", "-movflags", "+faststart", outTmp)
+		audTmp = destPath + ".dash_audio.tmp"
+		if _, aErr := c.DownloadFile(ctx, audio.URL, audTmp, nil); aErr != nil {
+			return DownloadResult{}, fmt.Errorf("download DASH audio stream: %w", aErr)
 		}
-	} else {
-		args = append(args, "-c", "copy", "-movflags", "+faststart", outTmp)
 	}
 
-	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return DownloadResult{}, fmt.Errorf("ffmpeg DASH mux failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	muxErr := mp4mux.Mux(ctx, vidTmp, audTmp, outTmp)
+	if muxErr != nil && ffmpegPath != "" && ctx.Err() == nil {
+		_ = os.Remove(outTmp)
+		args := []string{"-y", "-loglevel", "error", "-i", vidTmp}
+		if audTmp != "" {
+			args = append(args, "-i", audTmp)
+		}
+		args = append(args, "-c", "copy", "-movflags", "+faststart", outTmp)
+		cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+		if out, ffErr := cmd.CombinedOutput(); ffErr != nil {
+			return DownloadResult{}, fmt.Errorf("DASH mux failed (mp4mux: %v; ffmpeg: %w (%s))", muxErr, ffErr, strings.TrimSpace(string(out)))
+		}
+		muxErr = nil
+	}
+	if muxErr != nil {
+		return DownloadResult{}, fmt.Errorf("pure-Go DASH mux failed: %w", muxErr)
 	}
 	fi, err := os.Stat(outTmp)
 	if err != nil || fi.Size() == 0 {
-		return DownloadResult{}, fmt.Errorf("ffmpeg produced empty DASH output (%d video bytes)", vRes.Bytes)
+		return DownloadResult{}, fmt.Errorf("DASH mux produced empty output (%d video bytes)", vRes.Bytes)
 	}
 	if err := os.Rename(outTmp, destPath); err != nil {
 		return DownloadResult{}, fmt.Errorf("commit muxed DASH file %s: %w", destPath, err)

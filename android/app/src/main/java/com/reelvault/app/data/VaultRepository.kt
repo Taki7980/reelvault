@@ -62,13 +62,18 @@ data class ActiveProgress(
     val downloaded: Long = 0,
     val skipped: Long = 0,
     val failed: Long = 0,
+    val pending: Long = 0,
     val speedBps: Double = 0.0,
     val etaSeconds: Double = 0.0,
     val donePercent: Double = 0.0,
+    val waitUntilUnix: Long = 0L,
     val message: String = ""
 ) {
     val isActive: Boolean
-        get() = phase == "lookup" || phase == "scanning" || phase == "download" || phase == "zip" || phase == "organize" || phase == "upload"
+        get() = phase == "lookup" || phase == "scanning" || phase == "download" || phase == "waiting" || phase == "zip" || phase == "organize" || phase == "upload"
+
+    fun waitingSecondsRemaining(nowEpochSeconds: Long = System.currentTimeMillis() / 1000L): Long =
+        (waitUntilUnix - nowEpochSeconds).coerceAtLeast(0L)
 }
 
 data class QueuedJob(
@@ -431,9 +436,11 @@ object VaultRepository {
                             downloaded = o.optLong("downloaded"),
                             skipped = o.optLong("skipped"),
                             failed = o.optLong("failed"),
+                            pending = o.optLong("pending"),
                             speedBps = o.optDouble("speed_bps", 0.0),
                             etaSeconds = o.optDouble("eta_seconds", 0.0),
                             donePercent = o.optDouble("done_percent", 0.0),
+                            waitUntilUnix = o.optLong("wait_until_unix", 0L),
                             message = o.optString("message")
                         )
                     )

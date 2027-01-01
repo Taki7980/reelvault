@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,9 @@ type Item struct {
 	Name       string `json:"name"`
 	IsVideo    bool   `json:"is_video"`
 	IsCarousel bool   `json:"is_carousel,omitempty"`
+	Slide      int    `json:"slide,omitempty"`
+	GroupKey   string `json:"group_key,omitempty"`
+	Mark       string `json:"mark,omitempty"`
 	Size       int64  `json:"size"`
 	TakenAt    string `json:"taken_at,omitempty"`
 	Caption    string `json:"caption,omitempty"`
@@ -45,8 +49,14 @@ func ScanArchive(archiveDir string) (Data, error) {
 		GeneratedAt: time.Now().UTC().Format("2006-01-02 15:04 UTC"),
 	}
 	type metaInfo struct{ caption, shortcode, taken string }
-	captions := make(map[string]metaInfo)
+	type secKey struct{ sec, key string }
+	metaBySecKey := make(map[secKey]metaInfo)
+	metaBySecID := make(map[secKey]metaInfo)
+	metaByKey := make(map[string]metaInfo)
+	metaByID := make(map[string]metaInfo)
+	thumbsBySec := make(map[secKey]string)
 	thumbs := make(map[string]string)
+	keyCount := make(map[secKey]int)
 	secSet := make(map[string]bool)
 
 	type rawMedia struct {
@@ -57,8 +67,25 @@ func ScanArchive(archiveDir string) (Data, error) {
 		sec      string
 		size     int64
 		isVid    bool
+		parsed   layout.ItemName
+		hasParse bool
+		groupKey string
+		slideNum int
 	}
 	var media []rawMedia
+
+	setMeta := func(m map[secKey]metaInfo, k secKey, info metaInfo) {
+		if prev, ok := m[k]; ok && prev.caption != "" && info.caption == "" {
+			return
+		}
+		m[k] = info
+	}
+	setMetaGlobal := func(m map[string]metaInfo, k string, info metaInfo) {
+		if prev, ok := m[k]; ok && prev.caption != "" && info.caption == "" {
+			return
+		}
+		m[k] = info
+	}
 
 	// Single WalkDir pass: gather metadata JSON, thumbnails, and media items together.
 	err := filepath.WalkDir(archiveDir, func(path string, d os.DirEntry, walkErr error) error {
@@ -76,19 +103,51 @@ func ScanArchive(archiveDir string) (Data, error) {
 		slashRel := filepath.ToSlash(rel)
 		lowerRel := strings.ToLower(slashRel)
 		lowerName := strings.ToLower(name)
+		parts := strings.Split(slashRel, "/")
+		parsed, hasParse := layout.ParseItemName(name)
 
-		if (strings.Contains(lowerRel, "/thumbnails/") || strings.HasPrefix(lowerRel, ".meta/thumbnails/")) && layout.IsImageFile(name) {
+		inThumbDir := strings.Contains(lowerRel, "/thumbnails/") || strings.HasPrefix(lowerRel, ".meta/thumbnails/")
+		if (inThumbDir || (len(parts) == 1 && hasParse && parsed.Thumb)) && layout.IsImageFile(name) {
+			sec := sectionFromParts(parts, ".meta/thumbnails/", lowerRel)
 			stem := strings.TrimSuffix(name, filepath.Ext(name))
-			stem = strings.TrimSuffix(stem, "p")
-			thumbs[stem] = slashRel
-			if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
-				thumbs[stem[idx+1:]] = slashRel
+			stemNoP := strings.TrimSuffix(stem, "p")
+			if hasParse {
+				tKey := parsed.Key()
+				if parsed.Slide != "" {
+					tKey += "_" + parsed.Slide
+				}
+				thumbsBySec[secKey{sec, tKey}] = slashRel
+				if _, exists := thumbs[tKey]; !exists {
+					thumbs[tKey] = slashRel
+				}
+				if parsed.Slide == "" {
+					thumbsBySec[secKey{sec, parsed.ID}] = slashRel
+					if _, exists := thumbs[parsed.ID]; !exists {
+						thumbs[parsed.ID] = slashRel
+					}
+				}
+			}
+			thumbsBySec[secKey{sec, stemNoP}] = slashRel
+			if _, exists := thumbs[stemNoP]; !exists {
+				thumbs[stemNoP] = slashRel
+			}
+			if !hasParse {
+				if idx := strings.LastIndex(stemNoP, "_"); idx >= 0 && idx+1 < len(stemNoP) {
+					tail := stemNoP[idx+1:]
+					thumbsBySec[secKey{sec, tail}] = slashRel
+					if _, exists := thumbs[tail]; !exists {
+						thumbs[tail] = slashRel
+					}
+				}
 			}
 			return nil
 		}
 
 		if strings.HasSuffix(lowerName, ".json") {
 			if lowerName == "catalog.json" {
+				return nil
+			}
+			if strings.HasPrefix(lowerRel, ".meta/") && !strings.HasPrefix(lowerRel, ".meta/metadata/") {
 				return nil
 			}
 			raw, err := os.ReadFile(path)
@@ -108,11 +167,21 @@ func ScanArchive(archiveDir string) (Data, error) {
 				}
 				taken = time.Unix(ts, 0).UTC().Format("2006-01-02 15:04")
 			}
+			sec := sectionFromParts(parts, ".meta/metadata/", lowerRel)
 			stem := strings.TrimSuffix(name, filepath.Ext(name))
 			info := metaInfo{capText, sc, taken}
-			captions[stem] = info
-			if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
-				captions[stem[idx+1:]] = info
+			setMeta(metaBySecKey, secKey{sec, stem}, info)
+			setMetaGlobal(metaByKey, stem, info)
+			if hasParse {
+				key := parsed.Key()
+				setMeta(metaBySecKey, secKey{sec, key}, info)
+				setMetaGlobal(metaByKey, key, info)
+				setMeta(metaBySecID, secKey{sec, parsed.ID}, info)
+				setMetaGlobal(metaByID, parsed.ID, info)
+			} else if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+				tail := stem[idx+1:]
+				setMeta(metaBySecID, secKey{sec, tail}, info)
+				setMetaGlobal(metaByID, tail, info)
 			}
 			return nil
 		}
@@ -127,12 +196,35 @@ func ScanArchive(archiveDir string) (Data, error) {
 		if err != nil || info.Size() == 0 {
 			return nil
 		}
-		parts := strings.Split(slashRel, "/")
 		sec := "root"
 		if len(parts) > 1 {
 			sec = normalizeSectionLabel(parts[0])
 		}
 		secSet[sec] = true
+
+		groupKey := ""
+		slideNum := 0
+		if hasParse {
+			groupKey = parsed.Key()
+			if parsed.Slide != "" {
+				slideNum, _ = strconv.Atoi(parsed.Slide)
+			}
+		} else if len(parts) >= 3 && (strings.Contains(lowerRel, "/carousels/") || (!strings.EqualFold(parts[1], "photos") && !strings.EqualFold(parts[1], "videos") && !strings.EqualFold(sec, "highlights"))) {
+			folder := parts[len(parts)-2]
+			if fParsed, fOK := layout.ParseItemName(folder); fOK {
+				groupKey = fParsed.Key()
+			} else {
+				groupKey = folder
+			}
+			stem := strings.TrimSuffix(name, filepath.Ext(name))
+			if n, nErr := strconv.Atoi(stem); nErr == nil && n > 0 {
+				slideNum = n
+			}
+		}
+		if groupKey != "" {
+			keyCount[secKey{sec, groupKey}]++
+		}
+
 		media = append(media, rawMedia{
 			slashRel: slashRel,
 			lowerRel: lowerRel,
@@ -141,6 +233,10 @@ func ScanArchive(archiveDir string) (Data, error) {
 			sec:      sec,
 			size:     info.Size(),
 			isVid:    layout.IsVideoFile(name),
+			parsed:   parsed,
+			hasParse: hasParse,
+			groupKey: groupKey,
+			slideNum: slideNum,
 		})
 		return nil
 	})
@@ -148,42 +244,139 @@ func ScanArchive(archiveDir string) (Data, error) {
 		return data, err
 	}
 
+	lookupMeta := func(rm rawMedia, stem string, isOldCarousel bool) metaInfo {
+		pick := func(m metaInfo, ok bool) (metaInfo, bool) {
+			if !ok {
+				return metaInfo{}, false
+			}
+			return m, m.caption != "" || m.shortcode != "" || m.taken != ""
+		}
+		candidates := make([]secKey, 0, 4)
+		idCandidates := make([]string, 0, 2)
+		candidates = append(candidates, secKey{rm.sec, stem})
+		if rm.hasParse {
+			candidates = append(candidates, secKey{rm.sec, rm.parsed.Key()})
+			idCandidates = append(idCandidates, rm.parsed.ID)
+		}
+		if isOldCarousel && len(rm.parts) >= 3 {
+			folder := rm.parts[len(rm.parts)-2]
+			candidates = append(candidates, secKey{rm.sec, folder})
+			if fParsed, fOK := layout.ParseItemName(folder); fOK {
+				candidates = append(candidates, secKey{rm.sec, fParsed.Key()})
+				idCandidates = append(idCandidates, fParsed.ID)
+			} else if idx := strings.LastIndex(folder, "_"); idx >= 0 && idx+1 < len(folder) {
+				idCandidates = append(idCandidates, folder[idx+1:])
+			}
+		} else if !rm.hasParse {
+			if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+				idCandidates = append(idCandidates, stem[idx+1:])
+			}
+		}
+		// Prefer metadata from the same section first.
+		for _, c := range candidates {
+			if m, ok := pick(metaBySecKey[c], true); ok {
+				return m
+			}
+		}
+		for _, id := range idCandidates {
+			if m, ok := pick(metaBySecID[secKey{rm.sec, id}], true); ok {
+				return m
+			}
+		}
+		// Fall back across sections if no same-section metadata was saved.
+		for _, c := range candidates {
+			if m, ok := pick(metaByKey[c.key], true); ok {
+				return m
+			}
+		}
+		for _, id := range idCandidates {
+			if m, ok := pick(metaByID[id], true); ok {
+				return m
+			}
+		}
+		return metaInfo{}
+	}
+
+	lookupThumb := func(rm rawMedia, stem string, isOldCarousel bool) string {
+		if rm.hasParse {
+			if rm.parsed.Slide != "" {
+				slideKey := rm.parsed.Key() + "_" + rm.parsed.Slide
+				if t, ok := thumbsBySec[secKey{rm.sec, slideKey}]; ok {
+					return t
+				}
+				if t, ok := thumbs[slideKey]; ok {
+					return t
+				}
+			} else {
+				for _, k := range []string{stem, rm.parsed.Key(), rm.parsed.ID} {
+					if t, ok := thumbsBySec[secKey{rm.sec, k}]; ok {
+						return t
+					}
+				}
+				for _, k := range []string{stem, rm.parsed.Key(), rm.parsed.ID} {
+					if t, ok := thumbs[k]; ok {
+						return t
+					}
+				}
+			}
+			return ""
+		}
+		if isOldCarousel && len(rm.parts) >= 3 {
+			folder := rm.parts[len(rm.parts)-2]
+			k := folder + "_" + stem
+			if t, ok := thumbsBySec[secKey{rm.sec, k}]; ok {
+				return t
+			}
+			if t, ok := thumbs[k]; ok {
+				return t
+			}
+		}
+		if t, ok := thumbsBySec[secKey{rm.sec, stem}]; ok {
+			return t
+		}
+		if t, ok := thumbs[stem]; ok {
+			return t
+		}
+		if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
+			tail := stem[idx+1:]
+			if t, ok := thumbsBySec[secKey{rm.sec, tail}]; ok {
+				return t
+			}
+			if t, ok := thumbs[tail]; ok {
+				return t
+			}
+		}
+		return ""
+	}
+
 	data.Items = make([]Item, 0, len(media))
 	for _, rm := range media {
 		stem := strings.TrimSuffix(rm.name, filepath.Ext(rm.name))
-		isCarousel := strings.Contains(rm.lowerRel, "/carousels/") || (len(rm.parts) == 3 && !strings.EqualFold(rm.parts[1], "photos") && !strings.EqualFold(rm.parts[1], "videos") && !strings.EqualFold(rm.sec, "highlights"))
-		meta := captions[stem]
-		if meta.caption == "" && meta.shortcode == "" {
-			if len(rm.parts) >= 3 && isCarousel {
-				folder := rm.parts[len(rm.parts)-2]
-				if m, ok := captions[folder]; ok {
-					meta = m
-				} else if idx := strings.LastIndex(folder, "_"); idx >= 0 && idx+1 < len(folder) {
-					meta = captions[folder[idx+1:]]
-				}
-			} else if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
-				meta = captions[stem[idx+1:]]
-			}
-		}
+		isOldCarousel := strings.Contains(rm.lowerRel, "/carousels/") || (len(rm.parts) == 3 && !strings.EqualFold(rm.parts[1], "photos") && !strings.EqualFold(rm.parts[1], "videos") && !strings.EqualFold(rm.sec, "highlights"))
+		isCarousel := isOldCarousel || (rm.hasParse && (rm.parsed.Slide != "" || keyCount[secKey{rm.sec, rm.parsed.Key()}] > 1))
+
+		meta := lookupMeta(rm, stem, isOldCarousel)
 		taken := meta.taken
 		if taken == "" {
-			taken = inferDateFromName(rm.slashRel)
+			if rm.hasParse {
+				taken = inferDateFromName(rm.parsed.Date)
+			} else if isOldCarousel && len(rm.parts) >= 3 {
+				taken = inferDateFromName(rm.parts[len(rm.parts)-2])
+			} else {
+				taken = inferDateFromName(rm.slashRel)
+			}
 		}
 
 		thumbRel := ""
 		if rm.isVid {
-			if t, ok := thumbs[stem]; ok {
-				thumbRel = t
-			} else if len(rm.parts) >= 3 && isCarousel {
-				folder := rm.parts[len(rm.parts)-2]
-				if t, ok := thumbs[folder+"_"+stem]; ok {
-					thumbRel = t
-				}
-			} else if idx := strings.LastIndex(stem, "_"); idx >= 0 && idx+1 < len(stem) {
-				if t, ok := thumbs[stem[idx+1:]]; ok {
-					thumbRel = t
-				}
-			}
+			thumbRel = lookupThumb(rm, stem, isOldCarousel)
+		}
+
+		mark := ""
+		if rm.hasParse && rm.parsed.Mark != "" {
+			mark = formatMark(rm.parsed.Mark)
+		} else if rm.sec == "highlights" && len(rm.parts) == 3 && !strings.EqualFold(rm.parts[1], "photos") && !strings.EqualFold(rm.parts[1], "videos") {
+			mark = highlightTitleFromFolder(rm.parts[1])
 		}
 
 		data.Items = append(data.Items, Item{
@@ -193,6 +386,9 @@ func ScanArchive(archiveDir string) (Data, error) {
 			Name:       rm.name,
 			IsVideo:    rm.isVid,
 			IsCarousel: isCarousel,
+			Slide:      rm.slideNum,
+			GroupKey:   rm.groupKey,
+			Mark:       mark,
 			Size:       rm.size,
 			TakenAt:    taken,
 			Caption:    meta.caption,
@@ -202,10 +398,14 @@ func ScanArchive(archiveDir string) (Data, error) {
 	}
 
 	sort.SliceStable(data.Items, func(i, j int) bool {
-		if data.Items[i].TakenAt != data.Items[j].TakenAt {
-			return data.Items[i].TakenAt > data.Items[j].TakenAt
+		a, b := data.Items[i], data.Items[j]
+		if a.TakenAt != b.TakenAt {
+			return a.TakenAt > b.TakenAt
 		}
-		return data.Items[i].RelPath > data.Items[j].RelPath
+		if a.Section == b.Section && a.GroupKey != "" && a.GroupKey == b.GroupKey && a.Slide != b.Slide {
+			return a.Slide < b.Slide
+		}
+		return a.RelPath > b.RelPath
 	})
 
 	for s := range secSet {
@@ -313,6 +513,43 @@ func Serve(ctx context.Context, archiveDir, addr string) error {
 		return nil
 	}
 	return err
+}
+
+func sectionFromParts(parts []string, metaPrefix, lowerRel string) string {
+	if strings.HasPrefix(lowerRel, metaPrefix) && len(parts) >= 4 {
+		return normalizeSectionLabel(parts[2])
+	}
+	if len(parts) > 1 {
+		return normalizeSectionLabel(parts[0])
+	}
+	return "root"
+}
+
+func formatMark(raw string) string {
+	if strings.EqualFold(raw, "trial") {
+		return "trial"
+	}
+	if strings.HasPrefix(raw, "from-") && len(raw) > 5 {
+		return "from " + raw[5:]
+	}
+	return strings.ReplaceAll(raw, "_", " ")
+}
+
+func highlightTitleFromFolder(folder string) string {
+	if idx := strings.IndexByte(folder, '_'); idx >= 0 && idx+1 < len(folder) {
+		prefix := folder[:idx]
+		allDigits := len(prefix) > 0
+		for _, r := range prefix {
+			if r < '0' || r > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return strings.ReplaceAll(folder[idx+1:], "_", " ")
+		}
+	}
+	return ""
 }
 
 func normalizeSectionLabel(dir string) string {
@@ -483,6 +720,19 @@ let query = '';
 let filtered = [];
 let idx = -1;
 const fmtBytes = b => b < 1024 ? b+' B' : b < 1048576 ? (b/1024).toFixed(1)+' KB' : b < 1073741824 ? (b/1048576).toFixed(1)+' MB' : (b/1073741824).toFixed(2)+' GB';
+const SEC_LABELS = {
+  posts: 'Posts',
+  reels: 'Reels',
+  reposts: 'Reposts',
+  stories: 'Stories',
+  highlights: 'Highlights',
+  tagged: 'Tagged',
+  saved: 'Saved',
+  igtv: 'IGTV',
+  profile: 'Profile',
+  root: 'Archive'
+};
+const secLabel = s => SEC_LABELS[s] || (s ? s.charAt(0).toUpperCase() + s.slice(1) : 'Archive');
 document.getElementById('title').textContent = '@' + DATA.title;
 document.getElementById('meta').textContent = DATA.items.length + ' items · ' + fmtBytes(DATA.total_bytes) + ' · Offline Gallery · ' + DATA.generated_at;
 const tabs = document.getElementById('tabs');
@@ -490,7 +740,7 @@ const tabs = document.getElementById('tabs');
   const b = document.createElement('button');
   b.className = 'tab' + (s === 'all' ? ' active' : '');
   const cnt = s === 'all' ? DATA.items.length : DATA.items.filter(x => x.section === s).length;
-  b.textContent = s + ' (' + cnt + ')';
+  b.textContent = (s === 'all' ? 'All' : secLabel(s)) + ' (' + cnt + ')';
   b.onclick = () => { activeSec = s; tabs.querySelectorAll('.tab').forEach(t => t.classList.remove('active')); b.classList.add('active'); render(); };
   tabs.appendChild(b);
 });
@@ -501,8 +751,13 @@ document.getElementById('sortBy').addEventListener('change', e => { sortBy = e.t
 document.getElementById('q').addEventListener('input', e => { query = e.target.value.trim().toLowerCase(); render(); });
 function encodePath(p){ return p.split('/').map(encodeURIComponent).join('/'); }
 function render(){
-  filtered = DATA.items.filter(x => (activeSec === 'all' || x.section === activeSec) && (activeType === 'all' || (activeType === 'videos' ? x.is_video : !x.is_video)) && (!query || (x.caption||'').toLowerCase().includes(query) || x.name.toLowerCase().includes(query) || (x.taken_at||'').includes(query) || (x.shortcode||'').toLowerCase().includes(query)));
-  if (sortBy === 'oldest') filtered.sort((a,b) => (a.taken_at||'').localeCompare(b.taken_at||''));
+  filtered = DATA.items.filter(x => (activeSec === 'all' || x.section === activeSec) && (activeType === 'all' || (activeType === 'videos' ? x.is_video : !x.is_video)) && (!query || (x.caption||'').toLowerCase().includes(query) || x.name.toLowerCase().includes(query) || (x.mark||'').toLowerCase().includes(query) || (x.taken_at||'').includes(query) || (x.shortcode||'').toLowerCase().includes(query)));
+  if (sortBy === 'oldest') filtered.sort((a,b) => {
+    const dt = (a.taken_at||'').localeCompare(b.taken_at||'');
+    if (dt !== 0) return dt;
+    if (a.section === b.section && a.group_key && a.group_key === b.group_key) return (a.slide||0) - (b.slide||0);
+    return a.path.localeCompare(b.path);
+  });
   else if (sortBy === 'largest') filtered.sort((a,b) => b.size - a.size);
   const grid = document.getElementById('grid');
   grid.innerHTML = '';
@@ -519,14 +774,20 @@ function render(){
       } else {
         const v = document.createElement('video'); v.src = encodePath(it.path); v.muted = true; v.preload = 'metadata'; c.appendChild(v);
       }
-      const b = document.createElement('span'); b.className = 'badge'; b.textContent = it.is_carousel ? 'VIDEO · SLIDE' : 'VIDEO'; c.appendChild(b);
+      const parts = ['VIDEO'];
+      if (it.is_carousel) parts.push(it.slide ? 'SLIDE ' + it.slide : 'SLIDE');
+      if (it.mark) parts.push(it.mark);
+      const b = document.createElement('span'); b.className = 'badge'; b.textContent = parts.join(' · '); c.appendChild(b);
     } else {
       const img = document.createElement('img'); img.src = encodePath(it.path); img.loading = 'lazy'; img.alt = it.name; c.appendChild(img);
-      if (it.is_carousel) {
-        const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'CAROUSEL'; c.appendChild(b);
+      if (it.is_carousel || it.mark) {
+        const parts = [];
+        if (it.is_carousel) parts.push(it.slide ? 'SLIDE ' + it.slide : 'CAROUSEL');
+        if (it.mark) parts.push(it.mark);
+        const b = document.createElement('span'); b.className = 'badge'; b.textContent = parts.join(' · '); c.appendChild(b);
       }
     }
-    const tag = document.createElement('span'); tag.className = 'sec-tag'; tag.textContent = it.section; c.appendChild(tag);
+    const tag = document.createElement('span'); tag.className = 'sec-tag'; tag.textContent = secLabel(it.section); c.appendChild(tag);
     grid.appendChild(c);
   });
 }
@@ -542,10 +803,14 @@ function openLB(i){
   }
   const meta = document.getElementById('lbMeta');
   meta.textContent = '';
-  const s1 = document.createElement('strong'); s1.textContent = it.section.toUpperCase() + '  (' + (i+1) + ' / ' + filtered.length + ')';
+  const s1 = document.createElement('strong'); s1.textContent = secLabel(it.section).toUpperCase() + '  (' + (i+1) + ' / ' + filtered.length + ')';
   const s2 = document.createElement('span'); s2.textContent = (it.taken_at || 'Unknown date') + ' · ' + fmtBytes(it.size);
   const s3 = document.createElement('span'); s3.textContent = it.name + (it.shortcode ? ' · ' + it.shortcode : '');
   meta.append(s1, s2, s3);
+  if (it.mark) {
+    const s4 = document.createElement('span'); s4.textContent = it.mark;
+    meta.append(s4);
+  }
   const dl = document.getElementById('dlBtn'); dl.href = src; dl.download = it.name;
   const ig = document.getElementById('igBtn');
   if (it.shortcode) {

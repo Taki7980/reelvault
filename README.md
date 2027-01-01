@@ -16,7 +16,10 @@ ReelVault saves Instagram posts and Reels to a folder or ZIP file. Run `reelvaul
   - Works **out of the box without cookies** on public profiles, posts, multi-slide carousels, and Reels — extracting session tokens & rotating GraphQL `doc_id`s dynamically from Instagram SSR HTML (no hardcoded `doc_id`s).
   - **Logged-in Polaris GraphQL + Dynamic JS-Bundle `doc_id` Discovery** (cached 12h) automatically backs up REST v1 endpoints when Instagram gates or deprecates `/api/v1/*` routes.
   - **Chrome uTLS / HTTP2 Fingerprinting** (`bogdanfinn/tls-client`) with optional `--proxy` support (HTTP/HTTPS/SOCKS5) and disable toggle (`--no-tls-fingerprint`).
-  - Always selects **original uncropped highest-resolution photos** (`hd_profile_pic_url_info`, `image_versions2`, `se=` stripped) and **highest-resolution/bitrate video or DASH streams** (lossless `ffmpeg -c copy` remux when FFmpeg is present).
+  - Always selects **original uncropped highest-resolution photos** (`hd_profile_pic_url_info`, `image_versions2`, `se=` stripped) and **highest-resolution/bitrate video or DASH streams** (built-in pure-Go lossless MP4 muxer — **no FFmpeg required** for HD Reels; never silently drops audio).
+  - **Trial Reels, Reposts, `/share/` & Highlight Links:** Fetches authenticated Reposts (`PolarisProfileRepostsTabContentQuery`), Trial Reels (`/api/v1/clips/trial_clips/`), follows `/share/` redirects, and downloads `/stories/highlights/<id>/` albums.
+  - **Flat-by-Section `clean` Layout (Default):** One folder per section (`posts/`, `reels/`, `reposts/`, `stories/`, `highlights/`, `tagged/`, `saved/`) with zero nested subfolders and clear filename markings (dates, `_01` carousel slides, `_trial`, `_from-<user>`, highlight title). Sidecars and thumbnails live in `.meta/`.
+  - **Auto-Retry & Waiting Countdown:** Retries failed downloads with a live countdown and refreshes expired media URLs before giving up. Posts Instagram reports as deleted are listed under `unavailable` instead of failing the run.
   - **Pagination:** Follows new cursors through duplicate pages. Missing or repeated cursors and known count shortfalls produce a partial result.
 - **Archive summary:** Shows the output path and any incomplete sections.
 - **One-Click Browser Login (`reelvault login`):** Opens a visible Chrome/Edge/Brave window (`go-rod/rod`) so you complete login & 2FA manually, then saves Netscape `cookies.txt` atomically with `0600` permissions (never bypasses challenges or App-Bound Encryption).
@@ -24,7 +27,7 @@ ReelVault saves Instagram posts and Reels to a folder or ZIP file. Run `reelvaul
 - **Offline HTML Gallery (`gallery.html` & `reelvault serve`):** Generates a self-contained Apple-styled dark/light gallery with section tabs, search, lightbox keyboard navigation, and video scrubbing — plus a loopback-only HTTP server (`127.0.0.1:8765`).
 - **Smart Deduplication (`reelvault dedupe` & `--hardlink-dedupe`):** Fast-path SHA-256 + DCT perceptual hash (`goimagehash`) duplicate detection that keeps the highest-quality copy and hardlinks duplicates with zero extra disk usage.
 - **Watchlist & Archive Importer:** Track favorite creators (`reelvault watch add/remove/list` + `reelvault sync-all --fast-update`) and import official Meta `.zip` exports (zip-slip safe) or Instaloader folders (`reelvault import`).
-- **Optional Companion Tools:** Zero-dependency by default, automatically enhanced when `ffmpeg` (DASH remux & `--extract-audio`), `yt-dlp` (`--ytdlp-fallback`), `exiftool` (`--embed-metadata`), or `whisper-cli` (`--transcribe`) are on `PATH`.
+- **Optional Companion Tools:** Zero-dependency by default (including pure-Go HD MP4 DASH muxing), automatically enhanced when `ffmpeg` (optional mux fallback & `--extract-audio`), `yt-dlp` (`--ytdlp-fallback`), `exiftool` (`--embed-metadata`), or `whisper-cli` (`--transcribe`) are on `PATH`.
 - **Resumable & Race-Free:**
   - Folder downloads keep the SQLite search and update index in the user cache. A normal run rescans from the first page and reuses existing files.
   - Exact 64-bit Instagram `pk`/media ID preservation (`json.Number` decoding).

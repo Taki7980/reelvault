@@ -201,13 +201,15 @@ func (s *Store) RebuildFTSFromArchive(ctx context.Context, archiveDir, username 
 		}
 		rel, _ := filepath.Rel(archiveDir, path)
 		slashRel := filepath.ToSlash(rel)
+		parts := strings.Split(slashRel, "/")
+		if len(parts) >= 2 && strings.EqualFold(parts[0], ".meta") && !strings.EqualFold(parts[1], "metadata") {
+			return nil
+		}
 		sec := "posts"
-		if parts := strings.Split(slashRel, "/"); len(parts) > 0 {
-			if parts[0] == ".meta" && len(parts) >= 3 {
-				sec = parts[2]
-			} else {
-				sec = parts[0]
-			}
+		if len(parts) >= 3 && strings.EqualFold(parts[0], ".meta") {
+			sec = parts[2]
+		} else if len(parts) > 1 {
+			sec = parts[0]
 		}
 		transcript := ""
 		txtSib := strings.TrimSuffix(path, ".json") + ".txt"

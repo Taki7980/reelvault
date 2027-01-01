@@ -103,12 +103,16 @@ func ClassifyHTTP(status int, body string) Category {
 		return CatRateLimited
 	case 401, 403:
 		lower := strings.ToLower(body)
+		// Instagram also answers 401/403 when it only wants callers to slow down.
+		if containsAny(lower, "wait a few minutes", "try again later", "rate limit") {
+			return CatRateLimited
+		}
 		if containsAny(lower, "login", "session", "credential") {
 			return CatAuthRequired
 		}
 		return CatBlocked
 	}
-	if status >= 500 && status <= 504 {
+	if status >= 500 {
 		return CatTransient
 	}
 	if body != "" {
@@ -222,6 +226,9 @@ func IsRestriction(err error) bool {
 	}
 }
 
+// maxTransientBaseWait caps the first wait after an error that is not a rate limit.
+const maxTransientBaseWait = 3 * time.Second
+
 // RetryWithBackoff executes fn up to 1+maxRetries times (clamped to 0..MaxBoundedRetries).
 // It applies exponential backoff with +/-10% jitter between attempts, stops immediately
 // on non-retryable or restriction errors, and respects ctx cancellation.
@@ -254,7 +261,13 @@ func RetryWithBackoff(
 			return err
 		}
 
-		wait := computeBackoff(baseWait, attempt)
+		// Only a rate limit needs the full wait. A dropped connection or a server hiccup is
+		// usually over within seconds.
+		base := baseWait
+		if CategoryOf(err) != CatRateLimited {
+			base = min(base, maxTransientBaseWait)
+		}
+		wait := computeBackoff(base, attempt)
 		if onRetry != nil {
 			onRetry(attempt, wait, err)
 		}

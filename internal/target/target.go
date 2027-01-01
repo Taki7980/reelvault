@@ -11,12 +11,17 @@ import (
 )
 
 // Section name sets matching ReelVault conventions.
+//
+// "igtv" is not listed in AllSections: Instagram merged IGTV into posts and reels, so those
+// videos already arrive with "posts". ParseSections still accepts the name for old scripts.
 var (
-	AllSections           = []string{"profile", "posts", "reels", "stories", "highlights", "tagged", "igtv", "saved"}
+	AllSections           = []string{"profile", "posts", "reels", "reposts", "stories", "highlights", "tagged", "saved"}
 	PublicDefaultSections = []string{"profile", "posts", "reels"}
-	AuthDefaultSections   = []string{"profile", "posts", "reels", "stories", "highlights"}
-	AuthOnlySections      = []string{"stories", "highlights", "tagged", "igtv", "saved"}
+	AuthDefaultSections   = []string{"profile", "posts", "reels", "reposts", "stories", "highlights"}
+	AuthOnlySections      = []string{"reposts", "stories", "highlights", "tagged", "saved", legacyIGTV}
 )
+
+const legacyIGTV = "igtv"
 
 var (
 	handleRe    = regexp.MustCompile(`^[A-Za-z0-9_](?:[A-Za-z0-9_.]{0,28}[A-Za-z0-9_])?$`)
@@ -45,6 +50,8 @@ func IsAuthOnly(section string) bool {
 	return ok
 }
 
+const privateSuffixLen = 28
+
 const igBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
 // Kind classifies the parsed Instagram target.
@@ -54,6 +61,10 @@ const (
 	KindProfile Kind = "profile"
 	KindUserID  Kind = "userid"
 	KindMedia   Kind = "media"
+	// KindHighlight is a link to one highlight album. Its owner is only known after a request.
+	KindHighlight Kind = "highlight"
+	// KindShare is an app share link that redirects to the real post, reel or profile URL.
+	KindShare Kind = "share"
 )
 
 // MediaKind classifies a media target.
@@ -73,6 +84,8 @@ type Target struct {
 	UserID    int64
 	Shortcode string
 	MediaKind MediaKind
+	// HighlightID is the numeric album ID for KindHighlight.
+	HighlightID string
 }
 
 // ParseTarget parses an Instagram handle, numeric user ID, or URL into a Target.
@@ -169,10 +182,24 @@ func parseURLTarget(raw string) (Target, error) {
 		}, nil
 	}
 
-	// /stories/{user}/...
+	// /share/{id}, /share/p/{id}, /share/reel/{id}
+	if first == "share" {
+		if len(parts) < 2 {
+			return Target{}, fmt.Errorf("share link %q is incomplete", raw)
+		}
+		return Target{Kind: KindShare, Raw: u.String()}, nil
+	}
+
+	// /stories/{user}/... and /stories/highlights/{id}/
 	if first == "stories" {
 		if len(parts) < 2 {
 			return Target{}, fmt.Errorf("missing username in stories URL %q", raw)
+		}
+		if strings.EqualFold(parts[1], "highlights") {
+			if len(parts) < 3 || !digitsRe.MatchString(parts[2]) {
+				return Target{}, fmt.Errorf("missing highlight ID in URL %q", raw)
+			}
+			return Target{Kind: KindHighlight, Raw: raw, HighlightID: parts[2]}, nil
 		}
 		handle, err := ParseHandle(parts[1])
 		if err != nil {
@@ -200,10 +227,10 @@ func parseURLTarget(raw string) (Target, error) {
 	}
 
 	second := strings.ToLower(parts[1])
-	// /{user}/{reels|tagged|channel|feed|saved}
+	// /{user}/{reels|reposts|tagged|channel|feed|saved}
 	if len(parts) == 2 {
 		switch second {
-		case "reels", "tagged", "channel", "feed", "saved":
+		case "reels", "reposts", "tagged", "channel", "feed", "saved":
 			return Target{
 				Kind:     KindProfile,
 				Raw:      raw,
@@ -288,6 +315,10 @@ func ShortcodeToMediaID(shortcode string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Links to posts of private accounts carry a 28-character access suffix after the real code.
+	if len(sc) > privateSuffixLen {
+		sc = sc[:len(sc)-privateSuffixLen]
+	}
 	var id int64
 	for i := 0; i < len(sc); i++ {
 		idx := strings.IndexByte(igBase64Alphabet, sc[i])
@@ -347,8 +378,8 @@ func ParseSections(spec string) ([]string, error) {
 			}
 			continue
 		}
-		if _, ok := allSectionsSet[name]; !ok {
-			return nil, fmt.Errorf("unknown section %q", name)
+		if _, ok := allSectionsSet[name]; !ok && name != legacyIGTV {
+			return nil, fmt.Errorf("unknown section %q (use: %s, or all)", name, strings.Join(AllSections, ", "))
 		}
 		add(name)
 	}

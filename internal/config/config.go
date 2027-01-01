@@ -23,9 +23,11 @@ const (
 // Config stores persistent user preferences for ReelVault.
 // Never store raw cookie values or session tokens here — only CookiesFile path.
 type Config struct {
-	DefaultOutput    string   `json:"default_output"`
-	CookiesFile      string   `json:"cookies_file,omitempty"`
-	RecentTargets    []string `json:"recent_targets,omitempty"`
+	DefaultOutput string   `json:"default_output"`
+	CookiesFile   string   `json:"cookies_file,omitempty"`
+	RecentTargets []string `json:"recent_targets,omitempty"`
+	// Sections is what the user last chose to download. Empty means "use the defaults".
+	Sections         []string `json:"sections,omitempty"`
 	Watchlist        []string `json:"watchlist,omitempty"`
 	Mode             string   `json:"mode,omitempty"`
 	Layout           string   `json:"layout,omitempty"`

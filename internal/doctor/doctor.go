@@ -78,7 +78,12 @@ func Run(opts Options) []Check {
 	// 4. SQLite engine
 	checks = append(checks, checkSQLite())
 
-	// 5. Optional companion tools
+	// 5. Built-in MP4 muxer & optional companion tools
+	checks = append(checks, Check{
+		Name:   "MP4 Muxer",
+		Status: StatusOK,
+		Detail: "built-in pure-Go lossless DASH muxer (no FFmpeg required for HD Reels)",
+	})
 	checks = append(checks, checkFFmpeg(opts.FFmpegPath))
 	checks = append(checks, checkOptionalTool("yt-dlp", "yt-dlp", opts.YTDLPPath, "optional fallback engine"))
 	checks = append(checks, checkOptionalTool("ExifTool", "exiftool", opts.ExifToolPath, "optional EXIF/XMP embedding"))
@@ -180,7 +185,7 @@ func checkFFmpeg(configuredPath string) Check {
 		return Check{
 			Name:   "FFmpeg",
 			Status: StatusInfo,
-			Detail: "not found (optional)",
+			Detail: "not found (optional; only needed for --extract-audio)",
 		}
 	}
 	if _, err := os.Stat(path); err != nil {

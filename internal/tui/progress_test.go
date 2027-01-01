@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,62 +30,95 @@ func TestFormatRemainingText(t *testing.T) {
 	}
 }
 
-func TestRenderVaultBannerResponsive(t *testing.T) {
+func TestRenderDownloadViewProgressWaitingAndPending(t *testing.T) {
 	th := NewTheme(true)
-	wide := th.RenderVaultBanner(120, "1.0.0", "[AUTH]", "FFmpeg OK")
-	if !strings.Contains(wide, "REELVAULT") || !strings.Contains(wide, "Ctrl+C") {
-		t.Fatalf("wide banner missing expected vault art/text:\n%s", wide)
-	}
-	narrow := th.RenderVaultBanner(60, "1.0.0", "[PUBLIC]", "No FFmpeg")
-	if !strings.Contains(narrow, "ReelVault") || !strings.Contains(narrow, "Ctrl+C") {
-		t.Fatalf("narrow banner missing expected text:\n%s", narrow)
-	}
-}
+	bar := progress.New(progress.WithFillCharacters('━', '─'), progress.WithoutPercentage())
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 
-func TestRenderContextualProgress(t *testing.T) {
-	th := NewTheme(true)
-	p1 := progress.New()
-	p2 := progress.New()
 	ev := instagram.ProgressEvent{
 		Phase:          instagram.PhaseDownload,
 		Section:        "reels",
-		SectionIndex:   2,
-		SectionTotal:   3,
-		DoneItems:      58,
-		TotalItems:     100,
-		Downloaded:     44,
-		Skipped:        14,
+		DoneItems:      42,
+		TotalItems:     180,
+		Downloaded:     30,
+		Skipped:        12,
+		Pending:        3,
 		CurrentFile:    "2026-12-19_reel.mp4",
 		FileDoneBytes:  4 * 1024 * 1024,
 		FileTotalBytes: 8 * 1024 * 1024,
+		TotalBytes:     40 * 1024 * 1024,
 		SpeedBPS:       3 * 1024 * 1024,
-		ETA:            2 * time.Second,
 		Elapsed:        15 * time.Second,
 	}
-	out := RenderContextualProgress(th, p1, p2, ev, 90)
-	if !strings.Contains(out, "58.0% complete") {
-		t.Fatalf("missing remaining text:\n%s", out)
+	states := map[string]sectionProgress{
+		"posts": {Status: "done", Total: 120},
+		"reels": {Status: "active", Done: 42, Total: 180},
 	}
-	if !strings.Contains(out, "2026-12-19_reel.mp4") || !strings.Contains(out, "Saved") {
-		t.Fatalf("missing active file/stats:\n%s", out)
+	out := RenderDownloadView(th, bar, "@natgeo", ev, []string{"posts", "reels"}, states, now, false, false, 80, 24)
+	if !strings.Contains(out, "Reels  42 of 180") {
+		t.Fatalf("expected active section progress:\n%s", out)
+	}
+	if !strings.Contains(out, "3 to retry") {
+		t.Fatalf("expected pending retry count:\n%s", out)
+	}
+	if strings.Contains(out, "Failed") {
+		t.Fatalf("pending items must not be shown as failures:\n%s", out)
+	}
+	if !strings.Contains(out, "✓") || !strings.Contains(out, "done") {
+		t.Fatalf("expected completed section tick and done label:\n%s", out)
 	}
 
-	zipEv := instagram.ProgressEvent{
-		Phase:          instagram.PhaseZip,
-		Section:        "zip",
-		DoneItems:      5 * 1024 * 1024,
-		TotalItems:     10 * 1024 * 1024,
-		FileDoneBytes:  5 * 1024 * 1024,
-		FileTotalBytes: 10 * 1024 * 1024,
-		CurrentFile:    "creator.zip",
+	// PhaseWaiting live countdown (1m 20s)
+	waitEv := ev
+	waitEv.Phase = instagram.PhaseWaiting
+	waitEv.WaitUntil = now.Add(80 * time.Second)
+	waitOut := RenderDownloadView(th, bar, "@natgeo", waitEv, []string{"posts", "reels"}, states, now, false, false, 80, 24)
+	if !strings.Contains(waitOut, "Instagram asked us to slow down. Continuing in 1m 20s") {
+		t.Fatalf("expected PhaseWaiting countdown text:\n%s", waitOut)
 	}
-	zipOut := RenderContextualProgress(th, p1, p2, zipEv, 90)
-	if !strings.Contains(zipOut, "Packed") || !strings.Contains(zipOut, "5.0 MB / 10.0 MB") {
-		t.Fatalf("expected formatted Packed byte progress in zip phase:\n%s", zipOut)
+	if strings.Contains(strings.ToLower(waitOut), "error") {
+		t.Fatalf("PhaseWaiting must not be presented as an error:\n%s", waitOut)
+	}
+	if !strings.Contains(waitOut, "Esc") || !strings.Contains(waitOut, "stop") {
+		t.Fatalf("expected Esc stop hint during PhaseWaiting:\n%s", waitOut)
 	}
 }
 
-func TestPlainProgressSinkJSON(t *testing.T) {
+func TestThrottledSinkDoesNotBlockOrLeakWithEightWorkers(t *testing.T) {
+	sink := newThrottledSink(50 * time.Millisecond)
+
+	var wg sync.WaitGroup
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				sink.OnProgress(instagram.ProgressEvent{
+					Phase:     instagram.PhaseDownload,
+					Section:   "posts",
+					DoneItems: int64(i),
+				})
+			}
+		}(w)
+	}
+	wg.Wait()
+	sink.Close()
+
+	// Closing twice is safe and sending after close never panics or blocks.
+	sink.Close()
+	sink.OnProgress(instagram.ProgressEvent{Phase: instagram.PhaseDone})
+
+	// Draining channel terminates cleanly once closed.
+	count := 0
+	for range sink.Events() {
+		count++
+	}
+	if count > 2 {
+		t.Fatalf("expected coalesced channel to hold at most 1-2 buffered events, got %d", count)
+	}
+}
+
+func TestPlainProgressSinkJSONAndWaiting(t *testing.T) {
 	var buf bytes.Buffer
 	sink := NewPlainProgressSink(&buf, true, false)
 	sink.OnProgress(instagram.ProgressEvent{
@@ -93,6 +127,7 @@ func TestPlainProgressSinkJSON(t *testing.T) {
 		DoneItems:  25,
 		TotalItems: 100,
 		Downloaded: 25,
+		Pending:    2,
 		Message:    "ok",
 	})
 	var parsed map[string]any
@@ -101,5 +136,15 @@ func TestPlainProgressSinkJSON(t *testing.T) {
 	}
 	if parsed["remaining_text"] != "25.0% complete" {
 		t.Fatalf("unexpected remaining_text: %v", parsed["remaining_text"])
+	}
+
+	var plain bytes.Buffer
+	ps := NewPlainProgressSink(&plain, false, false)
+	ps.OnProgress(instagram.ProgressEvent{
+		Phase:     instagram.PhaseWaiting,
+		WaitUntil: time.Now().Add(45 * time.Second),
+	})
+	if !strings.Contains(plain.String(), "Instagram asked us to slow down.") {
+		t.Fatalf("expected waiting message in plain sink, got %q", plain.String())
 	}
 }

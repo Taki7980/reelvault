@@ -210,10 +210,10 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
             add("profile")
             if (p.includePosts) add("posts")
             if (p.includeReels) add("reels")
+            if (p.includeReposts && state.session.authenticated) add("reposts")
             if (p.includeStories && state.session.authenticated) add("stories")
             if (p.includeHighlights && state.session.authenticated) add("highlights")
             if (p.includeTagged && state.session.authenticated) add("tagged")
-            if (p.includeIgtv && state.session.authenticated) add("igtv")
         }.let { if (it.size == 1) listOf("profile", "posts", "reels") else it }
         targets.forEach { target ->
             VaultRepository.enqueue(
@@ -624,8 +624,25 @@ private fun NavSlot(
 }
 
 @Composable
+private fun rememberWaitingMessage(active: ActiveProgress): String {
+    var nowSec by remember(active.phase, active.waitUntilUnix) {
+        mutableStateOf(System.currentTimeMillis() / 1000L)
+    }
+    LaunchedEffect(active.phase, active.waitUntilUnix) {
+        while (active.phase == "waiting" && active.waitUntilUnix > nowSec) {
+            delay(1000L)
+            nowSec = System.currentTimeMillis() / 1000L
+        }
+    }
+    val secs = active.waitingSecondsRemaining(nowSec)
+    return "Instagram asked us to slow down. Continuing in $secs s"
+}
+
+@Composable
 private fun MiniActiveBar(active: ActiveProgress, onClick: () -> Unit, onCancel: () -> Unit) {
-    val isBackoff = active.message.contains("rate", true) || active.message.contains("retry", true)
+    val isWaiting = active.phase == "waiting"
+    val waitingText = if (isWaiting) rememberWaitingMessage(active) else ""
+    val isBackoff = isWaiting || active.message.contains("rate", true) || active.message.contains("retry", true)
     val accent = if (isBackoff) VaultTokens.Warn else VaultTokens.Accent
     Column(
         modifier = Modifier
@@ -655,13 +672,17 @@ private fun MiniActiveBar(active: ActiveProgress, onClick: () -> Unit, onCancel:
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val meta = buildString {
-                    if (active.section.isNotBlank()) append("${active.section} · ")
-                    if (active.totalItems > 0) append("${active.doneItems}/${active.totalItems}")
-                    else append(active.phase)
-                    if (active.speedBps > 0) append(" · ${formatSpeed(active.speedBps)}")
+                val meta = if (isWaiting) {
+                    waitingText
+                } else {
+                    buildString {
+                        if (active.section.isNotBlank()) append("${active.section} · ")
+                        if (active.totalItems > 0) append("${active.doneItems}/${active.totalItems}")
+                        else append(active.phase)
+                        if (active.speedBps > 0) append(" · ${formatSpeed(active.speedBps)}")
+                    }
                 }
-                Text(meta, style = VaultTokens.MonoTabular, maxLines = 1)
+                Text(meta, style = VaultTokens.MonoTabular, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             IconButton(onClick = onCancel, modifier = Modifier.size(32.dp)) {
                 Icon(Icons.Rounded.Close, "Cancel", tint = VaultTokens.InkSecondary, modifier = Modifier.size(18.dp))
@@ -842,7 +863,7 @@ private fun MediaGridView(
     var sortMode by remember { mutableStateOf("Newest") }
     val sectionFilters = remember(items) {
         val extras = items.map { it.section.lowercase(Locale.US) }
-            .filter { it in setOf("stories", "highlights", "tagged", "igtv") }
+            .filter { it in setOf("reposts", "stories", "highlights", "tagged", "igtv") }
             .distinct()
             .sorted()
             .map { it.replaceFirstChar { c -> c.uppercase(Locale.US) } }
@@ -1035,11 +1056,14 @@ private fun QueueView(
     ) {
         if (active.isActive) {
             item {
+                val isWaiting = active.phase == "waiting"
+                val waitingText = if (isWaiting) rememberWaitingMessage(active) else ""
+                val tint = if (isWaiting) VaultTokens.Warn else VaultTokens.Accent
                 Surface(
                     modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenActive),
                     color = VaultTokens.Elevated,
                     shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(0.5.dp, VaultTokens.Accent.copy(alpha = 0.5f))
+                    border = BorderStroke(0.5.dp, tint.copy(alpha = 0.5f))
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text("ACTIVE · ${active.target}", color = VaultTokens.InkPrimary, fontWeight = FontWeight.SemiBold)
@@ -1047,12 +1071,12 @@ private fun QueueView(
                         LinearProgressIndicator(
                             progress = { (active.donePercent / 100.0).toFloat().coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth(),
-                            color = VaultTokens.Accent,
+                            color = tint,
                             trackColor = VaultTokens.Hairline
                         )
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "${active.section} · ${active.doneItems}/${active.totalItems} · ${formatSpeed(active.speedBps)}",
+                            if (isWaiting) waitingText else "${active.section} · ${active.doneItems}/${active.totalItems} · ${formatSpeed(active.speedBps)}",
                             style = VaultTokens.MonoTabular
                         )
                     }
@@ -1232,10 +1256,10 @@ private fun CaptureSheetContent(
             val parts = buildList {
                 if (prefs.includePosts) add("Posts")
                 if (prefs.includeReels) add("Reels")
+                if (prefs.includeReposts && isAuthed) add("Reposts")
                 if (prefs.includeStories && isAuthed) add("Stories")
                 if (prefs.includeHighlights && isAuthed) add("Highlights")
                 if (prefs.includeTagged && isAuthed) add("Tagged")
-                if (prefs.includeIgtv && isAuthed) add("IGTV")
             }
             append(if (parts.isEmpty()) "Posts + Reels" else parts.joinToString(" + "))
             if (prefs.mediaFilter != "all") append(" · ${prefs.mediaFilter}")
@@ -1264,11 +1288,11 @@ private fun CaptureSheetContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SectionToggleChip("Posts", prefs.includePosts) { v -> onUpdatePrefs { it.copy(includePosts = v) } }
-                SectionToggleChip("Reels & Trial", prefs.includeReels) { v -> onUpdatePrefs { it.copy(includeReels = v) } }
+                SectionToggleChip("Reels (incl. trial)", prefs.includeReels) { v -> onUpdatePrefs { it.copy(includeReels = v) } }
+                SectionToggleChip("Reposts", prefs.includeReposts, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeReposts = v) } }
                 SectionToggleChip("Stories", prefs.includeStories, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeStories = v) } }
                 SectionToggleChip("Highlights", prefs.includeHighlights, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeHighlights = v) } }
                 SectionToggleChip("Tagged", prefs.includeTagged, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeTagged = v) } }
-                SectionToggleChip("IGTV", prefs.includeIgtv, enabled = isAuthed) { v -> onUpdatePrefs { it.copy(includeIgtv = v) } }
             }
             ChipRow("Media Type", listOf("all", "photos", "videos"), prefs.mediaFilter) { v ->
                 onUpdatePrefs { it.copy(mediaFilter = v) }
@@ -1311,7 +1335,7 @@ private fun CaptureSheetContent(
                 onUpdatePrefs { it.copy(mode = v) }
             }
             Text(
-                "Trial reels are included automatically when visible to your signed-in account or pasted as a direct reel link.",
+                "Trial reels are included with Reels when Instagram shows them to your account or when you paste a direct link.",
                 color = VaultTokens.InkTertiary,
                 fontSize = 11.sp,
                 modifier = Modifier.padding(top = 4.dp)
@@ -1347,14 +1371,20 @@ private fun ActiveJobSheet(
             .padding(horizontal = 20.dp)
             .padding(bottom = 28.dp)
     ) {
+        val isWaiting = active.phase == "waiting"
+        val waitingText = if (isWaiting) rememberWaitingMessage(active) else ""
         Text(active.target.ifBlank { "Archive Job" }, color = VaultTokens.InkPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(4.dp))
-        Text(active.message.ifBlank { "Working…" }, color = VaultTokens.InkSecondary, fontSize = 13.sp)
+        Text(
+            if (isWaiting) waitingText else active.message.ifBlank { "Working..." },
+            color = if (isWaiting) VaultTokens.Warn else VaultTokens.InkSecondary,
+            fontSize = 13.sp
+        )
         Spacer(Modifier.height(14.dp))
         LinearProgressIndicator(
             progress = { (active.donePercent / 100.0).toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-            color = VaultTokens.Accent,
+            color = if (isWaiting) VaultTokens.Warn else VaultTokens.Accent,
             trackColor = VaultTokens.Elevated
         )
         Spacer(Modifier.height(12.dp))
@@ -1426,7 +1456,7 @@ private fun SessionAndSettingsSheet(
                     )
                     Text(
                         if (session.authenticated) "User ID ${session.userId} · Keystore encrypted"
-                        else "Sign in for reels, stories, highlights & private accounts",
+                        else "Sign in for reposts, stories, highlights, and private accounts",
                         color = VaultTokens.InkSecondary,
                         fontSize = 12.sp
                     )
@@ -1458,8 +1488,11 @@ private fun SessionAndSettingsSheet(
         ToggleRow("Include Posts", prefs.includePosts) { v ->
             onUpdatePrefs { it.copy(includePosts = v) }
         }
-        ToggleRow("Include Reels & Trial Reels", prefs.includeReels) { v ->
+        ToggleRow("Include Reels (incl. trial when shown)", prefs.includeReels) { v ->
             onUpdatePrefs { it.copy(includeReels = v) }
+        }
+        ToggleRow("Include Reposts (Signed in)", prefs.includeReposts) { v ->
+            onUpdatePrefs { it.copy(includeReposts = v) }
         }
         ToggleRow("Include Stories (Signed in)", prefs.includeStories) { v ->
             onUpdatePrefs { it.copy(includeStories = v) }
@@ -1469,9 +1502,6 @@ private fun SessionAndSettingsSheet(
         }
         ToggleRow("Include Tagged (Signed in)", prefs.includeTagged) { v ->
             onUpdatePrefs { it.copy(includeTagged = v) }
-        }
-        ToggleRow("Include IGTV (Signed in)", prefs.includeIgtv) { v ->
-            onUpdatePrefs { it.copy(includeIgtv = v) }
         }
         ToggleRow("Dedupe Duplicate Reels", prefs.dedupeReels) { v ->
             onUpdatePrefs { it.copy(dedupeReels = v) }

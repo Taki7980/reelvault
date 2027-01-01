@@ -84,8 +84,11 @@ func Scan(ctx context.Context, root string, opts Options) (Report, error) {
 		if layout.IsTempFile(name) || !layout.IsImageFile(name) {
 			return nil
 		}
-		lower := strings.ToLower(filepath.ToSlash(path))
-		if strings.Contains(lower, "/thumbnails/") || strings.Contains(lower, "/metadata/") {
+		lower := strings.ToLower(strings.ReplaceAll(path, `\`, `/`))
+		if strings.HasPrefix(lower, ".meta/") || strings.Contains(lower, "/.meta/") || strings.Contains(lower, "/thumbnails/") || strings.Contains(lower, "/metadata/") {
+			return nil
+		}
+		if in, ok := layout.ParseItemName(name); ok && in.Thumb {
 			return nil
 		}
 		paths = append(paths, path)
@@ -325,12 +328,40 @@ func applyGroup(grp DuplicateGroup, removeOnly bool) int {
 }
 
 func sameCarouselDir(a, b string) bool {
-	da := filepath.ToSlash(filepath.Dir(a))
-	db := filepath.ToSlash(filepath.Dir(b))
+	da := strings.ReplaceAll(filepath.Dir(a), `\`, `/`)
+	db := strings.ReplaceAll(filepath.Dir(b), `\`, `/`)
 	if da != db {
 		return false
 	}
-	return strings.Contains(strings.ToLower(da), "/carousels/")
+	if strings.Contains(strings.ToLower(da), "/carousels/") {
+		return true
+	}
+	// Clean and flat layout carousel slides: same date_id key with distinct slide numbers.
+	na, okA := layout.ParseItemName(filepath.Base(a))
+	nb, okB := layout.ParseItemName(filepath.Base(b))
+	if okA && okB && na.Key() == nb.Key() && na.Slide != "" && nb.Slide != "" && na.Slide != nb.Slide {
+		return true
+	}
+	// Old clean layout carousel folder: <date>_<postID>/01.jpg, 02.jpg.
+	if nd, ok := layout.ParseItemName(filepath.Base(da)); ok && nd.Slide == "" && nd.Mark == "" && !nd.Thumb {
+		if isSlideFileName(filepath.Base(a)) && isSlideFileName(filepath.Base(b)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSlideFileName(name string) bool {
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if len(stem) < 2 || len(stem) > 3 {
+		return false
+	}
+	for _, r := range stem {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func sameFile(a, b string) bool {

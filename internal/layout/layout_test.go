@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestMediaDestPath(t *testing.T) {
@@ -144,7 +145,7 @@ func TestCleanLayoutAndCatalogJSON(t *testing.T) {
 		t.Fatalf("unexpected clean photo path: %q", pPhoto)
 	}
 	pCarousel := MediaDestPathWithLayout(root, "posts", LayoutClean, ts, "222", "222", 2, 3, ".jpg", false, "")
-	if !strings.HasSuffix(pCarousel, filepath.Join("posts", "2026-04-12_09-30-15_222", "02.jpg")) {
+	if !strings.HasSuffix(pCarousel, filepath.Join("posts", "2026-04-12_09-30-15_222_02.jpg")) {
 		t.Fatalf("unexpected clean carousel path: %q", pCarousel)
 	}
 	pThumb := MediaDestPathWithLayout(root, "reels", LayoutClean, ts, "333", "333", 1, 1, ".jpg", true, "")
@@ -180,6 +181,107 @@ func TestCleanLayoutAndCatalogJSON(t *testing.T) {
 	}
 	if stats.TotalPhotos != 1 || stats.TotalMedia != 1 {
 		t.Fatalf("expected 1 photo (excluding .meta thumb), got photos=%d media=%d", stats.TotalPhotos, stats.TotalMedia)
+	}
+}
+
+func TestCleanLayoutPutsEveryFileDirectlyInItsSectionFolder(t *testing.T) {
+	ts := time.Date(2026, 4, 12, 9, 30, 15, 0, time.UTC)
+	tests := []struct {
+		name string
+		p    Placement
+		want string
+	}{
+		{"carousel slide", Placement{Section: "posts", PostID: "1", MediaID: "9", SlideIndex: 3, SlideCount: 10}, "posts/2026-04-12_09-30-15_1_03.jpg"},
+		{"trial reel", Placement{Section: "reels", PostID: "1", MediaID: "1", Ext: "mp4", Mark: "trial"}, "reels/2026-04-12_09-30-15_1_trial.mp4"},
+		{"repost slide", Placement{Section: "reposts", PostID: "1", SlideIndex: 1, SlideCount: 2, Mark: "from-nasa.gov"}, "reposts/2026-04-12_09-30-15_1_01_from-nasa.gov.jpg"},
+		{"highlight", Placement{Section: "highlights", PostID: "1", MediaID: "1", Mark: "Rome / 2026 \u2764", HighlightDir: "ignored"}, "highlights/2026-04-12_09-30-15_1_Rome_2026_\u2764.jpg"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.p.Mode, tc.p.TakenAt = LayoutClean, ts
+			if got := filepath.ToSlash(MediaPath("root", tc.p)); got != "root/"+tc.want {
+				t.Fatalf("got %q, want %q", got, "root/"+tc.want)
+			}
+		})
+	}
+}
+
+func TestLongMarksAreCutBetweenCharacters(t *testing.T) {
+	got := filepath.Base(MediaPath("root", Placement{Section: "highlights", Mode: LayoutClean, PostID: "1", Mark: "a" + strings.Repeat("\u2764", 40)}))
+	if !utf8.ValidString(got) {
+		t.Fatalf("file name is not valid UTF-8: %q", got)
+	}
+}
+
+func TestParseItemName(t *testing.T) {
+	const pre = "2026-04-12_09-30-15_"
+	tests := map[string]ItemName{
+		pre + "123.jpg":                     {ID: "123"},
+		pre + "123p.jpg":                    {ID: "123", Thumb: true},
+		pre + "123_02.jpg":                  {ID: "123", Slide: "02"},
+		pre + "123_02p.jpg":                 {ID: "123", Slide: "02", Thumb: true},
+		pre + "123_trial.mp4":               {ID: "123", Mark: "trial"},
+		pre + "123_02_from-nasa.gov.mp4":    {ID: "123", Slide: "02", Mark: "from-nasa.gov"},
+		pre + "123_2024_trip.mp4":           {ID: "123", Mark: "2024_trip"},
+		pre + "123_18th_birthday.mp4":       {ID: "123", Mark: "18th_birthday"},
+		"0000-00-00_00-00-00_123_trial.mp4": {Date: "0000-00-00_00-00-00", ID: "123", Mark: "trial"},
+	}
+	for name, want := range tests {
+		if want.Date == "" {
+			want.Date = "2026-04-12_09-30-15"
+		}
+		got, ok := ParseItemName(name)
+		if !ok || got != want {
+			t.Errorf("ParseItemName(%q) = %+v, %v; want %+v", name, got, ok, want)
+		}
+	}
+	if _, ok := ParseItemName("holiday.jpg"); ok {
+		t.Error("a file ReelVault did not name must not parse")
+	}
+}
+
+func TestFlattenCleanLayoutUpgradesOldArchive(t *testing.T) {
+	dir := t.TempDir()
+	const day = "2026-04-12_09-30-15_"
+	mustWrite(t, filepath.Join(dir, "posts", day+"222", "01.jpg"), "slide1")
+	mustWrite(t, filepath.Join(dir, "posts", day+"222", "02.mp4"), "slide2")
+	mustWrite(t, filepath.Join(dir, "highlights", "01_Rome", day+"333.mp4"), "clip")
+	mustWrite(t, filepath.Join(dir, "highlights", "01_Rome", "title.txt"), "Rome")
+	mustWrite(t, filepath.Join(dir, "highlights", "01_Rome", "cover.jpg"), "cover")
+	mustWrite(t, filepath.Join(dir, "posts", "my own folder", "note.txt"), "mine")
+	// A newer copy already sits at the new location and must survive untouched.
+	mustWrite(t, filepath.Join(dir, "posts", day+"444", "01.jpg"), "old")
+	mustWrite(t, filepath.Join(dir, "posts", day+"444_01.jpg"), "new")
+
+	moved, err := FlattenCleanLayout(dir)
+	if err != nil {
+		t.Fatalf("flatten: %v", err)
+	}
+	if got := moved["posts/"+day+"222/01.jpg"]; got != "posts/"+day+"222_01.jpg" {
+		t.Errorf("moved map has %q for slide 1", got)
+	}
+	for rel, want := range map[string]string{
+		"posts/" + day + "222_01.jpg":             "slide1",
+		"posts/" + day + "222_02.mp4":             "slide2",
+		"highlights/" + day + "333_Rome.mp4":      "clip",
+		"posts/my own folder/note.txt":            "mine",
+		"posts/" + day + "444_01.jpg":             "new",
+		"posts/" + day + "444/01.jpg":             "old",
+		".meta/thumbnails/highlights/01_Rome.jpg": "cover",
+	} {
+		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil || string(b) != want {
+			t.Errorf("%s = %q, %v; want %q", rel, b, err, want)
+		}
+	}
+	for _, gone := range []string{"posts/" + day + "222", "highlights/01_Rome"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(gone))); !os.IsNotExist(err) {
+			t.Errorf("empty folder %s should be gone (err=%v)", gone, err)
+		}
+	}
+	again, err := FlattenCleanLayout(dir)
+	if err != nil || len(again) != 0 {
+		t.Errorf("second run moved %v, err %v; want nothing", again, err)
 	}
 }
 

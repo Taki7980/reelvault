@@ -122,3 +122,42 @@ func TestScanDoesNotGroupDistinctSameCarouselSlides(t *testing.T) {
 		t.Fatalf("expected 1 exact sha256 dup inside carousel, got %+v", repExact)
 	}
 }
+
+func TestScanCleanLayoutAndOldCarouselFolderSlidesNotGroupedByPHash(t *testing.T) {
+	root := t.TempDir()
+	cleanPosts := filepath.Join(root, "posts")
+	oldCarousel := filepath.Join(root, "posts", "2025-11-11_10-00-00_55555")
+	if err := os.MkdirAll(oldCarousel, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	metaThumbDir := filepath.Join(root, ".meta", "thumbnails", "posts")
+	if err := os.MkdirAll(metaThumbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean layout carousel slides (different quality -> same pHash, different SHA-256).
+	writeTestJPEG(t, filepath.Join(cleanPosts, "2025-10-10_12-00-00_12345_01.jpg"), 160, 160, 95)
+	writeTestJPEG(t, filepath.Join(cleanPosts, "2025-10-10_12-00-00_12345_02.jpg"), 160, 160, 55)
+	// Thumbnail inside .meta must be ignored.
+	writeTestJPEG(t, filepath.Join(metaThumbDir, "2025-10-10_12-00-00_12345_01p.jpg"), 160, 160, 95)
+
+	rep, err := Scan(context.Background(), cleanPosts, Options{MaxDistance: 6, Apply: false})
+	if err != nil {
+		t.Fatalf("Scan clean carousel failed: %v", err)
+	}
+	if rep.TotalDupes != 0 {
+		t.Fatalf("expected 0 pHash duplicates for clean carousel slides, got %+v", rep)
+	}
+
+	// Old clean carousel folder slides (different quality -> same pHash, different SHA-256).
+	writeTestJPEG(t, filepath.Join(oldCarousel, "01.jpg"), 160, 160, 95)
+	writeTestJPEG(t, filepath.Join(oldCarousel, "02.jpg"), 160, 160, 55)
+
+	repOld, err := Scan(context.Background(), oldCarousel, Options{MaxDistance: 6, Apply: false})
+	if err != nil {
+		t.Fatalf("Scan old carousel folder failed: %v", err)
+	}
+	if repOld.TotalDupes != 0 {
+		t.Fatalf("expected 0 pHash duplicates for old carousel folder slides, got %+v", repOld)
+	}
+}

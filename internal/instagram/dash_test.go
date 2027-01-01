@@ -1,6 +1,10 @@
 package instagram
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -46,15 +50,44 @@ func TestShouldPreferDASH(t *testing.T) {
 		Primary:      MediaVariant{URL: "https://cdn.example/prog720.mp4", Width: 720, Height: 1280, IsVideo: true},
 		DashManifest: sampleMPD,
 	}
-	if _, _, ok := shouldPreferDASH(sl, ""); ok {
-		t.Fatal("must not prefer DASH when ffmpeg path is empty")
+	// Pure-Go mp4mux handles DASH without FFmpeg.
+	if v, a, ok := shouldPreferDASH(sl, ""); !ok || v.Height != 1920 || a.Bandwidth != 128000 {
+		t.Fatalf("expected DASH 1080p preferred without ffmpeg, got ok=%v v=%+v a=%+v", ok, v, a)
 	}
 	if v, a, ok := shouldPreferDASH(sl, "ffmpeg"); !ok || v.Height != 1920 || a.Bandwidth != 128000 {
 		t.Fatalf("expected DASH 1080p preferred over progressive 720p, got ok=%v v=%+v a=%+v", ok, v, a)
 	}
 	sl.Primary.Width = 1080
 	sl.Primary.Height = 1920
-	if _, _, ok := shouldPreferDASH(sl, "ffmpeg"); ok {
+	if _, _, ok := shouldPreferDASH(sl, ""); ok {
 		t.Fatal("must keep progressive MP4 when resolution matches")
+	}
+}
+
+func TestDownloadAndMuxDASHNeverSilentlyDropsAudio(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v.mp4":
+			_, _ = w.Write([]byte("video-bytes"))
+		case "/a.m4a":
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
+	dest := filepath.Join(t.TempDir(), "out.mp4")
+	_, err := cl.downloadAndMuxDASH(
+		context.Background(),
+		"",
+		DASHStream{URL: srv.URL + "/v.mp4", IsVideo: true},
+		DASHStream{URL: srv.URL + "/a.m4a", IsAudio: true},
+		dest,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "audio") {
+		t.Fatalf("expected audio download error instead of silent video, got %v", err)
 	}
 }

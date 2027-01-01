@@ -549,3 +549,146 @@ func TestAuthGraphQLFallbackSticksAcrossPages(t *testing.T) {
 		t.Fatalf("expected restHits=1 gqlHits=2, got rest=%d gql=%d", restHits, gqlHits)
 	}
 }
+
+func TestSyncSingleReelUsesReelDetailPath(t *testing.T) {
+	var hitReelPage int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/reel/TRIAL1/":
+			atomic.AddInt32(&hitReelPage, 1)
+			payload := fmt.Sprintf(
+				`<html><body><script type="application/json">{"result":{"data":{"xdt_api__v1__media__shortcode__web_info":{"items":[{"pk":"9001","code":"TRIAL1","media_type":2,"product_type":"clips","is_trial":true,"user":{"pk":"77","username":"creator"},"video_versions":[{"url":"%s/media/trial.mp4","width":1080,"height":1920}]}]}}}}</script></body></html>`,
+				srv.URL,
+			)
+			_, _ = w.Write([]byte(payload))
+		case "/media/trial.mp4":
+			_, _ = w.Write([]byte("mp4-trial-data"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tgt, err := target.ParseTarget("https://www.instagram.com/reel/TRIAL1/")
+	if err != nil {
+		t.Fatalf("ParseTarget: %v", err)
+	}
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
+	res, err := cl.SyncTarget(context.Background(), tgt, SyncOptions{
+		OutputDir:  t.TempDir(),
+		MaxWorkers: 1,
+		NoGallery:  true,
+		NoMetadata: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("SyncTarget: %v", err)
+	}
+	if atomic.LoadInt32(&hitReelPage) != 1 {
+		t.Fatalf("expected /reel/TRIAL1/ to be fetched once, got %d", hitReelPage)
+	}
+	if !res.Complete || res.Downloaded != 1 {
+		t.Fatalf("expected complete single-reel download, got complete=%v downloaded=%d errors=%v", res.Complete, res.Downloaded, res.SectionErrors)
+	}
+}
+
+func TestParseRepostsPageAndTrialMetadata(t *testing.T) {
+	doc := map[string]any{
+		"data": map[string]any{
+			"fetch__XDTUserDict": map[string]any{
+				"user_reposts_timeline": map[string]any{
+					"repost_next_max_id":    "cur2",
+					"repost_more_available": true,
+					"items": []any{
+						map[string]any{
+							"node": map[string]any{
+								"media": map[string]any{
+									"pk":               "777",
+									"code":             "REP1",
+									"is_repost":        true,
+									"media_type":       2,
+									"user":             map[string]any{"username": "orig_author"},
+									"trial_clips_info": map[string]any{"enabled": true},
+									"video_versions":   []any{map[string]any{"url": "https://cdn.example/r.mp4", "width": 1080, "height": 1920}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	items, next, more, valid := parseFeedPage(doc, "reposts")
+	if !valid || !more || next != "cur2" || len(items) != 1 {
+		t.Fatalf("unexpected reposts page: valid=%v more=%v next=%q len=%d", valid, more, next, len(items))
+	}
+	if !items[0].IsTrial || items[0].OwnerUser != "orig_author" {
+		t.Fatalf("expected trial flag and owner, got %+v", items[0])
+	}
+}
+
+func TestResolveShareURLAndRetryRefresh(t *testing.T) {
+	var expiredHits, freshHits int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/share/reel/XYZ/":
+			http.Redirect(w, r, "/reel/TRIAL2/", http.StatusFound)
+		case "/reel/TRIAL2/":
+			urlPath := "/media/old.mp4"
+			if atomic.LoadInt32(&expiredHits) > 0 {
+				urlPath = "/media/fresh.mp4"
+			}
+			payload := fmt.Sprintf(
+				`<html><body><script type="application/json">{"result":{"data":{"xdt_api__v1__media__shortcode__web_info":{"items":[{"pk":"9002","code":"TRIAL2","media_type":2,"product_type":"clips","is_trial":true,"user":{"pk":"77","username":"creator"},"video_versions":[{"url":"%s%s","width":1080,"height":1920}]}]}}}}</script></body></html>`,
+				srv.URL, urlPath,
+			)
+			_, _ = w.Write([]byte(payload))
+		case "/media/old.mp4":
+			atomic.AddInt32(&expiredHits, 1)
+			http.Error(w, "expired", http.StatusGone)
+		case "/media/fresh.mp4":
+			atomic.AddInt32(&freshHits, 1)
+			_, _ = w.Write([]byte("fresh-mp4-data"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tgt, err := target.ParseTarget("https://www.instagram.com/share/reel/XYZ/")
+	if err != nil {
+		t.Fatalf("ParseTarget: %v", err)
+	}
+	sink := &sliceSink{}
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, MaxRetries: 0})
+	res, err := cl.SyncTarget(context.Background(), tgt, SyncOptions{
+		OutputDir:  t.TempDir(),
+		MaxWorkers: 1,
+		MaxRetries: 1,
+		RetryWait:  10 * time.Millisecond,
+		Layout:     "clean",
+		NoGallery:  true,
+		NoMetadata: true,
+	}, sink)
+	if err != nil {
+		t.Fatalf("SyncTarget: %v", err)
+	}
+	if !res.Complete || res.Downloaded != 1 || res.Failed != 0 {
+		t.Fatalf("expected retry refresh success, got %+v", res)
+	}
+	if atomic.LoadInt32(&expiredHits) != 1 || atomic.LoadInt32(&freshHits) != 1 {
+		t.Fatalf("expected old=1 fresh=1, got old=%d fresh=%d", expiredHits, freshHits)
+	}
+	sawWaiting := false
+	sink.mu.Lock()
+	for _, ev := range sink.events {
+		if ev.Phase == PhaseWaiting && ev.Pending == 1 && !ev.WaitUntil.IsZero() {
+			sawWaiting = true
+		}
+	}
+	sink.mu.Unlock()
+	if !sawWaiting {
+		t.Fatal("expected PhaseWaiting progress event with WaitUntil and Pending=1")
+	}
+}

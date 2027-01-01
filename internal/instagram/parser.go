@@ -81,6 +81,37 @@ func ParseFeedResponse(doc map[string]any, section string) (items []MediaItem, n
 }
 
 func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextCursor string, moreAvailable, valid bool) {
+	if section == "reposts" {
+		if tl := nestedMap(doc, "data", "fetch__XDTUserDict", "user_reposts_timeline"); tl != nil {
+			valid = true
+			nextCursor = asString(tl["repost_next_max_id"])
+			if tl["repost_more_available"] != nil {
+				moreAvailable = asBool(tl["repost_more_available"])
+			} else {
+				moreAvailable = nextCursor != ""
+			}
+			for _, candidate := range [][]any{asSlice(tl["items"]), asSlice(tl["edges"])} {
+				for _, entry := range candidate {
+					m := asMap(entry)
+					if m == nil {
+						continue
+					}
+					if node := nestedMap(m, "node", "media"); node != nil {
+						m = node
+					} else if inner := nestedMap(m, "media"); inner != nil {
+						m = inner
+					} else if node := nestedMap(m, "node"); node != nil {
+						m = node
+					}
+					if item, ok := ParseMediaNode(m, section); ok {
+						items = append(items, item)
+					}
+				}
+			}
+			return items, nextCursor, moreAvailable, valid
+		}
+	}
+
 	// REST v1 items array (posts, usertags, saved, clips)
 	rawItems := asSlice(doc["items"])
 	if len(rawItems) == 0 {
@@ -97,7 +128,7 @@ func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextC
 			continue
 		}
 		// /clips/user/ wraps items in {"media": {...}}
-		if asBool(m["is_repost"]) || asBool(m["is_reshare"]) {
+		if section != "reposts" && (asBool(m["is_repost"]) || asBool(m["is_reshare"])) {
 			continue
 		}
 		if inner := nestedMap(m, "media"); inner != nil {
@@ -153,7 +184,7 @@ func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextC
 				if node == nil {
 					continue
 				}
-				if asBool(node["is_repost"]) || asBool(node["is_reshare"]) {
+				if section != "reposts" && (asBool(node["is_repost"]) || asBool(node["is_reshare"])) {
 					continue
 				}
 				if inner := nestedMap(node, "media"); inner != nil {
@@ -255,7 +286,7 @@ func ParseReelsMedia(doc map[string]any, section, highlightID string) []MediaIte
 
 // ParseMediaNode normalizes either a REST v1 or GraphQL media node into a MediaItem.
 func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
-	if m == nil || asBool(m["is_repost"]) || asBool(m["is_reshare"]) {
+	if m == nil || (section != "reposts" && (asBool(m["is_repost"]) || asBool(m["is_reshare"]))) {
 		return MediaItem{}, false
 	}
 	postID := firstNonEmpty(idString(m["pk"]), idString(m["id"]))
@@ -306,7 +337,10 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 		isPinned = true
 	}
 
-	isTrial := asBool(m["is_trial"]) || len(asMap(m["trial_params"])) > 0
+	isTrial := asBool(m["is_trial"]) ||
+		len(asMap(m["trial_params"])) > 0 ||
+		len(asMap(m["trial_clips_info"])) > 0 ||
+		len(nestedMap(m, "clips_metadata", "trial_params")) > 0
 
 	item := MediaItem{
 		Section:     section,

@@ -19,12 +19,14 @@ import (
 )
 
 const (
-	docIDCacheTTL      = 12 * time.Hour
-	authQueryPosts     = "PolarisProfilePostsTabContentQuery_connection"
-	authQueryReels     = "PolarisProfileReelsTabContentQuery_connection"
-	authQueryStories   = "PolarisStoriesV3ReelPageGalleryQuery"
-	authQueryHighlight = "PolarisStoriesV3HighlightsPageQuery"
-	authQueryProfile   = "PolarisProfilePageContentQuery"
+	docIDCacheTTL        = 12 * time.Hour
+	authQueryPosts       = "PolarisProfilePostsTabContentQuery_connection"
+	authQueryReels       = "PolarisProfileReelsTabContentQuery_connection"
+	authQueryStories     = "PolarisStoriesV3ReelPageGalleryQuery"
+	authQueryHighlight   = "PolarisStoriesV3HighlightsPageQuery"
+	authQueryProfile     = "PolarisProfilePageContentQuery"
+	authQueryReposts     = "PolarisProfileRepostsTabContentQuery"
+	authQueryRepostsMore = "PolarisProfileRepostsTabContentRefetchQuery"
 )
 
 var (
@@ -405,4 +407,32 @@ func (c *Client) FetchAuthStoriesGraphQL(ctx context.Context, userID int64, user
 		"reel_ids": []string{fmt.Sprintf("%d", userID)},
 	}
 	return c.PostAuthGraphQL(ctx, authQueryStories, c.baseURL+"/stories/"+url.PathEscape(username)+"/", vars)
+}
+
+// FetchAuthRepostsPage fetches one page of a profile's Reposts tab via authenticated Polaris GraphQL.
+func (c *Client) FetchAuthRepostsPage(ctx context.Context, userID int64, username, cursor string) (map[string]any, error) {
+	queryName := authQueryReposts
+	if cursor != "" {
+		queryName = authQueryRepostsMore
+	}
+	if !c.hasAuthQuery(queryName) {
+		if _, err := c.ensureAuthSession(ctx, username); err != nil {
+			return nil, err
+		}
+	}
+	vars := map[string]any{
+		"__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider":      false,
+		"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": false,
+	}
+	if cursor == "" {
+		vars["user_id"] = fmt.Sprintf("%d", userID)
+	} else {
+		vars["id"] = fmt.Sprintf("%d", userID)
+		vars["max_id"] = cursor
+	}
+	referer := c.baseURL + "/"
+	if username != "" {
+		referer = c.baseURL + "/" + url.PathEscape(username) + "/reposts/"
+	}
+	return c.PostAuthGraphQL(ctx, queryName, referer, vars)
 }

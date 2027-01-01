@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/Taki7980/reelvault/internal/instagram"
 	"github.com/Taki7980/reelvault/internal/store"
 	"github.com/Taki7980/reelvault/internal/target"
 )
@@ -159,6 +161,119 @@ func TestBeginContextSequenceSafetyAndURLParse(t *testing.T) {
 	}
 	if parsed.Kind != target.KindProfile || parsed.Username != "888_afreen_khan" {
 		t.Fatalf("unexpected parsed target: %+v", parsed)
+	}
+}
+
+type captureListener struct {
+	events []string
+}
+
+func (c *captureListener) OnProgress(eventJSON string) {
+	c.events = append(c.events, eventJSON)
+}
+
+func TestParseSyncSectionsValidation(t *testing.T) {
+	got, err := parseSyncSections([]string{"posts", "reposts", "igtv", "reposts"}, true)
+	if err != nil {
+		t.Fatalf("expected reposts and legacy igtv accepted, got err: %v", err)
+	}
+	if len(got) != 3 || got[0] != "posts" || got[1] != "reposts" || got[2] != "igtv" {
+		t.Fatalf("unexpected parsed sections: %v", got)
+	}
+	if _, err := parseSyncSections([]string{"posts", "not_a_section"}, true); err == nil {
+		t.Fatal("expected unknown section error")
+	}
+	defaults, err := parseSyncSections(nil, true)
+	if err != nil || len(defaults) == 0 {
+		t.Fatalf("expected default sections when empty, got %v err=%v", defaults, err)
+	}
+}
+
+func TestSinkAdapterForwardsWaitingPendingAndPhaseTransitions(t *testing.T) {
+	l := &captureListener{}
+	sink := &sinkAdapter{listener: l}
+
+	sink.OnProgress(instagram.ProgressEvent{
+		Phase:   instagram.PhaseDownload,
+		Pending: 2,
+		Message: "downloading",
+	})
+	// Immediately emit a second event in the same phase -> throttled.
+	sink.OnProgress(instagram.ProgressEvent{
+		Phase:   instagram.PhaseDownload,
+		Pending: 3,
+		Message: "throttled",
+	})
+	// Immediately switch to PhaseWaiting -> must NOT be throttled.
+	waitAt := time.Now().Add(30 * time.Second).Truncate(time.Second)
+	sink.OnProgress(instagram.ProgressEvent{
+		Phase:     instagram.PhaseWaiting,
+		Pending:   4,
+		WaitUntil: waitAt,
+		Message:   "waiting",
+	})
+
+	if len(l.events) != 2 {
+		t.Fatalf("expected 2 events (download + waiting), got %d: %v", len(l.events), l.events)
+	}
+
+	var ev1, ev2 map[string]any
+	if err := json.Unmarshal([]byte(l.events[0]), &ev1); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(l.events[1]), &ev2); err != nil {
+		t.Fatal(err)
+	}
+	if ev1["wait_until_unix"] != float64(0) || ev1["pending"] != float64(2) {
+		t.Fatalf("unexpected download event fields: %v", ev1)
+	}
+	if ev2["phase"] != "waiting" || ev2["pending"] != float64(4) || int64(ev2["wait_until_unix"].(float64)) != waitAt.Unix() {
+		t.Fatalf("unexpected waiting event fields: %v", ev2)
+	}
+}
+
+func TestMetaPathSkipWindowsAndPosix(t *testing.T) {
+	if !isMetaPath(`.meta\thumbnails\posts\a.jpg`) || !isMetaPath(".meta/metadata/posts/a.json") {
+		t.Fatal("expected .meta paths with Windows and POSIX separators skipped")
+	}
+	if isMetaPath(`posts\2026-01-01_123.jpg`) {
+		t.Fatal("regular media path should not be treated as .meta")
+	}
+	dir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(dir, "posts"), 0o755)
+	_ = os.MkdirAll(filepath.Join(dir, ".meta", "thumbnails", "posts"), 0o755)
+	_ = os.WriteFile(filepath.Join(dir, "posts", "2026-01-01_123.jpg"), []byte("img"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, ".meta", "thumbnails", "posts", "2026-01-01_123p.jpg"), []byte("thumb"), 0o644)
+
+	count, _ := scanArchiveStats(dir)
+	if count != 1 {
+		t.Fatalf("expected 1 media file excluding .meta, got %d", count)
+	}
+	raw, err := ListMedia(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []VaultMedia
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].Section != "posts" {
+		t.Fatalf("expected 1 item in posts excluding .meta, got %+v", items)
+	}
+}
+
+func TestFindAvatarPathMatchesUsernamePrefixedPic(t *testing.T) {
+	dir := t.TempDir()
+	profDir := filepath.Join(dir, "profile")
+	if err := os.MkdirAll(profDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(profDir, "alice_profile_pic.webp")
+	if err := os.WriteFile(want, []byte("img"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := findAvatarPath(dir); got != want {
+		t.Fatalf("expected %q, got %q", want, got)
 	}
 }
 

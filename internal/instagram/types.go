@@ -102,10 +102,13 @@ type PreviewSummary struct {
 type ProgressPhase string
 
 const (
-	PhaseIdle      ProgressPhase = "idle"
-	PhaseLookup    ProgressPhase = "lookup"
-	PhaseScanning  ProgressPhase = "scanning"
-	PhaseDownload  ProgressPhase = "download"
+	PhaseIdle     ProgressPhase = "idle"
+	PhaseLookup   ProgressPhase = "lookup"
+	PhaseScanning ProgressPhase = "scanning"
+	PhaseDownload ProgressPhase = "download"
+	// PhaseWaiting means the run is paused until WaitUntil (rate limit or network pause) and
+	// will carry on by itself.
+	PhaseWaiting   ProgressPhase = "waiting"
 	PhaseZip       ProgressPhase = "zip"
 	PhaseOrganize  ProgressPhase = "organize"
 	PhaseDone      ProgressPhase = "done"
@@ -132,6 +135,10 @@ type ProgressEvent struct {
 	ETA            time.Duration `json:"eta"`
 	Elapsed        time.Duration `json:"elapsed"`
 	Message        string        `json:"message"`
+	// WaitUntil is set during PhaseWaiting: when the next attempt starts.
+	WaitUntil time.Time `json:"wait_until,omitzero"`
+	// Pending counts items that failed at least once and are queued for another attempt.
+	Pending int64 `json:"pending,omitempty"`
 }
 
 // RemainingPercent returns (donePercent, remainingPercent) clamped to [0, 100].
@@ -195,6 +202,14 @@ type SyncOptions struct {
 	IsOwnAccount     bool
 }
 
+// UnavailableItem is a post Instagram itself reports as deleted or no longer visible.
+type UnavailableItem struct {
+	Section string `json:"section"`
+	ID      string `json:"id"`
+	URL     string `json:"url,omitempty"`
+	Reason  string `json:"reason"`
+}
+
 // SyncResult summarizes the completed (or stopped/partial) archive run.
 type SyncResult struct {
 	ArchiveDir        string            `json:"archive_dir"`
@@ -209,11 +224,17 @@ type SyncResult struct {
 	SectionsRequested []string          `json:"sections_requested"`
 	SectionsCompleted []string          `json:"sections_completed"`
 	SectionErrors     map[string]string `json:"section_errors,omitempty"`
-	Downloaded        int64             `json:"downloaded"`
-	Skipped           int64             `json:"skipped"`
-	Failed            int64             `json:"failed"`
-	BytesDownloaded   int64             `json:"bytes_downloaded"`
-	Elapsed           time.Duration     `json:"elapsed"`
-	StoppedReason     string            `json:"stopped_reason,omitempty"`
-	ErrorCategory     string            `json:"error_category,omitempty"`
+	// SectionItems counts the media files now present per section (new plus already saved).
+	SectionItems map[string]int64 `json:"section_items,omitempty"`
+	// Notes are harmless facts worth showing, such as a count difference on Instagram's side.
+	Notes []string `json:"notes,omitempty"`
+	// Unavailable lists posts Instagram reports as deleted. They do not count as failures.
+	Unavailable     []UnavailableItem `json:"unavailable,omitempty"`
+	Downloaded      int64             `json:"downloaded"`
+	Skipped         int64             `json:"skipped"`
+	Failed          int64             `json:"failed"`
+	BytesDownloaded int64             `json:"bytes_downloaded"`
+	Elapsed         time.Duration     `json:"elapsed"`
+	StoppedReason   string            `json:"stopped_reason,omitempty"`
+	ErrorCategory   string            `json:"error_category,omitempty"`
 }

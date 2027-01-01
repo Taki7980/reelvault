@@ -100,9 +100,10 @@ func (e *Engine) beginContext() (context.Context, func()) {
 }
 
 type sinkAdapter struct {
-	listener ProgressListener
-	mu       sync.Mutex
-	lastEmit time.Time
+	listener  ProgressListener
+	mu        sync.Mutex
+	lastEmit  time.Time
+	lastPhase instagram.ProgressPhase
 }
 
 func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
@@ -115,15 +116,21 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 		ev.Phase == instagram.PhaseIdle
 	now := time.Now()
 	s.mu.Lock()
-	// Throttle high-frequency byte/file updates to ~5 Hz to avoid JNI/Compose churn.
-	if !isTerminal && !s.lastEmit.IsZero() && now.Sub(s.lastEmit) < 200*time.Millisecond {
+	phaseChanged := s.lastEmit.IsZero() || ev.Phase != s.lastPhase
+	// Throttle high-frequency byte/file updates to ~5 Hz, never dropping phase transitions.
+	if !isTerminal && !phaseChanged && now.Sub(s.lastEmit) < 200*time.Millisecond {
 		s.mu.Unlock()
 		return
 	}
 	s.lastEmit = now
+	s.lastPhase = ev.Phase
 	s.mu.Unlock()
 
 	donePct, remPct := ev.RemainingPercent()
+	var waitUntilUnix int64
+	if ev.Phase == instagram.PhaseWaiting && !ev.WaitUntil.IsZero() {
+		waitUntilUnix = ev.WaitUntil.Unix()
+	}
 	payload := struct {
 		Phase          string  `json:"phase"`
 		Section        string  `json:"section"`
@@ -134,6 +141,7 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 		Downloaded     int64   `json:"downloaded"`
 		Skipped        int64   `json:"skipped"`
 		Failed         int64   `json:"failed"`
+		Pending        int64   `json:"pending"`
 		CurrentFile    string  `json:"current_file"`
 		FileDoneBytes  int64   `json:"file_done_bytes"`
 		FileTotalBytes int64   `json:"file_total_bytes"`
@@ -143,6 +151,7 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 		ElapsedSeconds float64 `json:"elapsed_seconds"`
 		DonePercent    float64 `json:"done_percent"`
 		RemainPercent  float64 `json:"remain_percent"`
+		WaitUntilUnix  int64   `json:"wait_until_unix"`
 		Message        string  `json:"message"`
 	}{
 		Phase:          string(ev.Phase),
@@ -154,6 +163,7 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 		Downloaded:     ev.Downloaded,
 		Skipped:        ev.Skipped,
 		Failed:         ev.Failed,
+		Pending:        ev.Pending,
 		CurrentFile:    ev.CurrentFile,
 		FileDoneBytes:  ev.FileDoneBytes,
 		FileTotalBytes: ev.FileTotalBytes,
@@ -163,6 +173,7 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 		ElapsedSeconds: ev.Elapsed.Seconds(),
 		DonePercent:    donePct,
 		RemainPercent:  remPct,
+		WaitUntilUnix:  waitUntilUnix,
 		Message:        ev.Message,
 	}
 	if b, err := json.Marshal(payload); err == nil {
@@ -316,9 +327,9 @@ func (e *Engine) Sync(configJSON, cookiesNetscape string, listener ProgressListe
 	if layoutMode == "" {
 		layoutMode = "clean"
 	}
-	sections := cfg.Sections
-	if len(sections) == 0 {
-		sections = target.ResolveSections(nil, nil, isAuth)
+	sections, err := parseSyncSections(cfg.Sections, isAuth)
+	if err != nil {
+		return "", err
 	}
 
 	opts := instagram.SyncOptions{
@@ -433,12 +444,34 @@ func ListVault(outputDir string) (string, error) {
 	return string(b), err
 }
 
+func parseSyncSections(raw []string, isAuth bool) ([]string, error) {
+	if len(raw) > 0 {
+		parsed, err := target.ParseSections(strings.Join(raw, ","))
+		if err != nil {
+			return nil, err
+		}
+		if len(parsed) > 0 {
+			return parsed, nil
+		}
+	}
+	return target.ResolveSections(nil, nil, isAuth), nil
+}
+
+func isMetaPath(p string) bool {
+	norm := strings.ReplaceAll(p, `\`, `/`)
+	return strings.HasPrefix(norm, ".meta/") || strings.Contains(norm, "/.meta/")
+}
+
 func scanArchiveStats(dir string) (count int, size int64) {
 	_ = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if strings.Contains(filepath.ToSlash(path), "/.meta/") {
+		rel, rErr := filepath.Rel(dir, path)
+		if rErr != nil {
+			return nil
+		}
+		if isMetaPath(rel) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
@@ -462,6 +495,28 @@ func findAvatarPath(dir string) string {
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
 			return p
+		}
+	}
+	for _, sub := range []string{
+		filepath.Join(dir, "profile"),
+		filepath.Join(dir, "00_profile"),
+		dir,
+	} {
+		entries, err := os.ReadDir(sub)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			lower := strings.ToLower(entry.Name())
+			if strings.Contains(lower, "_profile_pic.") {
+				ext := filepath.Ext(lower)
+				if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" {
+					return filepath.Join(sub, entry.Name())
+				}
+			}
 		}
 	}
 	return ""
@@ -491,8 +546,8 @@ func ListMedia(archiveDir string) (string, error) {
 		if rErr != nil {
 			return nil
 		}
-		slash := filepath.ToSlash(rel)
-		if strings.HasPrefix(slash, ".meta/") || strings.Contains(slash, "/.meta/") {
+		slash := strings.ReplaceAll(rel, `\`, `/`)
+		if isMetaPath(slash) {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))

@@ -27,10 +27,10 @@ const (
 	stagePastePath
 )
 
-// BrowserModel is a self-contained interactive drive & folder browser.
-// On Windows it enumerates logical drives (C:\, D:\, V:\, ...) with visual storage bars.
-// In folder mode, row 0 is always a selectable "✓ Save here" action so users can
-// confirm any folder (including empty or newly created ones) using only ↑↓ and Enter.
+// BrowserModel is a self-contained interactive drive and folder browser.
+// On Windows it lists logical drives with free space. In folder mode, row 0
+// is always a selectable "Save here" action so any folder can be confirmed
+// with arrows and Enter.
 type BrowserModel struct {
 	Mode         BrowserMode
 	Title        string
@@ -54,12 +54,16 @@ type BrowserModel struct {
 func NewBrowserModel(mode BrowserMode, title, initialDir string) BrowserModel {
 	ti := textinput.New()
 	ti.CharLimit = 512
-	ti.SetWidth(54)
+	ti.Prompt = "> "
+	ti.SetWidth(48)
+	st := textinput.DefaultDarkStyles()
+	st.Cursor.Blink = false
+	ti.SetStyles(st)
 
 	m := BrowserModel{
 		Mode:   mode,
 		Title:  title,
-		Height: 12,
+		Height: 10,
 		Drives: fsutil.ListDrives(),
 		input:  ti,
 	}
@@ -164,7 +168,6 @@ func (m *BrowserModel) RefreshDrives() {
 	m.Scroll = 0
 	m.ErrMsg = ""
 	m.InfoMsg = ""
-	// Pre-highlight the drive containing SavedDefault so reopening feels effortless.
 	if m.SavedDefault != "" {
 		for i, d := range m.Drives {
 			if pathHasPrefix(m.SavedDefault, d.Root) {
@@ -205,7 +208,6 @@ func (m *BrowserModel) UpDir() {
 	}
 	prev := m.Current
 	m.EnterDir(parent)
-	// Restore cursor onto the folder we just stepped out of.
 	if m.Stage == stageEntries {
 		offset := 0
 		if m.hasSelectRow() {
@@ -251,7 +253,6 @@ func (m *BrowserModel) confirmCookieFile(path string) bool {
 		return false
 	}
 	if info.IsDir() {
-		// If user pasted a folder path in cookie mode, open it instead of failing.
 		m.input.Blur()
 		m.EnterDir(clean)
 		return false
@@ -274,7 +275,6 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 	}
 	key := kp.String()
 
-	// Modal text input: Create Subfolder
 	if m.Stage == stageNewFolder {
 		switch key {
 		case "esc":
@@ -287,12 +287,12 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 			created, err := fsutil.CreateFolder(m.Current, name)
 			if err != nil {
 				m.ErrMsg = err.Error()
-				return nil // Keep input focused so user can fix the name immediately.
+				return nil
 			}
 			m.input.Blur()
 			m.input.SetValue("")
 			m.EnterDir(created)
-			m.InfoMsg = "Created folder — press Enter to save here"
+			m.InfoMsg = "Folder created. Press Enter to save here."
 			return nil
 		}
 		var cmd tea.Cmd
@@ -301,7 +301,6 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 
-	// Modal text input: Paste / Type Path
 	if m.Stage == stagePastePath {
 		switch key {
 		case "esc":
@@ -317,7 +316,7 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 			raw := fsutil.StripSurroundingQuotes(m.input.Value())
 			if raw == "" {
 				m.ErrMsg = "Path cannot be empty"
-				return nil // Keep input focused.
+				return nil
 			}
 			if m.Mode == BrowserSelectCookieFile {
 				if m.confirmCookieFile(raw) {
@@ -336,7 +335,6 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 
-	// Drive list stage
 	if m.Stage == stageDrives {
 		switch key {
 		case "esc", "q":
@@ -356,13 +354,13 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 			if m.Cursor >= 0 && m.Cursor < len(m.Drives) {
 				m.EnterDir(m.Drives[m.Cursor].Root)
 			}
-		case "s", " ":
+		case "s", "space", " ":
 			if m.Mode == BrowserSelectFolder && m.Cursor >= 0 && m.Cursor < len(m.Drives) {
 				m.confirmFolder(m.Drives[m.Cursor].Root)
 			}
 		case "n", "c":
 			if m.Mode == BrowserSelectFolder {
-				m.ErrMsg = "Open a drive first (Enter), then press n to create a subfolder."
+				m.ErrMsg = "Open a drive first (Enter), then press n to create a folder."
 			}
 		case "p":
 			m.Stage = stagePastePath
@@ -376,7 +374,6 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 		return nil
 	}
 
-	// Entries browsing stage
 	switch key {
 	case "esc", "q":
 		m.Cancelled = true
@@ -424,7 +421,7 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 		if idx >= 0 && idx < len(m.Entries) && m.Entries[idx].IsDir {
 			m.EnterDir(m.Entries[idx].Path)
 		}
-	case " ", "s":
+	case "space", " ", "s":
 		if m.Mode == BrowserSelectFolder {
 			m.confirmFolder(m.Current)
 			return nil
@@ -437,7 +434,7 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 		if m.Mode == BrowserSelectFolder {
 			m.Stage = stageNewFolder
 			m.input.SetValue("")
-			m.input.Placeholder = "New folder name (e.g. ReelVault)"
+			m.input.Placeholder = "New folder name"
 			m.ErrMsg = ""
 			return m.input.Focus()
 		}
@@ -454,8 +451,8 @@ func (m *BrowserModel) Update(msg tea.Msg) tea.Cmd {
 }
 
 func (m *BrowserModel) visibleRows() int {
-	if m.Height < 6 {
-		return 6
+	if m.Height < 4 {
+		return 4
 	}
 	return m.Height
 }
@@ -489,27 +486,10 @@ func pathPlaceholder(mode BrowserMode) string {
 	if mode == BrowserSelectCookieFile {
 		return `D:\cookies.txt`
 	}
-	return `D:\Instagram-Archives`
+	return `D:\Instagram`
 }
 
-func renderDriveBar(usedFrac float64, width int) string {
-	if width < 8 {
-		width = 8
-	}
-	if usedFrac < 0 {
-		usedFrac = 0
-	}
-	if usedFrac > 1 {
-		usedFrac = 1
-	}
-	filled := int(usedFrac*float64(width) + 0.5)
-	if filled > width {
-		filled = width
-	}
-	return strings.Repeat("━", filled) + strings.Repeat("─", width-filled)
-}
-
-func (m BrowserModel) pastePreview(th Theme) string {
+func (m BrowserModel) pastePreview(th Theme, width int) string {
 	raw := fsutil.StripSurroundingQuotes(m.input.Value())
 	if raw == "" {
 		return ""
@@ -518,139 +498,165 @@ func (m BrowserModel) pastePreview(th Theme) string {
 	info, err := os.Stat(clean)
 	if m.Mode == BrowserSelectCookieFile {
 		if err != nil {
-			return th.StatusWarn.Render("○ File not found yet")
+			return th.Dim.Render(truncateWidth("File not found yet.", width))
 		}
 		if info.IsDir() {
-			return th.StatusInfo.Render("▸ Folder — Enter will open it")
+			return th.Dim.Render(truncateWidth("Folder. Press Enter to open it.", width))
 		}
-		return th.StatusOK.Render(fmt.Sprintf("● Ready (%s)", fsutil.FormatBytes(info.Size())))
+		return th.Primary.Render(truncateWidth(fmt.Sprintf("Ready (%s).", fsutil.FormatBytes(info.Size())), width))
 	}
 	if err == nil {
 		if info.IsDir() {
-			return th.StatusOK.Render("● Folder exists — Enter confirms & verifies write access")
+			return th.Primary.Render(truncateWidth("Folder exists. Press Enter to use it.", width))
 		}
-		return th.StatusErr.Render("● Path is a file, not a folder")
+		return th.Bold.Render(truncateWidth("Error: path is a file, not a folder.", width))
 	}
-	return th.StatusInfo.Render("○ Folder does not exist yet — Enter will create it")
+	return th.Dim.Render(truncateWidth("Folder does not exist yet. Press Enter to create it.", width))
 }
 
-func (m BrowserModel) View(th Theme, width int) string {
-	cardWidth := minInt(maxInt(width-4, 54), 92)
-	innerWidth := maxInt(cardWidth-10, 40)
+func (m BrowserModel) View(th Theme, width, height int) string {
+	if width < 40 {
+		width = 40
+	}
+	if height < 12 {
+		height = 12
+	}
+	th.applyTextInputStyles(&m.input)
+	m.input.SetWidth(maxInt(width-6, 20))
 
-	var b strings.Builder
-	b.WriteString(th.RenderBreadcrumb("Vault", m.Title) + "\n\n")
+	header := th.RenderHeader("ReelVault / "+m.Title, "", width)
+	var body []string
+	body = append(body, th.RenderDivider(width))
 
 	if m.Stage == stageNewFolder {
-		b.WriteString(th.Label.Render("Parent   ") + th.Value.Render(m.Current) + "\n\n")
-		b.WriteString(th.Label.Render("New subfolder name") + "\n")
-		b.WriteString(m.input.View() + "\n")
+		body = append(body, th.Dim.Render("Inside   ")+th.Primary.Render(middleTruncateWidth(m.Current, maxInt(width-9, 16))))
+		body = append(body, "")
+		body = append(body, th.Primary.Render("New folder name:"))
+		body = append(body, truncateWidth(m.input.View(), width))
 		if m.ErrMsg != "" {
-			b.WriteString("\n" + th.StatusErr.Render("● "+m.ErrMsg))
+			body = append(body, "")
+			body = append(body, th.Bold.Render(truncateWidth("Error: "+m.ErrMsg, width)))
 		}
-		b.WriteString("\n\n" + th.RenderHelpBar("Enter", "create & enter", "Esc", "cancel"))
-		return th.PanelActive.Width(cardWidth).Render(b.String())
+		footer := th.RenderKeyHints(width, "Enter", "create", "Esc", "cancel")
+		return composeScreen(header, body, footer, height)
 	}
 
 	if m.Stage == stagePastePath {
-		b.WriteString(th.Label.Render("Type or paste a full path (quotes are stripped automatically)") + "\n\n")
-		b.WriteString(m.input.View() + "\n")
-		if prev := m.pastePreview(th); prev != "" {
-			b.WriteString("\n" + prev)
+		body = append(body, th.Dim.Render(truncateWidth("Type or paste a full path:", width)))
+		body = append(body, truncateWidth(m.input.View(), width))
+		if prev := m.pastePreview(th, width); prev != "" {
+			body = append(body, "")
+			body = append(body, prev)
 		}
 		if m.ErrMsg != "" {
-			b.WriteString("\n" + th.StatusErr.Render("● "+m.ErrMsg))
+			body = append(body, "")
+			body = append(body, th.Bold.Render(truncateWidth("Error: "+m.ErrMsg, width)))
 		}
-		b.WriteString("\n\n" + th.RenderHelpBar("Enter", "confirm", "Esc", "cancel"))
-		return th.PanelActive.Width(cardWidth).Render(b.String())
+		footer := th.RenderKeyHints(width, "Enter", "confirm", "Esc", "cancel")
+		return composeScreen(header, body, footer, height)
 	}
 
 	if m.Stage == stageDrives {
-		b.WriteString(th.Label.Render("Choose a drive") + "\n")
+		body = append(body, th.Primary.Render("Choose a drive"))
 		if m.SavedDefault != "" {
-			b.WriteString(th.Muted.Render("Saved default  "+m.SavedDefault) + "\n")
+			body = append(body, th.Dim.Render("Current  "+middleTruncateWidth(m.SavedDefault, maxInt(width-9, 16))))
 		}
-		b.WriteString(th.RenderDivider(innerWidth) + "\n")
+		body = append(body, "")
 		if len(m.Drives) == 0 {
-			b.WriteString(th.Muted.Render("  No drives detected — press p to enter a path.") + "\n")
+			body = append(body, th.Dim.Render(truncateWidth("  No drives found. Press p to type a path.", width)))
 		}
-		for i, d := range m.Drives {
+		// Reserve lines for header(1), divider(1), subtitle(1-2), blank(1), optional err(1), footer(2)
+		maxList := maxInt(height-len(body)-4, 3)
+		m.Height = maxList
+		m.clampCursor()
+		end := minInt(m.Scroll+maxList, len(m.Drives))
+		for i := m.Scroll; i < end; i++ {
+			d := m.Drives[i]
 			name := d.Root
 			if d.Label != "" {
-				name += " " + th.Muted.Render(d.Label)
+				name += " " + d.Label
 			}
-			badge := ""
-			if m.Mode == BrowserSelectFolder && pathHasPrefix(m.SavedDefault, d.Root) {
-				badge = "  " + th.StatusOK.Render("● default")
-			}
-			bar := ""
 			space := ""
 			if d.TotalBytes > 0 {
-				used := float64(d.TotalBytes-d.FreeBytes) / float64(d.TotalBytes)
-				bar = "  " + th.Muted.Render(renderDriveBar(used, 12))
-				space = fmt.Sprintf("  %s free / %s", fsutil.FormatBytesUint(d.FreeBytes), fsutil.FormatBytesUint(d.TotalBytes))
+				space = fmt.Sprintf("%s free of %s", fsutil.FormatBytesUint(d.FreeBytes), fsutil.FormatBytesUint(d.TotalBytes))
 			}
-			line := fmt.Sprintf("%-18s%s%s%s", name, bar, th.Muted.Render(space), badge)
+			tag := ""
+			if m.Mode == BrowserSelectFolder && pathHasPrefix(m.SavedDefault, d.Root) {
+				tag = " (current)"
+			}
+			linePlain := name
+			if space != "" {
+				linePlain = fmt.Sprintf("%-18s  %s%s", truncateWidth(name, 18), space, tag)
+			} else if tag != "" {
+				linePlain += tag
+			}
+			linePlain = truncateWidth(linePlain, maxInt(width-2, 10))
 			if i == m.Cursor {
-				b.WriteString(th.MenuSelected.Render("▎ "+line) + "\n")
+				body = append(body, th.RenderFocusPrefix(true)+th.Bold.Render(linePlain))
 			} else {
-				b.WriteString(th.MenuItem.Render("  "+line) + "\n")
+				body = append(body, th.RenderFocusPrefix(false)+th.Primary.Render(linePlain))
 			}
 		}
 		if m.ErrMsg != "" {
-			b.WriteString("\n" + th.StatusErr.Render("● "+m.ErrMsg) + "\n")
+			body = append(body, "")
+			body = append(body, th.Bold.Render(truncateWidth("Note: "+m.ErrMsg, width)))
 		}
-		b.WriteString("\n")
+		var footer string
 		if m.Mode == BrowserSelectFolder {
-			b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "open drive", "s", "select root", "p", "type path", "Esc", "back"))
+			footer = th.RenderKeyHints(width, "Up/Down", "move", "Enter", "open", "s", "select", "p", "path", "Esc", "back")
 		} else {
-			b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "open drive", "p", "type path", "Esc", "back"))
+			footer = th.RenderKeyHints(width, "Up/Down", "move", "Enter", "open", "p", "path", "Esc", "back")
 		}
-		return th.PanelActive.Width(cardWidth).Render(b.String())
+		return composeScreen(header, body, footer, height)
 	}
 
 	// stageEntries
-	locLine := th.Value.Render(fsutil.MiddleEllipsis(m.Current, maxInt(innerWidth-14, 30)))
-	if m.Mode == BrowserSelectFolder && isSamePath(m.Current, m.SavedDefault) {
-		locLine += "  " + th.StatusOK.Render("● saved default")
-	}
-	b.WriteString(th.Label.Render("Location  ") + locLine + "\n")
+	locLabel := "Folder  "
+	locVal := middleTruncateWidth(m.Current, maxInt(width-len(locLabel), 16))
+	body = append(body, th.Dim.Render(locLabel)+th.Primary.Render(locVal))
 
 	dirs, files := m.entryCounts()
-	meta := fmt.Sprintf("%d folder(s)", dirs)
+	meta := fmt.Sprintf("%d folders", dirs)
+	if dirs == 1 {
+		meta = "1 folder"
+	}
 	if m.Mode == BrowserSelectCookieFile {
-		meta += fmt.Sprintf("  ·  %d .txt file(s)", files)
+		meta += fmt.Sprintf(", %d .txt files", files)
 	}
 	if drv, ok := m.driveForCurrent(); ok && drv.TotalBytes > 0 {
-		meta += fmt.Sprintf("  ·  %s free on %s", fsutil.FormatBytesUint(drv.FreeBytes), drv.Root)
+		meta += fmt.Sprintf("  (%s free)", fsutil.FormatBytesUint(drv.FreeBytes))
 	}
-	b.WriteString(th.Muted.Render(meta) + "\n")
+	body = append(body, th.Dim.Render(truncateWidth(meta, width)))
 	if m.InfoMsg != "" {
-		b.WriteString(th.StatusOK.Render("● "+m.InfoMsg) + "\n")
+		body = append(body, th.Accent.Render(truncateWidth(m.InfoMsg, width)))
 	}
 	if m.ErrMsg != "" {
-		b.WriteString(th.StatusErr.Render("● "+m.ErrMsg) + "\n")
+		body = append(body, th.Bold.Render(truncateWidth("Error: "+m.ErrMsg, width)))
 	}
-	b.WriteString(th.RenderDivider(innerWidth) + "\n")
+	body = append(body, th.RenderDivider(width))
+
+	// Available rows for entries list
+	maxList := maxInt(height-len(body)-3, 3)
+	m.Height = maxList
+	m.clampCursor()
 
 	total := m.totalRows()
-	rows := m.visibleRows()
-	end := m.Scroll + rows
-	if end > total {
-		end = total
-	}
+	end := minInt(m.Scroll+maxList, total)
 	hasSel := m.hasSelectRow()
+	rowBudget := maxInt(width-2, 10)
+
 	for i := m.Scroll; i < end; i++ {
+		focused := i == m.Cursor
 		if hasSel && i == 0 {
 			folderLabel := filepath.Base(m.Current)
 			if folderLabel == "" || folderLabel == "." || folderLabel == string(filepath.Separator) {
 				folderLabel = m.Current
 			}
-			line := fmt.Sprintf("✓ Save here  (%s)", fsutil.MiddleEllipsis(folderLabel, 44))
-			if i == m.Cursor {
-				b.WriteString(th.MenuSelected.Render("▎ "+th.StatusOK.Render(line)) + "\n")
+			line := truncateWidth("Save here ("+folderLabel+")", rowBudget)
+			if focused {
+				body = append(body, th.RenderFocusPrefix(true)+th.Accent.Render(line))
 			} else {
-				b.WriteString(th.MenuItem.Render("  "+th.StatusOK.Render(line)) + "\n")
+				body = append(body, th.RenderFocusPrefix(false)+th.Bold.Render(line))
 			}
 			continue
 		}
@@ -662,43 +668,40 @@ func (m BrowserModel) View(th Theme, width int) string {
 			continue
 		}
 		e := m.Entries[entryIdx]
-		icon := "▸ "
-		suffix := ""
-		if !e.IsDir {
-			icon = "  "
-			suffix = "  " + th.Muted.Render(fsutil.FormatBytes(e.Size))
-		} else if m.Mode == BrowserSelectFolder && isSamePath(e.Path, m.SavedDefault) {
-			suffix = "  " + th.StatusOK.Render("● default")
-		}
-		name := fsutil.MiddleEllipsis(e.Name, maxInt(innerWidth-20, 28))
-		line := icon + name + suffix
-		if i == m.Cursor {
-			b.WriteString(th.MenuSelected.Render("▎ "+line) + "\n")
+		var line string
+		if e.IsDir {
+			suffix := "/"
+			if m.Mode == BrowserSelectFolder && isSamePath(e.Path, m.SavedDefault) {
+				suffix = "/  (current)"
+			}
+			name := middleTruncateWidth(e.Name, maxInt(rowBudget-len(suffix), 8))
+			line = truncateWidth(name+suffix, rowBudget)
 		} else {
-			b.WriteString(th.MenuItem.Render("  "+line) + "\n")
+			sizeText := fsutil.FormatBytes(e.Size)
+			nameW := maxInt(rowBudget-len(sizeText)-2, 8)
+			name := middleTruncateWidth(e.Name, nameW)
+			line = truncateWidth(padRightWidth(name, nameW)+"  "+sizeText, rowBudget)
+		}
+		if focused {
+			body = append(body, th.RenderFocusPrefix(true)+th.Bold.Render(line))
+		} else {
+			body = append(body, th.RenderFocusPrefix(false)+th.Primary.Render(line))
 		}
 	}
 
-	if len(m.Entries) == 0 {
+	if len(m.Entries) == 0 && len(body) < height-2 {
 		if m.Mode == BrowserSelectCookieFile {
-			b.WriteString(th.Muted.Render("  No subfolders or .txt files here — press ← to go up or d for drives.") + "\n")
+			body = append(body, th.Dim.Render(truncateWidth("  No subfolders or .txt files here. Press Left to go up.", width)))
 		} else {
-			b.WriteString(th.Muted.Render("  Empty folder — press Enter on 'Save here', or n to create a subfolder.") + "\n")
+			body = append(body, th.Dim.Render(truncateWidth("  Empty folder. Press Enter to save here, or n for new folder.", width)))
 		}
-	} else if total > rows {
-		b.WriteString(th.Muted.Render(fmt.Sprintf("  Showing %d–%d of %d", m.Scroll+1, end, total)) + "\n")
 	}
 
-	b.WriteString("\n")
+	var footer string
 	if m.Mode == BrowserSelectFolder {
-		if cardWidth < 86 {
-			b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "select / open", "s", "save here", "n", "new folder") + "\n")
-			b.WriteString(th.RenderHelpBar("←", "up", "d", "drives", "p", "type path", "Esc", "back"))
-		} else {
-			b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "select/open", "s", "save here", "n", "new folder", "←", "up", "d", "drives", "p", "path", "Esc", "back"))
-		}
+		footer = th.RenderKeyHints(width, "Enter", "open/save", "s", "save here", "n", "new", "Left", "up", "d", "drives", "p", "path", "Esc", "back")
 	} else {
-		b.WriteString(th.RenderHelpBar("↑↓", "move", "Enter", "open / pick", "←", "up", "d", "drives", "p", "path", "Esc", "back"))
+		footer = th.RenderKeyHints(width, "Enter", "open/pick", "Left", "up", "d", "drives", "p", "path", "Esc", "back")
 	}
-	return th.PanelActive.Width(cardWidth).Render(b.String())
+	return composeScreen(header, body, footer, height)
 }

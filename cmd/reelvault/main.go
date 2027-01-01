@@ -139,7 +139,7 @@ func run(args []string) int {
 	fs.StringVar(&f.cookiesFile, "cookies-file", "", "Netscape cookies.txt path (read in memory only)")
 	fs.StringVar(&f.cookiesFromBrowser, "cookies-from-browser", "", "Import browser cookies (firefox)")
 	fs.BoolVar(&f.noCookies, "no-cookies", false, "Ignore saved/env cookies and run public-only")
-	fs.StringVar(&f.include, "include", "", "Comma-separated sections (profile,posts,reels,stories,highlights,tagged,igtv,saved,all)")
+	fs.StringVar(&f.include, "include", "", "Comma-separated sections (profile,posts,reels,reposts,stories,highlights,tagged,saved,all)")
 	fs.StringVar(&f.exclude, "exclude", "", "Comma-separated sections to skip")
 	fs.StringVar(&f.since, "since", "", "Inclusive UTC start date (YYYY-MM-DD or RFC3339)")
 	fs.StringVar(&f.until, "until", "", "Inclusive UTC end date (YYYY-MM-DD or RFC3339)")
@@ -576,6 +576,23 @@ func run(args []string) int {
 				status = "Partial"
 			}
 			fmt.Printf("%s  @%s  %s\n%d saved  %d skipped  %d failed\n", status, res.Username, res.OutputPath(), res.Downloaded, res.Skipped, res.Failed)
+			if len(res.SectionItems) > 0 {
+				var parts []string
+				for _, sec := range res.SectionsRequested {
+					if n, ok := res.SectionItems[sec]; ok {
+						parts = append(parts, fmt.Sprintf("%s=%d", sec, n))
+					}
+				}
+				if len(parts) > 0 {
+					fmt.Printf("sections: %s\n", strings.Join(parts, "  "))
+				}
+			}
+			for _, note := range res.Notes {
+				fmt.Printf("note: %s\n", note)
+			}
+			if len(res.Unavailable) > 0 {
+				fmt.Printf("unavailable (deleted on Instagram): %d\n", len(res.Unavailable))
+			}
 			for section, msg := range res.SectionErrors {
 				fmt.Fprintf(os.Stderr, "%s: %s\n", section, msg)
 			}

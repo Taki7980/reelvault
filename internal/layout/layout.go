@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Layout mode constants control how downloaded files are arranged inside an archive folder.
@@ -58,6 +59,7 @@ var CleanSectionDirs = map[string]string{
 	"tagged":     "tagged",
 	"igtv":       "igtv",
 	"saved":      "saved",
+	"reposts":    "reposts",
 }
 
 // OrderedSectionDirs lists numbered section folders in display order.
@@ -137,14 +139,15 @@ func HighlightFolder(archiveDir string, index int, title, highlightID string, fl
 }
 
 // HighlightFolderWithLayout returns the folder for a specific highlight reel using the given layout mode.
+// Only the organized layout gives each highlight its own folder.
 func HighlightFolderWithLayout(archiveDir string, index int, title, highlightID, mode string) string {
 	base := SectionFolderWithLayout(archiveDir, "highlights", mode)
+	if NormalizeLayout(mode, false) != LayoutOrganized {
+		return base
+	}
 	safeTitle := sanitizeSegment(title, 48)
 	if safeTitle == "" {
 		safeTitle = "highlight"
-	}
-	if NormalizeLayout(mode, false) == LayoutClean {
-		return filepath.Join(base, fmt.Sprintf("%02d_%s", index, safeTitle))
 	}
 	safeID := sanitizeSegment(highlightID, 48)
 	return filepath.Join(base, fmt.Sprintf("%02d_%s_%s", index, safeTitle, safeID))
@@ -157,6 +160,47 @@ func MediaDestPath(archiveDir, section string, flat bool, takenAt time.Time, pos
 
 // MediaDestPathWithLayout resolves the file path for a downloaded media item in clean, organized, or flat layout.
 func MediaDestPathWithLayout(archiveDir, section, mode string, takenAt time.Time, postID, mediaID string, slideIndex, slideCount int, ext string, isThumb bool, highlightDir string) string {
+	return MediaPath(archiveDir, Placement{
+		Section:      section,
+		Mode:         mode,
+		TakenAt:      takenAt,
+		PostID:       postID,
+		MediaID:      mediaID,
+		SlideIndex:   slideIndex,
+		SlideCount:   slideCount,
+		Ext:          ext,
+		IsThumb:      isThumb,
+		HighlightDir: highlightDir,
+	})
+}
+
+// Placement describes one file so MediaPath can name and place it.
+type Placement struct {
+	Section    string
+	Mode       string
+	TakenAt    time.Time
+	PostID     string
+	MediaID    string
+	SlideIndex int // 1-indexed
+	SlideCount int
+	Ext        string
+	IsThumb    bool
+	// Mark is a short label added at the end of the name, for example "trial",
+	// "from-someuser" or a highlight title. Only the clean and flat layouts use it.
+	Mark string
+	// HighlightDir is used by the organized layout only.
+	HighlightDir string
+}
+
+// MediaPath returns where a media file belongs.
+//
+// The clean layout has exactly one folder per section and nothing below it:
+//
+//	posts/2026-01-02_15-04-05_<id>_01.jpg        carousel slide 1
+//	reels/2026-01-02_15-04-05_<id>_trial.mp4     marked trial reel
+//	highlights/2026-01-02_15-04-05_<id>_Rome.jpg highlight named "Rome"
+func MediaPath(archiveDir string, p Placement) string {
+	ext := p.Ext
 	if ext == "" {
 		ext = ".jpg"
 	}
@@ -165,67 +209,189 @@ func MediaDestPathWithLayout(archiveDir, section, mode string, takenAt time.Time
 	}
 	ext = strings.ToLower(ext)
 
-	ts := takenAt.UTC().Format("2006-01-02_15-04-05")
-	if takenAt.IsZero() {
-		ts = "0000-00-00_00-00-00"
-	}
-	id := postID
+	ts := timestampPrefix(p.TakenAt)
+	id := p.PostID
 	if id == "" {
-		id = mediaID
+		id = p.MediaID
 	}
-	if section == "stories" || section == "reels" {
-		if mediaID != "" {
-			id = mediaID
-		}
+	if (p.Section == "stories" || p.Section == "reels") && p.MediaID != "" {
+		id = p.MediaID
 	}
 
-	var name string
-	if isThumb {
-		if slideCount > 1 && slideIndex > 0 {
-			name = fmt.Sprintf("%s_%s_%02dp%s", ts, id, slideIndex, ext)
-		} else {
-			name = fmt.Sprintf("%s_%sp%s", ts, id, ext)
-		}
-	} else if slideCount > 1 && slideIndex > 0 {
-		name = fmt.Sprintf("%s_%s_%02d%s", ts, id, slideIndex, ext)
-	} else {
-		name = fmt.Sprintf("%s_%s%s", ts, id, ext)
+	norm := NormalizeLayout(p.Mode, false)
+	stem := ts + "_" + id
+	if p.SlideCount > 1 && p.SlideIndex > 0 {
+		stem += fmt.Sprintf("_%02d", p.SlideIndex)
 	}
+	if p.IsThumb {
+		stem += "p"
+	} else if mark := sanitizeSegment(p.Mark, 48); mark != "" && norm != LayoutOrganized {
+		stem += "_" + mark
+	}
+	name := stem + ext
 
-	norm := NormalizeLayout(mode, false)
 	if norm == LayoutFlat {
 		return filepath.Join(archiveDir, name)
 	}
 
-	base := SectionFolderWithLayout(archiveDir, section, norm)
-	if section == "highlights" && highlightDir != "" {
-		base = highlightDir
-	}
-
+	base := SectionFolderWithLayout(archiveDir, p.Section, norm)
 	if norm == LayoutClean {
-		if isThumb {
-			return filepath.Join(archiveDir, ".meta", "thumbnails", section, name)
-		}
-		if slideCount > 1 && section != "reels" && section != "stories" && section != "igtv" {
-			carouselDir := filepath.Join(base, fmt.Sprintf("%s_%s", ts, id))
-			slideName := fmt.Sprintf("%02d%s", slideIndex, ext)
-			return filepath.Join(carouselDir, slideName)
+		if p.IsThumb {
+			return filepath.Join(archiveDir, ".meta", "thumbnails", p.Section, name)
 		}
 		return filepath.Join(base, name)
 	}
 
-	if isThumb {
+	if p.Section == "highlights" && p.HighlightDir != "" {
+		base = p.HighlightDir
+	}
+	if p.IsThumb {
 		return filepath.Join(base, "thumbnails", name)
 	}
-	if slideCount > 1 && section != "reels" && section != "stories" && section != "igtv" {
-		carouselDir := filepath.Join(base, "carousels", fmt.Sprintf("%s_%s", ts, id))
-		slideName := fmt.Sprintf("%02d%s", slideIndex, ext)
-		return filepath.Join(carouselDir, slideName)
+	if p.SlideCount > 1 && p.Section != "reels" && p.Section != "stories" && p.Section != "igtv" {
+		return filepath.Join(base, "carousels", ts+"_"+id, fmt.Sprintf("%02d%s", p.SlideIndex, ext))
 	}
 	if videoExts[ext] {
 		return filepath.Join(base, "videos", name)
 	}
 	return filepath.Join(base, "photos", name)
+}
+
+func timestampPrefix(t time.Time) string {
+	if t.IsZero() {
+		return "0000-00-00_00-00-00"
+	}
+	return t.UTC().Format("2006-01-02_15-04-05")
+}
+
+// ItemName is a parsed ReelVault file name.
+type ItemName struct {
+	Date  string // 2006-01-02_15-04-05
+	ID    string
+	Slide string // "01", "02", ... or empty
+	Mark  string // "trial", "from-user", a highlight title, or empty
+	Thumb bool
+}
+
+// Key returns the "<date>_<id>" part that links a file to its metadata JSON.
+func (n ItemName) Key() string { return n.Date + "_" + n.ID }
+
+// ParseItemName splits a file name such as 2026-01-02_15-04-05_123_02_from-user.jpg.
+// ok is false for files ReelVault did not name.
+func ParseItemName(name string) (ItemName, bool) {
+	m := itemFileRe.FindStringSubmatch(strings.TrimSuffix(name, filepath.Ext(name)))
+	if m == nil {
+		return ItemName{}, false
+	}
+	n := ItemName{Date: m[1], ID: m[2], Slide: m[3]}
+	rest := m[4]
+	// Slide numbers are two digits. Anything else is a label that starts with a digit,
+	// such as a highlight called "2024 trip" or "18th birthday".
+	if n.Slide != "" && (len(n.Slide) != 2 || (rest != "" && rest != "p" && rest[0] != '_')) {
+		rest = "_" + n.Slide + rest
+		n.Slide = ""
+	}
+	switch {
+	case rest == "p":
+		n.Thumb = true
+	case strings.HasPrefix(rest, "_"):
+		n.Mark = rest[1:]
+	}
+	return n, true
+}
+
+var (
+	oldCarouselDirRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_\d+$`)
+	oldSlideRe       = regexp.MustCompile(`^(\d{2,3})(\..+)$`)
+	oldHighlightRe   = regexp.MustCompile(`^\d{2}_(.+)$`)
+)
+
+// FlattenCleanLayout moves files that older versions stored in per-carousel and per-highlight
+// subfolders up into the section folder, so an existing archive matches the current layout and
+// nothing is downloaded twice. It only touches names ReelVault created, never overwrites a file,
+// and only removes a subfolder once it is empty. Returned paths are slash-separated and
+// relative to archiveDir, old path to new path.
+func FlattenCleanLayout(archiveDir string) (map[string]string, error) {
+	moved := make(map[string]string)
+	move := func(src, dst string) error {
+		if _, err := os.Lstat(dst); err == nil {
+			return nil // Keep both; the caller's copy in the section folder wins.
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(src, dst); err != nil {
+			return err
+		}
+		oldRel, err1 := filepath.Rel(archiveDir, src)
+		newRel, err2 := filepath.Rel(archiveDir, dst)
+		if err1 == nil && err2 == nil {
+			moved[filepath.ToSlash(oldRel)] = filepath.ToSlash(newRel)
+		}
+		return nil
+	}
+
+	for section, folder := range CleanSectionDirs {
+		secDir := filepath.Join(archiveDir, folder)
+		subdirs, err := os.ReadDir(secDir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return moved, err
+		}
+		for _, sd := range subdirs {
+			if !sd.IsDir() {
+				continue
+			}
+			sub := filepath.Join(secDir, sd.Name())
+			title := ""
+			isCarousel := oldCarouselDirRe.MatchString(sd.Name())
+			if !isCarousel {
+				m := oldHighlightRe.FindStringSubmatch(sd.Name())
+				if section != "highlights" || m == nil {
+					continue
+				}
+				title = m[1]
+			}
+			files, err := os.ReadDir(sub)
+			if err != nil {
+				return moved, err
+			}
+			for _, f := range files {
+				if !f.Type().IsRegular() || IsTempFile(f.Name()) {
+					continue
+				}
+				src := filepath.Join(sub, f.Name())
+				ext := filepath.Ext(f.Name())
+				stem := strings.TrimSuffix(f.Name(), ext)
+				var dst string
+				switch {
+				case isCarousel:
+					m := oldSlideRe.FindStringSubmatch(f.Name())
+					if m == nil {
+						continue
+					}
+					dst = filepath.Join(secDir, sd.Name()+"_"+m[1]+m[2])
+				case f.Name() == "title.txt":
+					dst = filepath.Join(archiveDir, ".meta", "metadata", "highlights", sd.Name()+".txt")
+				case stem == "cover":
+					dst = filepath.Join(archiveDir, ".meta", "thumbnails", "highlights", sd.Name()+ext)
+				case itemFileRe.MatchString(f.Name()):
+					dst = filepath.Join(secDir, stem+"_"+title+ext)
+				default:
+					continue
+				}
+				if err := move(src, dst); err != nil {
+					return moved, fmt.Errorf("flatten %s: %w", f.Name(), err)
+				}
+			}
+			_ = os.Remove(sub) // Fails, harmlessly, when something is still inside.
+		}
+	}
+	return moved, nil
 }
 
 // MetadataPath returns the JSON sidecar path for a section/item.
@@ -235,10 +401,7 @@ func MetadataPath(archiveDir, section string, flat bool, takenAt time.Time, id, 
 
 // MetadataPathWithLayout returns the JSON sidecar path for a section/item using the given layout mode.
 func MetadataPathWithLayout(archiveDir, section, mode string, takenAt time.Time, id, highlightDir string) string {
-	ts := takenAt.UTC().Format("2006-01-02_15-04-05")
-	if takenAt.IsZero() {
-		ts = "0000-00-00_00-00-00"
-	}
+	ts := timestampPrefix(takenAt)
 	file := fmt.Sprintf("%s_%s.json", ts, sanitizeSegment(id, 64))
 	norm := NormalizeLayout(mode, false)
 	if norm == LayoutFlat {
@@ -601,7 +764,7 @@ func isArchiveFolder(full, root, name string) bool {
 			return true
 		}
 	}
-	for _, sec := range []string{"posts", "reels", "profile", "stories", "highlights"} {
+	for _, sec := range []string{"posts", "reels", "reposts", "profile", "stories", "highlights", "tagged", "saved"} {
 		if fi, err := os.Stat(filepath.Join(full, sec)); err == nil && fi.IsDir() {
 			return true
 		}
@@ -721,7 +884,11 @@ func sanitizeSegment(s string, maxLen int) string {
 		out = strings.ReplaceAll(out, "__", "_")
 	}
 	if maxLen > 0 && len(out) > maxLen {
-		out = strings.TrimRight(out[:maxLen], "._ ")
+		cut := maxLen
+		for cut > 0 && !utf8.RuneStart(out[cut]) {
+			cut--
+		}
+		out = strings.TrimRight(out[:cut], "._ ")
 	}
 	return out
 }

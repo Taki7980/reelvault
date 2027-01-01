@@ -75,9 +75,13 @@ class SyncService : Service() {
                         if (act.isActive && now - lastNotifyMs >= 1000L) {
                             lastNotifyMs = now
                             val title = if (act.section.isNotBlank()) "${act.target} · ${act.section}" else act.target
-                            val body = if (act.totalItems > 0) "${act.doneItems} / ${act.totalItems} items" else act.message
+                            val body = when {
+                                act.phase == "waiting" -> "Instagram asked us to slow down. Continuing in ${act.waitingSecondsRemaining()} s"
+                                act.totalItems > 0 -> "${act.doneItems} / ${act.totalItems} items"
+                                else -> act.message
+                            }
                             val pct = act.donePercent.toInt().coerceIn(0, 100)
-                            notify(buildNotification("$title — $body", pct, act.totalItems <= 0))
+                            notify(buildNotification("$title · $body", pct, act.totalItems <= 0 || act.phase == "waiting"))
                         }
                     }
             }

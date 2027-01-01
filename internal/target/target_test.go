@@ -35,6 +35,11 @@ func TestParseTarget(t *testing.T) {
 		{name: "user reels tab", raw: "https://instagram.com/Alice/reels/", wantKind: KindProfile, wantUser: "alice"},
 		{name: "user tagged tab", raw: "https://instagram.com/Alice/tagged/", wantKind: KindProfile, wantUser: "alice"},
 		{name: "user saved tab", raw: "https://instagram.com/Alice/saved/", wantKind: KindProfile, wantUser: "alice"},
+		{name: "user reposts tab", raw: "https://instagram.com/Alice/reposts/", wantKind: KindProfile, wantUser: "alice"},
+		{name: "share link", raw: "https://www.instagram.com/share/reel/BAabc123/?x=1", wantKind: KindShare},
+		{name: "share link without id", raw: "https://www.instagram.com/share/", wantErr: true},
+		{name: "highlight link", raw: "https://www.instagram.com/stories/highlights/17890/", wantKind: KindHighlight},
+		{name: "highlight link without id", raw: "https://www.instagram.com/stories/highlights/", wantErr: true},
 		{name: "empty", raw: "   ", wantErr: true},
 		{name: "numeric zero", raw: "0", wantErr: true},
 		{name: "reserved accounts", raw: "accounts", wantErr: true},
@@ -84,6 +89,17 @@ func TestShortcodeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestShortcodeToMediaIDIgnoresPrivatePostSuffix(t *testing.T) {
+	want, err := ShortcodeToMediaID("C8AbC_123-x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ShortcodeToMediaID("C8AbC_123-x" + "0123456789abcdefghijABCDEFGH")
+	if err != nil || got != want {
+		t.Fatalf("private post shortcode gave %d, %v; want %d", got, err, want)
+	}
+}
+
 func TestParseSectionsAndResolve(t *testing.T) {
 	got, err := ParseSections("posts, reels, posts, PROFILE")
 	if err != nil {
@@ -102,6 +118,10 @@ func TestParseSectionsAndResolve(t *testing.T) {
 		t.Fatalf("ParseSections(all) = %v, want %v", all, AllSections)
 	}
 
+	if old, err := ParseSections("igtv"); err != nil || !reflect.DeepEqual(old, []string{"igtv"}) {
+		t.Fatalf("ParseSections(igtv) = %v, %v; old scripts must keep working", old, err)
+	}
+
 	if _, err := ParseSections("posts,invalid_section"); err == nil {
 		t.Fatalf("expected error for invalid section")
 	}
@@ -112,7 +132,7 @@ func TestParseSectionsAndResolve(t *testing.T) {
 	}
 
 	authOwn := ResolveSections(nil, nil, true)
-	wantOwn := []string{"profile", "posts", "reels", "stories", "highlights"}
+	wantOwn := []string{"profile", "posts", "reels", "reposts", "stories", "highlights"}
 	if !reflect.DeepEqual(authOwn, wantOwn) {
 		t.Fatalf("auth own resolve = %v, want %v", authOwn, wantOwn)
 	}

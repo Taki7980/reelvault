@@ -14,10 +14,10 @@ data class AppPrefs(
     val maxCount: Int = 0,              // 0 = unlimited
     val includePosts: Boolean = true,
     val includeReels: Boolean = true,
+    val includeReposts: Boolean = true,
     val includeStories: Boolean = false,
     val includeHighlights: Boolean = false,
     val includeTagged: Boolean = false,
-    val includeIgtv: Boolean = false,
     val dedupeReels: Boolean = true,
     val allowPrivate: Boolean = false,
     val hideFromGallery: Boolean = true,
@@ -120,10 +120,11 @@ class SessionStore(context: Context) {
             maxCount = appPrefs.getInt(KEY_MAX_COUNT, 0).coerceAtLeast(0),
             includePosts = appPrefs.getBoolean(KEY_POSTS, true),
             includeReels = appPrefs.getBoolean(KEY_REELS, true),
+            includeReposts = appPrefs.getBoolean(KEY_REPOSTS, true),
             includeStories = appPrefs.getBoolean(KEY_STORIES, false),
             includeHighlights = appPrefs.getBoolean(KEY_HIGHLIGHTS, false),
             includeTagged = appPrefs.getBoolean(KEY_TAGGED, false),
-            includeIgtv = appPrefs.getBoolean(KEY_IGTV, false),
+            // Legacy include_igtv preferences stored by older versions are ignored safely.
             dedupeReels = appPrefs.getBoolean(KEY_DEDUPE_REELS, true),
             allowPrivate = appPrefs.getBoolean(KEY_ALLOW_PRIVATE, false),
             hideFromGallery = appPrefs.getBoolean(KEY_HIDE_GALLERY, true),
@@ -146,10 +147,10 @@ class SessionStore(context: Context) {
             .putInt(KEY_MAX_COUNT, prefs.maxCount)
             .putBoolean(KEY_POSTS, prefs.includePosts)
             .putBoolean(KEY_REELS, prefs.includeReels)
+            .putBoolean(KEY_REPOSTS, prefs.includeReposts)
             .putBoolean(KEY_STORIES, prefs.includeStories)
             .putBoolean(KEY_HIGHLIGHTS, prefs.includeHighlights)
             .putBoolean(KEY_TAGGED, prefs.includeTagged)
-            .putBoolean(KEY_IGTV, prefs.includeIgtv)
             .putBoolean(KEY_DEDUPE_REELS, prefs.dedupeReels)
             .putBoolean(KEY_ALLOW_PRIVATE, prefs.allowPrivate)
             .putBoolean(KEY_HIDE_GALLERY, prefs.hideFromGallery)
@@ -191,10 +192,10 @@ class SessionStore(context: Context) {
         private const val KEY_MAX_COUNT = "max_count"
         private const val KEY_POSTS = "include_posts"
         private const val KEY_REELS = "include_reels"
+        private const val KEY_REPOSTS = "include_reposts"
         private const val KEY_STORIES = "include_stories"
         private const val KEY_HIGHLIGHTS = "include_highlights"
         private const val KEY_TAGGED = "include_tagged"
-        private const val KEY_IGTV = "include_igtv"
         private const val KEY_DEDUPE_REELS = "dedupe_reels"
         private const val KEY_ALLOW_PRIVATE = "allow_private"
         private const val KEY_HIDE_GALLERY = "hide_from_gallery"

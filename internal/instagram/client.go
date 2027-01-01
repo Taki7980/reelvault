@@ -20,6 +20,7 @@ import (
 
 	"github.com/Taki7980/reelvault/internal/cookies"
 	rverrors "github.com/Taki7980/reelvault/internal/errors"
+	"github.com/Taki7980/reelvault/internal/target"
 )
 
 const (
@@ -436,6 +437,104 @@ func (c *Client) FetchClipsPage(ctx context.Context, userID int64, maxID string)
 		form.Set("max_id", maxID)
 	}
 	return c.PostFormJSON(ctx, "/api/v1/clips/user/", form)
+}
+
+// FetchTrialClipsPage fetches one page of /api/v1/clips/trial_clips/ (Trial Reels for an authenticated account).
+func (c *Client) FetchTrialClipsPage(ctx context.Context, userID int64, maxID string) (map[string]any, error) {
+	form := url.Values{}
+	form.Set("target_user_id", fmt.Sprintf("%d", userID))
+	form.Set("page_size", "12")
+	if maxID != "" {
+		form.Set("max_id", maxID)
+	}
+	return c.PostFormJSON(ctx, "/api/v1/clips/trial_clips/", form)
+}
+
+// ResolveShareURL follows an Instagram /share/... redirect and parses the destination target.
+// It stops on login/challenge walls and guards against redirect loops.
+func (c *Client) ResolveShareURL(ctx context.Context, rawURL string) (target.Target, error) {
+	if err := c.waitRateLimit(ctx); err != nil {
+		return target.Target{}, err
+	}
+	reqURL := rawURL
+	if strings.HasPrefix(rawURL, "/") {
+		reqURL = c.baseURL + rawURL
+	} else if u, err := url.Parse(rawURL); err == nil && c.baseURL != DefaultBaseURL {
+		// Honor test server BaseURL overrides when resolving /share/ links.
+		if bu, bErr := url.Parse(c.baseURL); bErr == nil && bu.Host != "" && strings.Contains(strings.ToLower(u.Host), "instagram.com") {
+			u.Scheme = bu.Scheme
+			u.Host = bu.Host
+			reqURL = u.String()
+		}
+	}
+
+	resolved := ""
+	hc := *c.httpClient
+	hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 6 {
+			return rverrors.New(rverrors.CatBlocked, "too many redirects resolving share link", nil)
+		}
+		p := strings.ToLower(req.URL.Path)
+		if strings.Contains(p, "/accounts/login") {
+			return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected share link to login — attach valid cookies.txt to resolve it", nil)
+		}
+		if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {
+			return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge", nil)
+		}
+		if !strings.HasPrefix(p, "/share/") {
+			resolved = req.URL.String()
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return target.Target{}, rverrors.New(rverrors.CatValidation, "invalid share URL", err)
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	c.rateMu.Lock()
+	jar := c.cookies
+	c.rateMu.Unlock()
+	if jar != nil {
+		if hdr := jar.CookieHeader(); hdr != "" {
+			req.Header.Set("Cookie", hdr)
+		}
+	}
+
+	resp, err := hc.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil && resolved == "" {
+		if ctx.Err() != nil {
+			return target.Target{}, ctx.Err()
+		}
+		if rverrors.IsRestriction(err) {
+			return target.Target{}, err
+		}
+		return target.Target{}, rverrors.New(rverrors.CatTransient, "could not resolve share link", err)
+	}
+	if resolved == "" {
+		return target.Target{}, rverrors.New(rverrors.CatNotFound, "Instagram share link did not redirect to a post, reel, or profile", nil)
+	}
+	// If BaseURL was overridden (e.g. httptest), rewrite host back to instagram.com for target.ParseTarget.
+	if u, pErr := url.Parse(resolved); pErr == nil && c.baseURL != DefaultBaseURL {
+		if bu, bErr := url.Parse(c.baseURL); bErr == nil && strings.EqualFold(u.Host, bu.Host) {
+			u.Scheme = "https"
+			u.Host = "www.instagram.com"
+			resolved = u.String()
+		}
+	}
+	parsed, pErr := target.ParseTarget(resolved)
+	if pErr != nil {
+		return target.Target{}, rverrors.New(rverrors.CatNotFound, "share link resolved to unsupported URL: "+resolved, pErr)
+	}
+	if parsed.Kind == target.KindShare {
+		return target.Target{}, rverrors.New(rverrors.CatNotFound, "share link redirected back to another share link", nil)
+	}
+	return parsed, nil
 }
 
 // FetchHighlightsTray fetches /api/v1/highlights/{user_id}/highlights_tray/.
