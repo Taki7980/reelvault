@@ -8,6 +8,8 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -21,10 +23,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -66,22 +70,44 @@ class SyncService : Service() {
         if (workerJob?.isActive != true) {
             acquireLocks()
             var lastNotifyMs = 0L
+            var lastPhase = ""
+            var lastWakeRefreshMs = System.currentTimeMillis()
             val progressObserver = serviceScope.launch {
                 VaultRepository.state
                     .map { it.active }
                     .distinctUntilChanged()
                     .collectLatest { act ->
+                        if (!act.isActive) return@collectLatest
+                        val phaseChanged = act.phase != lastPhase
+                        lastPhase = act.phase
+                        val title = if (act.section.isNotBlank()) "${act.target} · ${act.section}" else act.target
+                        if (act.phase == "waiting") {
+                            while (currentCoroutineContext().isActive) {
+                                refreshWakeLockIfNeeded(lastWakeRefreshMs)?.let { lastWakeRefreshMs = it }
+                                val rem = act.waitingSecondsRemaining()
+                                val waitBody = if (rem > 0) {
+                                    "Paused for rate limit. Continuing in ${formatCountdown(rem)}"
+                                } else {
+                                    "Resuming archive..."
+                                }
+                                notify(buildNotification("$title · $waitBody", 0, true))
+                                lastNotifyMs = System.currentTimeMillis()
+                                if (rem <= 0) break
+                                delay(1000L)
+                            }
+                            return@collectLatest
+                        }
                         val now = System.currentTimeMillis()
-                        if (act.isActive && now - lastNotifyMs >= 1000L) {
+                        refreshWakeLockIfNeeded(lastWakeRefreshMs)?.let { lastWakeRefreshMs = it }
+                        if (phaseChanged || now - lastNotifyMs >= 1000L) {
                             lastNotifyMs = now
-                            val title = if (act.section.isNotBlank()) "${act.target} · ${act.section}" else act.target
-                            val body = when {
-                                act.phase == "waiting" -> "Instagram asked us to slow down. Continuing in ${act.waitingSecondsRemaining()} s"
-                                act.totalItems > 0 -> "${act.doneItems} / ${act.totalItems} items"
-                                else -> act.message
+                            val body = if (act.totalItems > 0) {
+                                "${act.doneItems} / ${act.totalItems} items"
+                            } else {
+                                act.message
                             }
                             val pct = act.donePercent.toInt().coerceIn(0, 100)
-                            notify(buildNotification("$title · $body", pct, act.totalItems <= 0 || act.phase == "waiting"))
+                            notify(buildNotification("$title · $body", pct, act.totalItems <= 0))
                         }
                     }
             }
@@ -89,9 +115,12 @@ class SyncService : Service() {
                 try {
                     var completedCount = 0
                     while (true) {
+                        if (VaultRepository.state.value.stopRequested) break
+                        if (VaultRepository.state.value.queue.isEmpty()) break
+                        if (!waitForNetworkIfNeeded()) break
                         val next = VaultRepository.popNextJob() ?: break
-                        // Refresh WakeLock per job so long multi-profile batches do not expire at 30m.
-                        runCatching { wakeLock?.acquire(30 * 60 * 1000L) }
+                        // Refresh WakeLock per job so long multi-profile batches do not expire.
+                        runCatching { wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS) }
                         // Inter-account cooldown protects phone IP from burst 429s during batch syncs.
                         if (completedCount > 0) {
                             delay(6_000L)
@@ -117,11 +146,52 @@ class SyncService : Service() {
         stopSelf()
     }
 
+    private fun isNetworkAvailable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        return runCatching {
+            val net = cm.activeNetwork ?: return@runCatching false
+            val caps = cm.getNetworkCapabilities(net) ?: return@runCatching false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
+    private suspend fun waitForNetworkIfNeeded(): Boolean {
+        if (isNetworkAvailable()) return true
+        notify(buildNotification("No network connection. Queue paused safely.", 0, true))
+        var lastRefreshMs = System.currentTimeMillis()
+        while (currentCoroutineContext().isActive) {
+            if (VaultRepository.state.value.stopRequested) return false
+            if (VaultRepository.state.value.queue.isEmpty()) return false
+            if (isNetworkAvailable()) return true
+            refreshWakeLockIfNeeded(lastRefreshMs)?.let { lastRefreshMs = it }
+            delay(3_000L)
+        }
+        return false
+    }
+
+    private fun refreshWakeLockIfNeeded(lastRefreshMs: Long): Long? {
+        val now = System.currentTimeMillis()
+        if (now - lastRefreshMs < WAKE_LOCK_REFRESH_MS) return null
+        runCatching { wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS) }
+        return now
+    }
+
+    private fun formatCountdown(seconds: Long): String {
+        val safe = seconds.coerceAtLeast(0L)
+        return if (safe >= 60L) {
+            val mins = safe / 60L
+            val secs = safe % 60L
+            "${mins}m ${secs}s"
+        } else {
+            "${safe}s"
+        }
+    }
+
     private fun acquireLocks() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "reelvault:sync").apply {
             setReferenceCounted(false)
-            acquire(30 * 60 * 1000L)
+            acquire(WAKE_LOCK_TIMEOUT_MS)
         }
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -193,6 +263,8 @@ class SyncService : Service() {
         private const val CHANNEL_ID = "reelvault_sync"
         private const val NOTIF_ID = 4101
         private const val ACTION_CANCEL = "com.reelvault.app.CANCEL"
+        private const val WAKE_LOCK_TIMEOUT_MS = 60 * 60 * 1000L
+        private const val WAKE_LOCK_REFRESH_MS = 10 * 60 * 1000L
 
         fun start(context: Context): Boolean {
             val intent = Intent(context, SyncService::class.java)

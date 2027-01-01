@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Taki7980/reelvault/internal/cookies"
@@ -70,8 +71,12 @@ type Client struct {
 	retryWait  time.Duration
 	httpClient *http.Client
 
-	rateMu   sync.Mutex
-	lastReq  time.Time
+	rateMu  sync.Mutex
+	lastReq time.Time
+	// pauseUntil holds every worker back after one of them was rate limited.
+	pauseUntil time.Time
+	// patient keeps waiting out a rate limit after the normal retries. Set during a full sync.
+	patient  atomic.Bool
 	dirCache sync.Map // avoids repeated os.MkdirAll syscalls for shared section dirs
 	onRetry  func(wait time.Duration, err error)
 
@@ -84,9 +89,11 @@ type Client struct {
 	postDetailDocID string
 
 	// Dynamic logged-in Polaris GraphQL tokens discovered from HTML/JS bundles (cached 12h).
-	authLSD    string
-	authFBDTSG string
-	authDocIDs map[string]string
+	authLSD          string
+	authFBDTSG       string
+	authDocIDs       map[string]string
+	authProvidedVars map[string][]string
+	authRefreshed    map[string]bool // queries whose doc_id was already looked up again in this run
 }
 
 // NewClient constructs a Client with tuned HTTP/2 pooling and no short body timeout
@@ -181,6 +188,9 @@ func (c *Client) SetOnRetry(fn func(wait time.Duration, err error)) {
 
 func (c *Client) notifyRetry(attempt int, wait time.Duration, err error) {
 	c.rateMu.Lock()
+	if until := time.Now().Add(wait); rverrors.CategoryOf(err) == rverrors.CatRateLimited && until.After(c.pauseUntil) {
+		c.pauseUntil = until
+	}
 	fn := c.onRetry
 	c.rateMu.Unlock()
 	if fn != nil {
@@ -188,33 +198,74 @@ func (c *Client) notifyRetry(attempt int, wait time.Duration, err error) {
 	}
 }
 
-func (c *Client) waitRateLimit(ctx context.Context) error {
-	c.rateMu.Lock()
-	delay := c.delay
-	last := c.lastReq
-	c.rateMu.Unlock()
-	if delay <= 0 || last.IsZero() {
-		c.rateMu.Lock()
-		c.lastReq = time.Now()
-		c.rateMu.Unlock()
+// patienceSteps multiply the retry wait once the normal retries are used up (1, 3, 5 and 10
+// minutes at the default 20 seconds). Instagram's limits on large profiles clear in that time.
+var patienceSteps = []int{3, 9, 15, 30}
+
+// retry runs fn with the configured backoff. During a full sync it then keeps waiting out a rate
+// limit, because giving up there would leave the archive incomplete.
+func (c *Client) retry(ctx context.Context, fn func(attempt int) error) error {
+	err := rverrors.RetryWithBackoff(ctx, c.maxRetries, c.retryWait, fn, c.notifyRetry)
+	if !c.patient.Load() || c.maxRetries <= 0 {
+		return err
+	}
+	for i, step := range patienceSteps {
+		if rverrors.CategoryOf(err) != rverrors.CatRateLimited {
+			return err
+		}
+		wait := time.Duration(step) * c.retryWait
+		c.notifyRetry(c.maxRetries+i, wait, err)
+		if sErr := sleepContext(ctx, wait); sErr != nil {
+			return sErr
+		}
+		err = fn(c.maxRetries + i + 1)
+	}
+	return err
+}
+
+func sleepContext(ctx context.Context, wait time.Duration) error {
+	if wait <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
 		return nil
 	}
-	// Polite +/-15% jitter around configured delay
-	target := time.Duration(float64(delay) * (0.85 + rand.Float64()*0.30))
-	wait := target - time.Since(last)
-	if wait > 0 {
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return ctx.Err()
-		case <-t.C:
+}
+
+// waitRateLimit reserves the next request slot and sleeps until it. Reserving under the lock keeps
+// parallel workers spaced out instead of letting them pass together.
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	for {
+		c.rateMu.Lock()
+		now := time.Now()
+		slot := now
+		if c.delay > 0 && !c.lastReq.IsZero() {
+			// Polite +/-15% jitter around the configured delay.
+			next := c.lastReq.Add(time.Duration(float64(c.delay) * (0.85 + rand.Float64()*0.30)))
+			if next.After(slot) {
+				slot = next
+			}
+		}
+		if c.pauseUntil.After(slot) {
+			slot = c.pauseUntil
+		}
+		c.lastReq = slot
+		c.rateMu.Unlock()
+		if err := sleepContext(ctx, slot.Sub(now)); err != nil {
+			return err
+		}
+		c.rateMu.Lock()
+		paused := c.pauseUntil.After(time.Now())
+		c.rateMu.Unlock()
+		if !paused {
+			return nil
 		}
 	}
-	c.rateMu.Lock()
-	c.lastReq = time.Now()
-	c.rateMu.Unlock()
-	return nil
 }
 
 func (c *Client) applyHeaders(req *http.Request, isAPI bool) {
@@ -262,7 +313,7 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 	fullURL := c.baseURL + pathAndQuery
 	var out map[string]any
 
-	err := rverrors.RetryWithBackoff(ctx, c.maxRetries, c.retryWait, func(attempt int) error {
+	err := c.retry(ctx, func(attempt int) error {
 		if err := c.waitRateLimit(ctx); err != nil {
 			return err
 		}
@@ -322,7 +373,7 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 		}
 		out = doc
 		return nil
-	}, c.notifyRetry)
+	})
 
 	if err != nil {
 		return nil, err
@@ -333,6 +384,10 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 func inspectInstagramStatus(doc map[string]any) error {
 	if doc == nil {
 		return nil
+	}
+	// "Please wait a few minutes" arrives together with require_login=true. It is a rate limit.
+	if msg := asString(doc["message"]); rverrors.ClassifyMessage(msg) == rverrors.CatRateLimited {
+		return rverrors.New(rverrors.CatRateLimited, msg, nil)
 	}
 	if reqLogin, _ := doc["require_login"].(bool); reqLogin {
 		return rverrors.New(rverrors.CatAuthRequired, "Instagram requires login (require_login=true) — attach valid cookies.txt", nil)
@@ -619,13 +674,10 @@ func (c *Client) DownloadFile(
 		const stallTimeout = 45 * time.Second
 		readCtx, cancelRead := context.WithCancel(ctx)
 		req = req.WithContext(readCtx)
-		var stalled sync.Once
-		isStalled := false
+		var isStalled atomic.Bool
 		stallTimer := time.AfterFunc(stallTimeout, func() {
-			stalled.Do(func() {
-				isStalled = true
-				cancelRead()
-			})
+			isStalled.Store(true)
+			cancelRead()
 		})
 		defer func() {
 			stallTimer.Stop()
@@ -641,7 +693,7 @@ func (c *Client) DownloadFile(
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if isStalled {
+			if isStalled.Load() {
 				return rverrors.New(rverrors.CatTransient, "media request stalled for 45s — retrying", err)
 			}
 			return rverrors.New(rverrors.CatTransient, "media download network error", err)
@@ -733,7 +785,7 @@ func (c *Client) DownloadFile(
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				if isStalled {
+				if isStalled.Load() {
 					return rverrors.New(rverrors.CatTransient, "media stream stalled for 45s — resuming from saved bytes", readErr)
 				}
 				return rverrors.New(rverrors.CatTransient, "interrupted media stream", readErr)

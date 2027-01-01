@@ -208,7 +208,7 @@ func TestEmbedCaptionedFallbackAndParallelHydrationCount(t *testing.T) {
 		{MediaID: "2001", Shortcode: "EMB1", NeedsDetail: true},
 		{MediaID: "9999", Shortcode: "MISS", NeedsDetail: true},
 	}
-	failed := cl.hydrateMediaDetails(context.Background(), "posts", items, 1, 3, nil)
+	failed := cl.hydrateMediaDetails(context.Background(), "posts", items, 1, 3, nil).failed
 	if failed != 1 {
 		t.Fatalf("expected failed=1, got %d", failed)
 	}

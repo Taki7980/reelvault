@@ -28,8 +28,8 @@ var checklistSections = []sectionMeta{
 	{
 		id:         "reels",
 		label:      "Reels",
-		desc:       "every reel, trial reels included when Instagram shows them",
-		lockedDesc: "every reel, trial reels included when Instagram shows them",
+		desc:       "every reel, plus the trial reels Instagram hides",
+		lockedDesc: "every reel, plus the trial reels Instagram hides",
 	},
 	{
 		id:         "reposts",

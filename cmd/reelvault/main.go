@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -182,14 +183,22 @@ func run(args []string) int {
 	fs.BoolVar(&f.extractAudio, "extract-audio", false, "Extract .m4a audio sidecars via optional FFmpeg")
 	fs.BoolVar(&f.embedMetadata, "embed-metadata", false, "Embed caption/date/location EXIF/XMP via optional ExifTool")
 	fs.BoolVar(&f.transcribe, "transcribe", false, "Transcribe videos to .txt/.srt via optional Whisper CLI")
-	fs.BoolVar(&f.hardlinkDedupe, "hardlink-dedupe", false, "Hardlink duplicate Reels from 01_posts into 02_reels (0 extra bytes)")
+	fs.BoolVar(&f.hardlinkDedupe, "hardlink-dedupe", false, "Show Reels that are also posts in both folders without using extra space")
 	fs.BoolVar(&f.ytdlpFallback, "ytdlp-fallback", false, "Fallback to optional yt-dlp if native media extraction fails")
 	fs.BoolVar(&f.noGallery, "no-gallery", false, "Skip generating offline gallery.html after archiving")
+
+	// The full help would bury a one-line mistake, so it is only shown when asked for.
+	showHelp := fs.Usage
+	fs.Usage = func() {}
 
 	// Support both "reelvault --format zip @user" and "@user --format zip".
 	var rawTargets []string
 	for len(args) > 0 {
-		if err := fs.Parse(args); err != nil {
+		if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+			showHelp()
+			return 0
+		} else if err != nil {
+			fmt.Fprintln(os.Stderr, "Run \"reelvault --help\" to see every option.")
 			return 2
 		}
 		rest := fs.Args()
@@ -288,7 +297,9 @@ func run(args []string) int {
 			f.output = "reelvault-archives"
 		}
 	}
-	if f.cookiesFile == "" && !f.noCookies && cfg.CookiesFile != "" {
+	// A login named for this run wins over the saved one.
+	namedLogin := f.cookiesFile != "" || f.cookiesFromBrowser != "" || os.Getenv("REELVAULT_COOKIES_FILE") != ""
+	if !namedLogin && !f.noCookies && cfg.CookiesFile != "" {
 		if _, err := os.Stat(cfg.CookiesFile); err == nil {
 			f.cookiesFile = cfg.CookiesFile
 		}
@@ -493,6 +504,10 @@ func run(args []string) int {
 			return 2
 		}
 		parsedTargets = append(parsedTargets, t)
+	}
+
+	if !jar.IsAuthenticated() && !f.noCookies && !f.quiet && !f.jsonMode {
+		fmt.Fprintln(os.Stderr, signedOutHint(jar))
 	}
 
 	exitCode := 0
@@ -722,24 +737,32 @@ func runUpdate(args []string) int {
 	return 0
 }
 
+// signedOutHint explains why a run will find less than the user may expect.
+func signedOutHint(jar *cookies.Jar) string {
+	why := "Not signed in"
+	if jar.HasSessionID() {
+		why = "Your saved Instagram login has expired"
+	}
+	return why + ": only public posts and reels can be saved. Run \"reelvault login\" to also get reposts, stories, highlights and tagged posts."
+}
+
 func runLogin(args []string) int {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	outPath := fs.String("out", "", "Destination path for Netscape cookies.txt (defaults to config dir)")
 	timeout := fs.Duration("timeout", 5*time.Minute, "Maximum time to wait for manual browser login")
 	browser := fs.String("browser", "", "Optional explicit path to Chrome/Edge/Brave binary")
-	noSave := fs.Bool("no-save-config", false, "Do not remember cookies file path in config.json")
+	noSave := fs.Bool("no-save-config", false, "Do not write the cookies file path to config.json (a login at the default path is still found)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	dest := strings.TrimSpace(*outPath)
 	if dest == "" {
-		dir, err := config.Dir()
-		if err != nil {
+		var err error
+		if dest, err = config.LoginPath(); err != nil {
 			fmt.Fprintf(os.Stderr, "login error: %v\n", err)
 			return 1
 		}
-		dest = filepath.Join(dir, "cookies.txt")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -761,7 +784,7 @@ func runLogin(args []string) int {
 		if cfgErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
 		}
-		cfg.CookiesFile = res.OutPath
+		cfg.RememberLogin(res.OutPath)
 		_ = config.Save(cfg)
 	}
 	fmt.Printf("Saved %d cookie(s) to %s (sessionid=%t, csrftoken=%t, ds_user_id=%t)\n",

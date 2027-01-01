@@ -183,9 +183,38 @@ func TestParseSyncSectionsValidation(t *testing.T) {
 	if _, err := parseSyncSections([]string{"posts", "not_a_section"}, true); err == nil {
 		t.Fatal("expected unknown section error")
 	}
-	defaults, err := parseSyncSections(nil, true)
-	if err != nil || len(defaults) == 0 {
-		t.Fatalf("expected default sections when empty, got %v err=%v", defaults, err)
+	defaultsAuth, err := parseSyncSections(nil, true)
+	if err != nil {
+		t.Fatalf("expected default auth sections when empty, got err=%v", err)
+	}
+	wantAuth := []string{"profile", "posts", "reels", "reposts", "stories", "highlights", "tagged"}
+	if len(defaultsAuth) != len(wantAuth) {
+		t.Fatalf("expected %v, got %v", wantAuth, defaultsAuth)
+	}
+	for i := range wantAuth {
+		if defaultsAuth[i] != wantAuth[i] {
+			t.Fatalf("auth default[%d]: expected %q, got %q (%v)", i, wantAuth[i], defaultsAuth[i], defaultsAuth)
+		}
+	}
+
+	defaultsGuest, err := parseSyncSections(nil, false)
+	if err != nil {
+		t.Fatalf("expected default guest sections when empty, got err=%v", err)
+	}
+	wantGuest := []string{"profile", "posts", "reels"}
+	if len(defaultsGuest) != len(wantGuest) {
+		t.Fatalf("expected %v, got %v", wantGuest, defaultsGuest)
+	}
+	for i := range wantGuest {
+		if defaultsGuest[i] != wantGuest[i] {
+			t.Fatalf("guest default[%d]: expected %q, got %q (%v)", i, wantGuest[i], defaultsGuest[i], defaultsGuest)
+		}
+	}
+}
+
+func TestDefaultRetryWaitIsTwentySeconds(t *testing.T) {
+	if defaultRetryWait != 20*time.Second {
+		t.Fatalf("expected defaultRetryWait 20s, got %s", defaultRetryWait)
 	}
 }
 

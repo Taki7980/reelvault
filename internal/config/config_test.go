@@ -2,9 +2,11 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestLoadFromMissingReturnsDefaults(t *testing.T) {
@@ -30,6 +32,7 @@ func TestLoadFromMissingReturnsDefaults(t *testing.T) {
 func TestSaveToAndLoadFromRoundTrip(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sub", "config.json")
 	want := Config{
+		Version:          2,
 		DefaultOutput:    "D:\\Archives",
 		CookiesFile:      "D:\\cookies.txt",
 		RecentTargets:    []string{"alice", "bob"},
@@ -116,5 +119,81 @@ func TestWatchlistAddRemove(t *testing.T) {
 	}
 	if len(cfg.Watchlist) != 1 || cfg.Watchlist[0] != "@alice" {
 		t.Fatalf("unexpected Watchlist: %+v", cfg.Watchlist)
+	}
+}
+
+func writeFile(t *testing.T, path, body string, age time.Duration) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	when := time.Now().Add(-age)
+	if err := os.Chtimes(path, when, when); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLoadCorrectsDefaultsSavedByOldReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name, body   string
+		wantNoZip    bool
+		wantSections []string
+	}{
+		{"old defaults", `{"no_zip": false, "sections": ["posts","reels","profile"]}`, true, nil},
+		{"old file with a real choice", `{"no_zip": false, "sections": ["reels"]}`, true, []string{"reels"}},
+		{"current file is left alone", `{"version": 2, "no_zip": false, "sections": ["posts","reels","profile"]}`, false, []string{"posts", "reels", "profile"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "config.json")
+			writeFile(t, p, tc.body, 0)
+			cfg, err := LoadFrom(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.NoZip != tc.wantNoZip || !reflect.DeepEqual(cfg.Sections, tc.wantSections) {
+				t.Fatalf("NoZip=%t Sections=%v, want %t %v", cfg.NoZip, cfg.Sections, tc.wantNoZip, tc.wantSections)
+			}
+		})
+	}
+}
+
+func TestLoadFindsStoredLogin(t *testing.T) {
+	const older, newer = 2 * time.Hour, time.Hour
+	for _, tc := range []struct {
+		name      string
+		config    string // empty: no config file
+		configAge time.Duration
+		loginAge  time.Duration // 0: no login file
+		want      bool
+	}{
+		{"login without a config file", "", 0, newer, true},
+		{"login stored after the old config was saved", `{}`, older, newer, true},
+		{"old config saved after the login: signed out", `{}`, newer, older, false},
+		{"new config saved after the login", `{"version": 2}`, newer, older, true},
+		{"signed out", `{"version": 2, "signed_out": true}`, older, newer, false},
+		{"remember is off", `{"version": 2, "forget_login": true}`, older, newer, false},
+		{"no login stored", `{"version": 2}`, older, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			p, login := filepath.Join(dir, "config.json"), filepath.Join(dir, "cookies.txt")
+			if tc.config != "" {
+				writeFile(t, p, tc.config, tc.configAge)
+			}
+			if tc.loginAge != 0 {
+				writeFile(t, login, "# Netscape HTTP Cookie File\n", tc.loginAge)
+			}
+			cfg, err := LoadFrom(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ""
+			if tc.want {
+				want = login
+			}
+			if cfg.CookiesFile != want {
+				t.Fatalf("CookiesFile = %q, want %q", cfg.CookiesFile, want)
+			}
+		})
 	}
 }

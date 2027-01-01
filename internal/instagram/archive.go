@@ -55,7 +55,7 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 		if !c.IsAuthenticated() {
 			return summary, rverrors.New(rverrors.CatAuthRequired, "highlight links require cookies.txt authentication", nil)
 		}
-		doc, err := c.FetchReelsMedia(ctx, "highlight:"+t.HighlightID)
+		doc, err := c.fetchHighlight(ctx, "highlight:"+t.HighlightID, "")
 		if err != nil {
 			return summary, err
 		}
@@ -386,6 +386,10 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		})
 	}
 
+	// A full archive is worth waiting for: keep going after a rate limit instead of giving up.
+	c.patient.Store(true)
+	defer c.patient.Store(false)
+
 	stoppedByRestriction := false
 	// Surface live retry/rate-limit backoff countdowns to the user instead of pausing silently.
 	var retrySec atomic.Value
@@ -408,6 +412,9 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 
 	var cachedPosts []MediaItem
 	var catalogItems []layout.CatalogEntry
+	previousCatalog := loadCatalogEntries(archiveDir)
+	ownMedia := make(map[string]bool) // posts and reels published by this profile
+	gridScanned := make(map[string]bool)
 	for secIdx, sec := range sections {
 		if ctx.Err() != nil {
 			res.StoppedReason = "cancelled by user (Ctrl+C)"
@@ -429,14 +436,34 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			continue
 		}
 
+		// A fast update stops at the first post it already has. That is only safe when an earlier run
+		// finished this section: otherwise everything older than the interruption would stay missing.
+		scanOpts := opts
+		if st != nil && !opts.ZipOnly {
+			if scanOpts.FastUpdate {
+				if state, _ := st.GetCursor(ctx, "complete:"+sec); state == "" {
+					scanOpts.FastUpdate = false
+				}
+				// Archives from before trial reels could be found need one full look at the Reels tab.
+				if sec == "reels" && c.IsAuthenticated() && !prof.IsPrivate {
+					if state, _ := st.GetCursor(ctx, hiddenReelsCursor); state == "" {
+						scanOpts.FastUpdate = false
+					}
+				}
+			}
+			if !scanOpts.FastUpdate {
+				_ = st.SetCursor(ctx, "complete:"+sec, "")
+			}
+		}
+
 		// Collect section items politely (1 paginated worker)
 		var items []MediaItem
 		var highlights []HighlightTray
-		var fetchErr error
+		var fetchErr, hiddenReelsErr error
 
 		switch sec {
 		case "posts":
-			items, fetchErr = c.collectPosts(ctx, prof.ID, prof.Username, usedPublicWeb, initialPosts, initialCursor, initialHasNext || int64(len(initialPosts)) < prof.MediaCount || prof.MediaCount == 0, opts, st, archiveSet, func(n int) {
+			items, fetchErr = c.collectPosts(ctx, prof.ID, prof.Username, usedPublicWeb, initialPosts, initialCursor, initialHasNext || int64(len(initialPosts)) < prof.MediaCount || prof.MediaCount == 0, scanOpts, st, archiveSet, func(n int) {
 				emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("Discovered %d posts...", n))
 			})
 			for _, it := range items {
@@ -444,45 +471,41 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 			cachedPosts = items
 		case "reels":
-			useAuthReelsGQL := false
-			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
-				if usedPublicWeb {
-					return c.FetchPublicReelsPage(ctx, prof.Username, cur)
-				}
-				if useAuthReelsGQL {
+			guestReels := func(cur string) (map[string]any, error) {
+				return c.FetchPublicReelsPage(ctx, prof.Username, cur)
+			}
+			restReels := func(cur string) (map[string]any, error) { return c.FetchClipsPage(ctx, prof.ID, cur) }
+			fetchReels := pageSource(restReels)
+			if c.IsAuthenticated() {
+				fetchReels = pageSource(func(cur string) (map[string]any, error) {
 					return c.FetchAuthPolarisReelsPage(ctx, prof.ID, prof.Username, cur)
-				}
-				doc, err := c.FetchClipsPage(ctx, prof.ID, cur)
-				if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
-					// Switching from REST to GraphQL mid-pagination requires a GraphQL cursor, so start from head;
-					// collectPagedSection's seen map deduplicates already-collected reels.
-					gCur := cur
-					if gCur != "" {
-						gCur = ""
-					}
-					if gDoc, gErr := c.FetchAuthPolarisReelsPage(ctx, prof.ID, prof.Username, gCur); gErr == nil {
-						useAuthReelsGQL = true
-						return gDoc, nil
-					}
-				}
-				return doc, err
-			}, func(n int) {
+				}, restReels, guestReels)
+			} else if usedPublicWeb {
+				fetchReels = guestReels
+			}
+			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, fetchReels, func(n int) {
 				emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("Discovered %d reels...", n))
 			})
-			// Fetch trial reels when authenticated (best-effort; ignores non-restriction 404/403).
-			if c.IsAuthenticated() && !usedPublicWeb && !rverrors.IsRestriction(fetchErr) && rverrors.CategoryOf(fetchErr) != rverrors.CatRateLimited {
-				if trialItems, tErr := c.collectTrialReels(ctx, prof.ID, opts, st, archiveSet); tErr == nil && len(trialItems) > 0 {
-					seenReels := make(map[string]bool, len(items))
-					for _, it := range items {
-						seenReels[it.PostID] = true
+			if c.IsAuthenticated() && !rverrors.IsRestriction(fetchErr) && rverrors.CategoryOf(fetchErr) != rverrors.CatRateLimited {
+				known := len(items)
+				hidden, hErr := c.collectHiddenReels(ctx, prof, items, fetchErr == nil, scanOpts, st, archiveSet, func(n int) {
+					emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("Discovered %d reels. Looking for trial reels (%d checked)...", known, n))
+				})
+				items = append(items, hidden...)
+				switch {
+				case hErr == nil:
+					if len(hidden) > 0 {
+						res.Notes = append(res.Notes, fmt.Sprintf(
+							"Found %d reels that Instagram hides from logged-in visitors, most likely trial reels. They are marked _trial.", len(hidden)))
 					}
-					for _, tr := range trialItems {
-						tr.IsTrial = true
-						if !seenReels[tr.PostID] {
-							seenReels[tr.PostID] = true
-							items = append(items, tr)
-						}
+					if st != nil && !opts.ZipOnly && ctx.Err() == nil {
+						_ = st.SetCursor(ctx, hiddenReelsCursor, "yes")
 					}
+				case ctx.Err() != nil:
+				case rverrors.IsRetryable(hErr):
+					hiddenReelsErr = fmt.Errorf("the search for trial reels was cut short, run again to finish it: %w", hErr)
+				default:
+					res.Notes = append(res.Notes, "Trial reels could not be checked: Instagram does not show this profile to logged-out visitors.")
 				}
 			}
 		case "reposts":
@@ -490,7 +513,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive reposts"
 				continue
 			}
-			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, func(cur string) (map[string]any, error) {
 				return c.FetchAuthRepostsPage(ctx, prof.ID, prof.Username, cur)
 			}, func(n int) {
 				emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("Discovered %d reposts...", n))
@@ -500,12 +523,11 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive active stories"
 				continue
 			}
-			doc, err := c.FetchReelsMedia(ctx, fmt.Sprintf("%d", prof.ID))
-			if err != nil && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
-				if gDoc, gErr := c.FetchAuthStoriesGraphQL(ctx, prof.ID, prof.Username); gErr == nil {
-					doc, err = gDoc, nil
-				}
-			}
+			doc, err := pageSource(func(string) (map[string]any, error) {
+				return c.FetchAuthStoriesGraphQL(ctx, prof.ID, prof.Username)
+			}, func(string) (map[string]any, error) {
+				return c.FetchReelsMedia(ctx, fmt.Sprintf("%d", prof.ID))
+			})("")
 			if err != nil {
 				fetchErr = err
 			} else {
@@ -516,40 +538,35 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive highlights"
 				continue
 			}
-			trayDoc, err := c.FetchHighlightsTray(ctx, prof.ID)
+			trayDoc, err := pageSource(func(string) (map[string]any, error) {
+				return c.FetchAuthHighlightsTray(ctx, prof.ID, prof.Username)
+			}, func(string) (map[string]any, error) {
+				return c.FetchHighlightsTray(ctx, prof.ID)
+			})("")
 			if err != nil {
 				fetchErr = err
 			} else {
 				highlights = ParseHighlightsTray(trayDoc)
-				for _, h := range highlights {
-					if ctx.Err() != nil {
-						break
-					}
-					hDoc, err := c.FetchReelsMedia(ctx, h.ID)
-					if err != nil {
-						if rverrors.IsRestriction(err) {
-							fetchErr = err
-							break
-						}
-						continue
-					}
-					items = append(items, ParseReelsMedia(hDoc, "highlights", h.ID)...)
-				}
+				items, fetchErr = c.collectHighlights(ctx, highlights, prof.Username)
 			}
 		case "tagged":
 			if !c.IsAuthenticated() {
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive tagged posts"
 				continue
 			}
-			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, pageSource(func(cur string) (map[string]any, error) {
+				return c.FetchAuthTaggedPage(ctx, prof.ID, prof.Username, cur)
+			}, func(cur string) (map[string]any, error) {
 				return c.FetchTaggedPage(ctx, prof.ID, cur)
-			}, nil)
+			}), func(n int) {
+				emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("Discovered %d tagged posts...", n))
+			})
 		case "saved":
 			if !c.IsAuthenticated() {
 				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive saved posts"
 				continue
 			}
-			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
+			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, func(cur string) (map[string]any, error) {
 				return c.FetchSavedPage(ctx, cur)
 			}, nil)
 
@@ -578,7 +595,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 			if len(items) == 0 && len(cachedPosts) == 0 && !usedPublicWeb && c.IsAuthenticated() && prof.ID > 0 {
 				// No cached posts yet (e.g. user ran --include igtv alone): fetch feed once and filter.
-				allPosts, pErr := c.collectPosts(ctx, prof.ID, prof.Username, false, initialPosts, initialCursor, initialHasNext, opts, st, archiveSet, nil)
+				allPosts, pErr := c.collectPosts(ctx, prof.ID, prof.Username, false, initialPosts, initialCursor, initialHasNext, scanOpts, st, archiveSet, nil)
 				if pErr != nil {
 					fetchErr = pErr
 				} else {
@@ -600,12 +617,16 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			continue
 		}
 
-		if fetchErr == nil && (!opts.FastUpdate || opts.ZipOnly) && opts.MaxCount == 0 {
-			expected := map[string]int64{"posts": prof.MediaCount, "reels": prof.ClipsCount}[sec]
-			if int64(len(items)) < expected {
-				fetchErr = fmt.Errorf("Instagram returned %d of %d %s. Check access and retry", len(items), expected, sec)
+		if sec == "posts" || sec == "reels" {
+			for _, it := range items {
+				// Trial reels are not part of the number on the profile.
+				if !it.IsTrial && (it.OwnerID == 0 || it.OwnerID == prof.ID) {
+					ownMedia[it.PostID] = true
+				}
 			}
+			gridScanned[sec] = fetchErr == nil && !scanOpts.FastUpdate && opts.MaxCount == 0
 		}
+
 		// Save highlight covers & title.txt (only organized layout uses per-highlight subfolders)
 		hlDirs := make(map[string]string, len(highlights))
 		hlTitles := make(map[string]string, len(highlights))
@@ -641,41 +662,22 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 		}
 		filtered := filterItems(items, filterOpts, sec, postIDsForDedupe)
 
-		// On --fast-update, skip GraphQL detail hydration for posts already recorded in SQLite.
-		var skipHydrate map[string]bool
-		if opts.FastUpdate && st != nil && !opts.NoResume {
-			if recs, err := st.ListMediaBySection(ctx, sec); err == nil && len(recs) > 0 {
-				skipHydrate = make(map[string]bool, len(recs))
-				for _, r := range recs {
-					skipHydrate[r.PostID] = true
-				}
+		prevSaved := atomic.LoadInt64(&totalDownloaded) + atomic.LoadInt64(&totalSkipped)
+		failedBefore := atomic.LoadInt64(&totalFailed)
+		// Files that are already on disk need no request at all.
+		toDownload := filtered
+		if !opts.NoResume && layoutMode == layout.LayoutClean {
+			rest, have, files, linked := reuseSaved(archiveDir, sec, filtered, previousCatalog, hlTitles)
+			toDownload = rest
+			catalogItems = append(catalogItems, have...)
+			atomic.AddInt64(&totalSkipped, int64(files))
+			atomic.AddInt64(&totalDone, int64(len(have)))
+			if st != nil && len(linked) > 0 {
+				_ = st.RecordMediaBatch(ctx, linked)
 			}
-		}
-
-		// Hydrate any Polaris grid stubs so every photo is original high-res, every carousel
-		// includes ALL slides, and every video/reel uses the highest-quality progressive MP4.
-		var toDownload []MediaItem
-		if len(skipHydrate) > 0 {
-			for _, it := range filtered {
-				if it.NeedsDetail && skipHydrate[it.PostID] {
-					atomic.AddInt64(&totalSkipped, 1)
-					atomic.AddInt64(&totalDone, 1)
-					continue
-				}
-				toDownload = append(toDownload, it)
+			if len(have) > 0 {
+				emit(PhaseScanning, sec, secIdx+1, "", 0, 0, 0, fmt.Sprintf("%d already saved, %d to download", len(have), len(rest)))
 			}
-		} else {
-			toDownload = filtered
-		}
-		if hydrateFailed := c.hydrateMediaDetails(ctx, sec, toDownload, secIdx+1, opts.MaxWorkers, emit); hydrateFailed > 0 {
-			if fetchErr == nil {
-				fetchErr = fmt.Errorf("missing full media for %d items. Retry to finish", hydrateFailed)
-			}
-			// Keep photos/carousels that already have downloadable media URLs; only drop items
-			// with no usable media (e.g. unhydrated videos that only have a thumbnail image).
-			toDownload = slices.DeleteFunc(toDownload, func(it MediaItem) bool {
-				return it.NeedsDetail && !hasDownloadableMedia(it)
-			})
 		}
 
 		// Adjust total expected dynamically as real counts are discovered
@@ -683,9 +685,27 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			atomic.StoreInt64(&totalExpected, atomic.LoadInt64(&totalDone)+int64(len(toDownload)))
 		}
 
-		// Download section media concurrently with bounded errgroup + URL-refresh retry passes
-		prevSaved := atomic.LoadInt64(&totalDownloaded) + atomic.LoadInt64(&totalSkipped)
-		secCatalog, secUnavail, dlErr := c.downloadSectionItems(ctx, sec, toDownload, archiveDir, hlDirs, hlTitles, opts, st, postFilePaths, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, emit, sink)
+		// Look up full-quality links and download at the same time, a few items at a time. Files
+		// appear early, links do not expire while waiting, and an interrupted run keeps its progress.
+		var lastDownload atomic.Int64
+		downloadEmit := func(phase ProgressPhase, s string, idx int, file string, fDone, fTotal int64, speed float64, msg string) {
+			lastDownload.Store(time.Now().UnixNano())
+			emit(phase, s, idx, file, fDone, fTotal, speed, msg)
+		}
+		lookupEmit := func(phase ProgressPhase, s string, idx int, file string, fDone, fTotal int64, speed float64, msg string) {
+			// Both run at once. Show the lookup only while no file is moving.
+			if time.Since(time.Unix(0, lastDownload.Load())) > 2*time.Second {
+				emit(phase, s, idx, file, fDone, fTotal, speed, msg)
+			}
+		}
+		batches, hydrateErr := c.hydrateInBatches(ctx, sec, toDownload, secIdx+1, opts, lookupEmit)
+		secCatalog, secUnavail, dlErr := c.downloadSectionItems(ctx, sec, batches, archiveDir, hlDirs, hlTitles, opts, st, postFilePaths, secIdx+1, &totalDone, &totalDownloaded, &totalSkipped, &totalFailed, &totalBytes, downloadEmit, sink)
+		if gone, err := hydrateErr(); err != nil || len(gone) > 0 {
+			secUnavail = append(secUnavail, gone...)
+			if fetchErr == nil || rverrors.IsRestriction(err) {
+				fetchErr = err
+			}
+		}
 		catalogItems = append(catalogItems, secCatalog...)
 		res.Unavailable = append(res.Unavailable, secUnavail...)
 		res.SectionItems[sec] = (atomic.LoadInt64(&totalDownloaded) + atomic.LoadInt64(&totalSkipped)) - prevSaved
@@ -701,15 +721,22 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 		} else if dlErr != nil && !errors.Is(dlErr, context.Canceled) {
 			res.SectionErrors[sec] = dlErr.Error()
+		} else if hiddenReelsErr != nil {
+			res.SectionErrors[sec] = hiddenReelsErr.Error()
 		} else if ctx.Err() == nil {
-
 			res.SectionsCompleted = append(res.SectionsCompleted, sec)
+			unfiltered := opts.MaxCount == 0 && opts.Since == nil && opts.Until == nil && !opts.OnlyVideos && !opts.OnlyPhotos
+			if st != nil && unfiltered && atomic.LoadInt64(&totalFailed) == failedBefore {
+				_ = st.SetCursor(ctx, "complete:"+sec, "yes")
+			}
 		}
 
 		if stoppedByRestriction {
 			break
 		}
 	}
+
+	c.checkGridCount(prof, ownMedia, gridScanned, &res)
 
 	res.Downloaded = atomic.LoadInt64(&totalDownloaded)
 	res.Skipped = atomic.LoadInt64(&totalSkipped)
@@ -873,7 +900,7 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	}
 	folderName := fmt.Sprintf("media_%s_%s", t.MediaKind, t.Shortcode)
 	if len(items) > 0 && items[0].NeedsDetail {
-		if c.hydrateMediaDetails(ctx, fetchSection, items, 1, opts.MaxWorkers, nil) > 0 {
+		if c.hydrateMediaDetails(ctx, fetchSection, items, 1, opts.MaxWorkers, nil).failed > 0 {
 			return res, fmt.Errorf("incomplete media for %s", t.Shortcode)
 		}
 	}
@@ -938,7 +965,7 @@ func (c *Client) syncSingleMedia(ctx context.Context, t target.Target, opts Sync
 	res.SectionsRequested = []string{"media"}
 
 	var done, downloaded, skipped, failed, totalBytes int64
-	singleCatalog, singleUnavail, err := c.downloadSectionItems(ctx, fetchSection, items, archiveDir, nil, nil, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
+	singleCatalog, singleUnavail, err := c.downloadSectionItems(ctx, fetchSection, oneBatch(items), archiveDir, nil, nil, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
 		func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
 			emitProgress(sink, ProgressEvent{
 				Phase: phase, Section: sec, SectionIndex: 1, SectionTotal: 1,
@@ -1111,6 +1138,14 @@ func (c *Client) saveProfileAssets(ctx context.Context, prof *ProfileInfo, archi
 
 func (c *Client) fetchProfileAuto(ctx context.Context, username string) (*ProfileInfo, []MediaItem, string, bool, bool, error) {
 	if c.IsAuthenticated() {
+		// Prefer authenticated HTML + PolarisProfilePageContentQuery because Instagram gates/404s REST web_profile_info.
+		prof, items, cursor, hasNext, aErr := c.FetchAuthProfile(ctx, username)
+		if aErr == nil && prof != nil {
+			return prof, items, cursor, hasNext, false, nil
+		}
+		if rverrors.IsRestriction(aErr) || rverrors.CategoryOf(aErr) == rverrors.CatRateLimited {
+			return nil, nil, "", false, false, aErr
+		}
 		doc, err := c.FetchWebProfile(ctx, username)
 		if err == nil {
 			prof, items, cursor, hasNext := ParseProfileFromWebInfo(doc)
@@ -1118,12 +1153,13 @@ func (c *Client) fetchProfileAuto(ctx context.Context, username string) (*Profil
 				return prof, items, cursor, hasNext, false, nil
 			}
 		}
-		// Fallback to guest SSR web profile if REST web_profile_info fails (404/429/HTML).
-		// Note: PolarisLoggedOutDesktopWWW* uses isolated guest cookies, so this succeeds even
-		// when authenticated cookies are attached and Instagram gates /api/v1/users/web_profile_info/.
+		// Fallback to guest SSR web profile if authenticated GraphQL and REST web_profile_info both fail.
 		prof, items, cursor, hasNext, pErr := c.FetchPublicProfilePage(ctx, username)
 		if pErr == nil && prof != nil {
 			return prof, items, cursor, hasNext, true, nil
+		}
+		if aErr != nil {
+			return nil, nil, "", false, false, aErr
 		}
 		if err != nil {
 			return nil, nil, "", false, false, err
@@ -1154,7 +1190,7 @@ func (c *Client) hydrateMediaDetails(
 	secIdx int,
 	maxWorkers int,
 	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
-) int {
+) hydrateReport {
 	var indices []int
 	for i := range items {
 		if items[i].NeedsDetail {
@@ -1163,7 +1199,7 @@ func (c *Client) hydrateMediaDetails(
 	}
 	need := len(indices)
 	if need == 0 {
-		return 0
+		return hydrateReport{}
 	}
 
 	// Cap concurrent detail hydration at 3 workers to stay polite while eliminating serial latency.
@@ -1177,9 +1213,39 @@ func (c *Client) hydrateMediaDetails(
 	warmed := c.postDetailDocID != "" && c.webLSD != ""
 	c.rateMu.Unlock()
 
-	var done, failed atomic.Int64
+	var done atomic.Int64
+	var repMu sync.Mutex
+	var rep hydrateReport
+	refusals := 0 // restrictions in a row: one can be about a single post, several are about the account
+	fail := func(idx int, err error) {
+		repMu.Lock()
+		defer repMu.Unlock()
+		rep.failed++
+		switch cat := rverrors.CategoryOf(err); {
+		case cat == rverrors.CatRateLimited:
+			rep.halted = err
+		case rverrors.IsRestriction(err):
+			if refusals++; refusals >= 3 {
+				rep.halted = err
+			}
+		case cat == rverrors.CatNotFound && c.IsAuthenticated():
+			if rep.gone == nil {
+				rep.gone = make(map[string]string)
+			}
+			rep.gone[items[idx].PostID] = "no longer available on Instagram"
+		}
+	}
 	hydrateOne := func(idx int) {
 		if ctx.Err() != nil {
+			return
+		}
+		repMu.Lock()
+		halted := rep.halted != nil
+		if halted {
+			rep.failed++
+		}
+		repMu.Unlock()
+		if halted {
 			return
 		}
 		d := done.Add(1)
@@ -1190,7 +1256,7 @@ func (c *Client) hydrateMediaDetails(
 		}
 		var full MediaItem
 		var bestPartial MediaItem
-		var err error
+		var err, infoErr error
 		if c.IsAuthenticated() {
 			id := asInt64(orig.MediaID)
 			if id == 0 && orig.Shortcode != "" {
@@ -1201,9 +1267,10 @@ func (c *Client) hydrateMediaDetails(
 			if id > 0 {
 				doc, detailErr := c.FetchMediaInfo(ctx, id)
 				if rverrors.IsRestriction(detailErr) || rverrors.CategoryOf(detailErr) == rverrors.CatRateLimited {
-					failed.Add(1)
+					fail(idx, detailErr)
 					return
 				}
+				infoErr = detailErr
 				if detailErr == nil {
 					media, _, _ := ParseFeedResponse(doc, sec)
 					if len(media) > 0 {
@@ -1258,6 +1325,8 @@ func (c *Client) hydrateMediaDetails(
 			if dst.ProductType == "" {
 				dst.ProductType = orig.ProductType
 			}
+			// Only the list a reel came from shows that it is a trial reel.
+			dst.IsTrial = dst.IsTrial || orig.IsTrial
 		}
 		expectedSlides := max(int64(len(orig.Slides)), asInt64(orig.Raw["carousel_media_count"]),
 			int64(len(asSlice(orig.Raw["carousel_media"]))), int64(len(asSlice(nestedVal(orig.Raw, "edge_sidecar_to_children", "edges")))))
@@ -1271,11 +1340,19 @@ func (c *Client) hydrateMediaDetails(
 				bestPartial.NeedsDetail = true
 				items[idx] = bestPartial
 			}
-			failed.Add(1)
+			// Only call a post gone when both lookups say so: one of them answering 404 can also mean
+			// that Instagram moved the endpoint.
+			if rverrors.CategoryOf(err) == rverrors.CatNotFound && rverrors.CategoryOf(infoErr) != rverrors.CatNotFound {
+				err = rverrors.New(rverrors.CatTransient, "could not load the full details", infoErr)
+			}
+			fail(idx, err)
 			return
 		}
 		mergeMeta(&full)
 		items[idx] = full
+		repMu.Lock()
+		refusals = 0
+		repMu.Unlock()
 	}
 
 	start := 0
@@ -1284,7 +1361,7 @@ func (c *Client) hydrateMediaDetails(
 		start = 1
 	}
 	if start >= len(indices) {
-		return int(failed.Load())
+		return rep
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -1300,7 +1377,147 @@ func (c *Client) hydrateMediaDetails(
 		})
 	}
 	_ = g.Wait()
-	return int(failed.Load())
+	return rep
+}
+
+// hydrateReport says how looking up full-quality links went.
+type hydrateReport struct {
+	failed int
+	halted error             // Instagram stopped answering this account: more requests would not help
+	gone   map[string]string // post ID to reason, for posts that no longer exist
+}
+
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// hydrateBatchSize is how many items get their full-quality links before they are downloaded.
+const hydrateBatchSize = 24
+
+// hydrateInBatches looks up full-quality links in the background and hands items over in batches.
+// Items that fail are tried again after the rest. The returned function reports, once the channel is
+// closed, which posts are gone and whether anything is still missing.
+func (c *Client) hydrateInBatches(
+	ctx context.Context, sec string, items []MediaItem, secIdx int, opts SyncOptions,
+	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
+) (<-chan []MediaItem, func() ([]UnavailableItem, error)) {
+	out := make(chan []MediaItem, 1)
+	var gone []UnavailableItem
+	var result error
+	total := 0
+	for _, it := range items {
+		if it.NeedsDetail {
+			total++
+		}
+	}
+	send := func(batch []MediaItem) bool {
+		if len(batch) == 0 {
+			return true
+		}
+		select {
+		case out <- batch:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	go func() {
+		defer close(out)
+		var halted error
+		looked := 0
+		// hydrate returns the items of batch that still have nothing worth downloading.
+		hydrate := func(batch []MediaItem) (missing []MediaItem, ok bool) {
+			stubs := 0
+			for _, it := range batch {
+				if it.NeedsDetail {
+					stubs++
+				}
+			}
+			base := looked
+			looked += stubs
+			if halted == nil && stubs > 0 {
+				rep := c.hydrateMediaDetails(ctx, sec, batch, secIdx, opts.MaxWorkers,
+					func(_ ProgressPhase, s string, idx int, file string, d, _ int64, _ float64, _ string) {
+						if total > 0 {
+							emit(PhaseScanning, s, idx, file, 0, 0, 0,
+								fmt.Sprintf("Getting full-quality links (%d/%d)", min(base+int(d), total), total))
+						}
+					})
+				halted = rep.halted
+				batch = slices.DeleteFunc(batch, func(it MediaItem) bool {
+					reason, isGone := rep.gone[it.PostID]
+					if isGone {
+						gone = append(gone, unavailableItem(sec, it, reason))
+					}
+					return isGone
+				})
+			}
+			ready := make([]MediaItem, 0, len(batch))
+			for _, it := range batch {
+				if it.NeedsDetail {
+					missing = append(missing, it)
+				} else {
+					ready = append(ready, it)
+				}
+			}
+			return missing, send(ready)
+		}
+
+		var missing []MediaItem
+		for batch := range slices.Chunk(items, hydrateBatchSize) {
+			left, ok := hydrate(slices.Clone(batch))
+			missing = append(missing, left...)
+			if !ok {
+				return
+			}
+		}
+		for round := 1; round <= 2 && len(missing) > 0 && halted == nil && opts.MaxRetries > 0; round++ {
+			wait := time.Duration(round) * c.retryWait
+			c.notifyRetry(round, wait, rverrors.New(rverrors.CatTransient,
+				fmt.Sprintf("%d item(s) without full-quality links", len(missing)), nil))
+			if sleepContext(ctx, wait) != nil {
+				return
+			}
+			total, looked = len(missing), 0
+			left, ok := hydrate(missing)
+			if !ok {
+				return
+			}
+			missing = left
+		}
+		if len(missing) == 0 {
+			return
+		}
+		// Keep photos and carousels that already have usable links. A video stub only has a cover
+		// image, and saving that in place of the video would hide the gap.
+		result = fmt.Errorf("missing full media for %d items. Run again to finish", len(missing))
+		if halted != nil {
+			result = halted
+		}
+		send(slices.DeleteFunc(missing, func(it MediaItem) bool { return !hasDownloadableMedia(it) }))
+	}()
+	return out, func() ([]UnavailableItem, error) { return gone, result }
+}
+
+func unavailableItem(section string, it MediaItem, reason string) UnavailableItem {
+	igURL := ""
+	if it.Shortcode != "" {
+		igURL = "https://www.instagram.com/p/" + it.Shortcode + "/"
+	}
+	return UnavailableItem{Section: section, ID: it.PostID, URL: igURL, Reason: reason}
+}
+
+// oneBatch wraps items that need no further lookups.
+func oneBatch(items []MediaItem) <-chan []MediaItem {
+	out := make(chan []MediaItem, 1)
+	out <- items
+	close(out)
+	return out
 }
 
 func (c *Client) collectPosts(
@@ -1323,30 +1540,132 @@ func (c *Client) collectPosts(
 		return initial, errors.New("missing profile ID for pagination")
 	}
 	// REST and embedded GraphQL cursors differ.
-	if !usedPublicWeb {
+	if !usedPublicWeb || c.IsAuthenticated() {
 		initialCursor = ""
 	}
-	useAuthGQL := false
-	return c.collectPagedSection(ctx, "posts", initial, initialCursor, opts, st, archiveSet, func(cursor string) (map[string]any, error) {
-		if usedPublicWeb {
-			return c.FetchPublicPostsPage(ctx, username, cursor)
-		}
-		if useAuthGQL {
+	fetch := func(cursor string) (map[string]any, error) { return c.FetchUserFeedPage(ctx, userID, cursor) }
+	guest := func(cursor string) (map[string]any, error) { return c.FetchPublicPostsPage(ctx, username, cursor) }
+	if c.IsAuthenticated() {
+		fetch = pageSource(func(cursor string) (map[string]any, error) {
 			return c.FetchAuthPolarisPostsPage(ctx, username, cursor)
+		}, fetch, guest)
+	} else if usedPublicWeb {
+		fetch = guest
+	}
+	return c.collectPagedSection(ctx, "posts", initial, initialCursor, opts, st, archiveSet, fetch, onCount)
+}
+
+type pageFetcher func(cursor string) (map[string]any, error)
+
+// pageSource uses whichever endpoint answers the first page and stays with it, because cursors from
+// one endpoint mean nothing to the other. Logged-in callers pass the GraphQL query Instagram's own
+// site uses first: the older REST endpoints mostly answer 404 or 500 now. The first error is the one
+// reported, unless a later endpoint says that Instagram is blocking or slowing down the account.
+func pageSource(sources ...pageFetcher) pageFetcher {
+	var chosen pageFetcher
+	return func(cursor string) (map[string]any, error) {
+		if chosen != nil {
+			return chosen(cursor)
 		}
-		doc, err := c.FetchUserFeedPage(ctx, userID, cursor)
-		if err != nil && c.IsAuthenticated() && !rverrors.IsRestriction(err) && rverrors.CategoryOf(err) != rverrors.CatRateLimited {
-			gCur := cursor
-			if gCur != "" {
-				gCur = ""
+		var first error
+		for _, source := range sources {
+			doc, err := source(cursor)
+			if err == nil {
+				chosen = source
+				return doc, nil
 			}
-			if gDoc, gErr := c.FetchAuthPolarisPostsPage(ctx, username, gCur); gErr == nil {
-				useAuthGQL = true
-				doc, err = gDoc, nil
+			if rverrors.IsRestriction(err) || rverrors.CategoryOf(err) == rverrors.CatRateLimited {
+				return nil, err
+			}
+			if first == nil {
+				first = err
 			}
 		}
-		return doc, err
-	}, onCount)
+		return nil, first
+	}
+}
+
+func (c *Client) fetchHighlight(ctx context.Context, id, username string) (map[string]any, error) {
+	return pageSource(func(string) (map[string]any, error) {
+		return c.FetchAuthHighlightGraphQL(ctx, []string{id}, username)
+	}, func(string) (map[string]any, error) {
+		return c.FetchReelsMedia(ctx, id)
+	})("")
+}
+
+// highlightsPerRequest is how many albums one request asks for.
+const highlightsPerRequest = 5
+
+// collectHighlights reads every album. An album that cannot be read is reported, never skipped.
+func (c *Client) collectHighlights(ctx context.Context, albums []HighlightTray, username string) ([]MediaItem, error) {
+	var items []MediaItem
+	got := make(map[string]bool, len(albums))
+	for chunk := range slices.Chunk(albums, highlightsPerRequest) {
+		ids := make([]string, len(chunk))
+		for i, h := range chunk {
+			ids[i] = h.ID
+		}
+		doc, err := c.FetchAuthHighlightGraphQL(ctx, ids, username)
+		if rverrors.IsRestriction(err) || (err != nil && ctx.Err() != nil) {
+			return items, err
+		}
+		if err != nil {
+			continue // each album of this chunk is tried on its own below
+		}
+		for _, it := range ParseReelsMedia(doc, "highlights", "") {
+			got[it.HighlightID] = true
+			items = append(items, it)
+		}
+	}
+	var failed []string
+	var lastErr error
+	for _, h := range albums {
+		if got[h.ID] {
+			continue
+		}
+		doc, err := c.fetchHighlight(ctx, h.ID, username)
+		if rverrors.IsRestriction(err) || (err != nil && ctx.Err() != nil) {
+			return items, err
+		}
+		album := ParseReelsMedia(doc, "highlights", h.ID)
+		items = append(items, album...)
+		if err != nil || (len(album) == 0 && h.Count > 0) {
+			failed = append(failed, firstNonEmpty(h.Title, h.ID))
+			lastErr = err
+		}
+	}
+	if len(failed) > 0 {
+		return items, fmt.Errorf("could not read %d of %d highlight albums (%s). Run again to finish: %w",
+			len(failed), len(albums), strings.Join(failed, ", "),
+			rverrors.New(rverrors.CatTransient, "album unavailable", lastErr))
+	}
+	return items, nil
+}
+
+// checkGridCount compares what was found with the number Instagram shows on the profile. That number
+// counts posts and reels together, so neither section can be judged alone.
+func (c *Client) checkGridCount(prof *ProfileInfo, own map[string]bool, scanned map[string]bool, res *SyncResult) {
+	missing := prof.MediaCount - int64(len(own))
+	if missing <= 0 || !scanned["posts"] {
+		return
+	}
+	reelsRequested := slices.Contains(res.SectionsRequested, "reels")
+	switch {
+	case !reelsRequested:
+		res.Notes = append(res.Notes, fmt.Sprintf(
+			"The profile counts %d posts and %d are on the main grid. The rest are usually on the Reels tab: include reels to save them.",
+			prof.MediaCount, len(own)))
+	case !scanned["reels"]:
+		return // the reels section already reports its own error
+	case c.IsAuthenticated():
+		res.Notes = append(res.Notes, fmt.Sprintf(
+			"The profile counts %d posts and Instagram showed %d to this account. The other %d are hidden from it, for example trial reels or restricted posts.",
+			prof.MediaCount, len(own), missing))
+	default:
+		res.SectionErrors["posts"] = fmt.Sprintf(
+			"Instagram showed %d of %d posts without a login. Add cookies.txt to get the rest", len(own), prof.MediaCount)
+		res.SectionsCompleted = slices.DeleteFunc(res.SectionsCompleted, func(s string) bool { return s == "posts" })
+	}
 }
 
 // hasDownloadableMedia reports whether an item has at least one real media URL to download
@@ -1365,6 +1684,9 @@ func hasDownloadableMedia(it MediaItem) bool {
 	}
 	return false
 }
+
+// pageRetrySteps multiply the retry wait between attempts at one page that came back broken.
+var pageRetrySteps = []int{1, 3, 6}
 
 func (c *Client) collectPagedSection(
 	ctx context.Context,
@@ -1392,13 +1714,33 @@ func (c *Client) collectPagedSection(
 		if ctx.Err() != nil {
 			return items, ctx.Err()
 		}
-		doc, err := fetch(cursor)
-		if err != nil {
-			return items, err
-		}
-		batch, next, more, valid := parseFeedPage(doc, section)
-		if !valid {
-			return items, fmt.Errorf("Instagram returned an unrecognized %s page after %d items", section, len(items))
+		var batch []MediaItem
+		var next string
+		var more bool
+		var pageErr error
+		for attempt := 0; ; attempt++ {
+			var doc map[string]any
+			if doc, pageErr = fetch(cursor); pageErr == nil {
+				var valid bool
+				batch, next, more, valid = parseFeedPage(doc, section)
+				if !valid {
+					pageErr = rverrors.New(rverrors.CatTransient,
+						fmt.Sprintf("Instagram returned an unrecognized %s page after %d items", section, len(items)), nil)
+				} else if more && (next == "" || seenCursors[next]) {
+					pageErr = rverrors.New(rverrors.CatTransient,
+						fmt.Sprintf("%s pagination stalled after %d items", section, len(items)), nil)
+				}
+			}
+			// One bad page must not end a long profile early, so ask for the same page again.
+			if pageErr == nil || rverrors.CategoryOf(pageErr) != rverrors.CatTransient ||
+				c.maxRetries <= 0 || attempt >= len(pageRetrySteps) {
+				break
+			}
+			wait := time.Duration(pageRetrySteps[attempt]) * c.retryWait
+			c.notifyRetry(attempt, wait, pageErr)
+			if err := sleepContext(ctx, wait); err != nil {
+				return items, err
+			}
 		}
 		stopFast := false
 		for _, it := range batch {
@@ -1421,11 +1763,14 @@ func (c *Client) collectPagedSection(
 		if onCount != nil {
 			onCount(len(items))
 		}
-		if stopFast || !more {
+		if stopFast {
 			break
 		}
-		if next == "" || seenCursors[next] {
-			return items, fmt.Errorf("%s pagination stalled after %d items", section, len(items))
+		if pageErr != nil {
+			return items, pageErr
+		}
+		if !more {
+			break
 		}
 		seenCursors[next] = true
 		cursor = next
@@ -1438,7 +1783,7 @@ func (c *Client) syncHighlightTarget(ctx context.Context, t target.Target, opts 
 		return res, rverrors.New(rverrors.CatAuthRequired, "highlight links require cookies.txt authentication", nil)
 	}
 	hid := "highlight:" + t.HighlightID
-	doc, err := c.FetchReelsMedia(ctx, hid)
+	doc, err := c.fetchHighlight(ctx, hid, "")
 	if err != nil {
 		return res, err
 	}
@@ -1459,7 +1804,7 @@ func (c *Client) syncHighlightTarget(ctx context.Context, t target.Target, opts 
 	hlDirs := map[string]string{hid: layout.HighlightFolderWithLayout(archiveDir, 1, t.HighlightID, hid, layout.NormalizeLayout(opts.Layout, opts.Flat))}
 	hlTitles := map[string]string{hid: t.HighlightID}
 	var done, downloaded, skipped, failed, totalBytes int64
-	_, unavail, dlErr := c.downloadSectionItems(ctx, "highlights", items, archiveDir, hlDirs, hlTitles, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
+	_, unavail, dlErr := c.downloadSectionItems(ctx, "highlights", oneBatch(items), archiveDir, hlDirs, hlTitles, opts, nil, nil, 1, &done, &downloaded, &skipped, &failed, &totalBytes,
 		func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
 			emitProgress(sink, ProgressEvent{
 				Phase: phase, Section: sec, SectionIndex: 1, SectionTotal: 1,
@@ -1498,10 +1843,57 @@ func (c *Client) syncHighlightTarget(ctx context.Context, t target.Target, opts 
 	return res, dlErr
 }
 
-func (c *Client) collectTrialReels(ctx context.Context, userID int64, opts SyncOptions, st *store.Store, archiveSet map[string]struct{}) ([]MediaItem, error) {
-	return c.collectPagedSection(ctx, "reels", nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
-		return c.FetchTrialClipsPage(ctx, userID, cur)
+// hiddenReelsCursor remembers that the whole logged-out Reels tab was read once.
+const hiddenReelsCursor = "complete:hidden_reels"
+
+// collectHiddenReels finds the creator's reels that are missing from the logged-in Reels tab.
+// Instagram hides trial reels there, but still lists them on the Reels tab that logged-out visitors
+// of a public profile get, often hundreds of them. known is the logged-in list; when it is complete,
+// everything new is marked as a trial reel.
+func (c *Client) collectHiddenReels(ctx context.Context, prof *ProfileInfo, known []MediaItem, knownComplete bool,
+	opts SyncOptions, st *store.Store, archiveSet map[string]struct{}, onCount func(int)) ([]MediaItem, error) {
+	seen := make(map[string]bool, len(known))
+	// With a maximum count the logged-in list stops early, so an older reel that is missing from it
+	// is not hidden, only not reached yet.
+	var reached time.Time
+	for _, it := range known {
+		seen[it.PostID] = true
+		if opts.MaxCount > 0 && len(known) >= opts.MaxCount && !it.IsPinned {
+			if posted := postedAt(it); reached.IsZero() || posted.Before(reached) {
+				reached = posted
+			}
+		}
+	}
+	var listed []MediaItem
+	var err error
+	if !prof.IsPrivate { // logged-out visitors see nothing of a private profile
+		listed, err = c.collectPagedSection(ctx, "reels", nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
+			return c.FetchPublicReelsPage(ctx, prof.Username, cur)
+		}, onCount)
+	}
+	var hidden []MediaItem
+	for _, it := range listed {
+		if seen[it.PostID] || postedAt(it).Before(reached) {
+			continue
+		}
+		seen[it.PostID] = true
+		it.IsTrial = it.IsTrial || knownComplete
+		hidden = append(hidden, it)
+	}
+	// The creator's own account gets its trial reels from a separate list.
+	own, ownErr := c.collectPagedSection(ctx, "reels", nil, "", opts, st, archiveSet, func(cur string) (map[string]any, error) {
+		return c.FetchTrialClipsPage(ctx, prof.ID, cur)
 	}, nil)
+	if ownErr == nil {
+		for _, it := range own {
+			if !seen[it.PostID] {
+				seen[it.PostID] = true
+				it.IsTrial = true
+				hidden = append(hidden, it)
+			}
+		}
+	}
+	return hidden, err
 }
 
 func itemMark(section string, it MediaItem, hlTitles map[string]string) string {
@@ -1551,7 +1943,7 @@ func (c *Client) refreshMediaItem(ctx context.Context, orig MediaItem, section s
 func (c *Client) downloadSectionItems(
 	ctx context.Context,
 	section string,
-	items []MediaItem,
+	batches <-chan []MediaItem,
 	archiveDir string,
 	hlDirs map[string]string,
 	hlTitles map[string]string,
@@ -1563,9 +1955,6 @@ func (c *Client) downloadSectionItems(
 	emit func(ProgressPhase, string, int, string, int64, int64, float64, string),
 	sink ProgressSink,
 ) ([]layout.CatalogEntry, []UnavailableItem, error) {
-	if len(items) == 0 {
-		return nil, nil, nil
-	}
 	layoutMode := layout.NormalizeLayout(opts.Layout, opts.Flat)
 	type slideJob struct {
 		item       MediaItem
@@ -1578,96 +1967,63 @@ func (c *Client) downloadSectionItems(
 		lastErr    error
 	}
 
-	jobs := make([]slideJob, 0, len(items))
-	catalog := make([]layout.CatalogEntry, 0, len(items))
+	var catalog []layout.CatalogEntry
 	var batchMu sync.Mutex
 	var unavailable []UnavailableItem
-	records := make([]store.MediaRecord, 0, len(items))
+	var records []store.MediaRecord
 	notify := func(phase ProgressPhase, sec string, secIdx int, file string, fDone, fTotal int64, speed float64, msg string) {
 		if emit != nil {
 			emit(phase, sec, secIdx, file, fDone, fTotal, speed, msg)
 		}
 	}
 
-	for _, item := range items {
-		hlDir := ""
-		if section == "highlights" && hlDirs != nil {
-			hlDir = hlDirs[item.HighlightID]
-		}
-		mark := itemMark(section, item, hlTitles)
-		sc := len(item.Slides)
-		if sc == 0 {
-			atomic.AddInt64(totalDone, 1)
-			notify(PhaseDownload, section, secIdx, "", 0, 0, 0, "")
-			continue
-		}
-		rem := &atomic.Int32{}
-		rem.Store(int32(sc))
-		metaOnce := &sync.Once{}
-		relFiles := make([]string, 0, sc)
-		for _, sl := range item.Slides {
-			dest := layout.MediaPath(archiveDir, layout.Placement{
-				Section:      section,
-				Mode:         layoutMode,
-				TakenAt:      item.TakenAt,
-				PostID:       item.PostID,
-				MediaID:      sl.MediaID,
-				SlideIndex:   sl.Index,
-				SlideCount:   sc,
-				Ext:          sl.Primary.Ext,
-				Mark:         mark,
-				HighlightDir: hlDir,
-			})
-			if rel, rErr := filepath.Rel(archiveDir, dest); rErr == nil {
-				relFiles = append(relFiles, filepath.ToSlash(rel))
+	buildJobs := func(items []MediaItem) []slideJob {
+		jobs := make([]slideJob, 0, len(items))
+		for _, item := range items {
+			hlDir := ""
+			if section == "highlights" && hlDirs != nil {
+				hlDir = hlDirs[item.HighlightID]
 			}
-			jobs = append(jobs, slideJob{
-				item:       item,
-				slide:      sl,
-				slideCount: sc,
-				hlDir:      hlDir,
-				mark:       mark,
-				metaOnce:   metaOnce,
-				remaining:  rem,
-			})
-		}
-		itemType := "photo"
-		if sc > 1 {
-			itemType = "carousel"
-		} else if item.IsVideo {
-			itemType = "video"
-		}
-		igURL := ""
-		if item.Shortcode != "" {
-			if section == "reels" || item.ProductType == "clips" {
-				igURL = "https://www.instagram.com/reel/" + item.Shortcode + "/"
-			} else {
-				igURL = "https://www.instagram.com/p/" + item.Shortcode + "/"
+			mark := itemMark(section, item, hlTitles)
+			sc := len(item.Slides)
+			if sc == 0 {
+				atomic.AddInt64(totalDone, 1)
+				notify(PhaseDownload, section, secIdx, "", 0, 0, 0, "")
+				continue
 			}
+			rem := &atomic.Int32{}
+			rem.Store(int32(sc))
+			metaOnce := &sync.Once{}
+			relFiles := make([]string, 0, sc)
+			for _, sl := range item.Slides {
+				dest := layout.MediaPath(archiveDir, layout.Placement{
+					Section:      section,
+					Mode:         layoutMode,
+					TakenAt:      item.TakenAt,
+					PostID:       item.PostID,
+					MediaID:      sl.MediaID,
+					SlideIndex:   sl.Index,
+					SlideCount:   sc,
+					Ext:          sl.Primary.Ext,
+					Mark:         mark,
+					HighlightDir: hlDir,
+				})
+				if rel, rErr := filepath.Rel(archiveDir, dest); rErr == nil {
+					relFiles = append(relFiles, filepath.ToSlash(rel))
+				}
+				jobs = append(jobs, slideJob{
+					item:       item,
+					slide:      sl,
+					slideCount: sc,
+					hlDir:      hlDir,
+					mark:       mark,
+					metaOnce:   metaOnce,
+					remaining:  rem,
+				})
+			}
+			catalog = append(catalog, newCatalogEntry(section, item, relFiles))
 		}
-		takenStr := ""
-		if !item.TakenAt.IsZero() {
-			takenStr = item.TakenAt.UTC().Format(time.RFC3339)
-		}
-		catalog = append(catalog, layout.CatalogEntry{
-			Section:   section,
-			PostID:    item.PostID,
-			Shortcode: item.Shortcode,
-			URL:       igURL,
-			Type:      itemType,
-			TakenAt:   takenStr,
-			Caption:   item.Caption,
-			Hashtags:  extractHashtags(item.Caption),
-			Location:  item.Location,
-			Likes:     item.LikeCount,
-			Comments:  item.CommentCnt,
-			Plays:     item.PlayCount,
-			Files:     relFiles,
-		})
-	}
-
-	if len(jobs) == 0 {
-		return catalog, nil, nil
+		return jobs
 	}
 
 	runPass := func(passJobs []slideJob, countCompletion bool) ([]slideJob, error) {
@@ -1859,16 +2215,35 @@ func (c *Client) downloadSectionItems(
 		return pending, err
 	}
 
-	pending, err := runPass(jobs, true)
+	saveRecords := func() {
+		if st != nil && len(records) > 0 {
+			_ = st.RecordMediaBatch(context.Background(), records)
+		}
+		records = nil
+	}
+	var pending []slideJob
+	var err error
+	for batch := range batches { // always drained, so the sender can finish
+		if ctx.Err() != nil {
+			continue
+		}
+		left, passErr := runPass(buildJobs(batch), true)
+		pending = append(pending, left...)
+		err = firstErr(err, passErr)
+		saveRecords()
+	}
 
 	// Multi-pass retry loop with URL refresh so expired CDN links or transient drops do not skip items.
-	retryPasses := min(opts.MaxRetries, 2)
+	retryPasses := 0
+	if opts.MaxRetries > 0 {
+		retryPasses = max(opts.MaxRetries, 3)
+	}
 	for pass := 1; pass <= retryPasses && len(pending) > 0 && ctx.Err() == nil; pass++ {
 		wait := opts.RetryWait
 		if wait <= 0 {
 			wait = 2 * time.Second
 		}
-		wait = min(wait*time.Duration(pass), 60*time.Second)
+		wait = min(wait*time.Duration(pass*pass), 3*time.Minute)
 		emitProgress(sink, ProgressEvent{
 			Phase:        PhaseWaiting,
 			Section:      section,
@@ -1881,37 +2256,18 @@ func (c *Client) downloadSectionItems(
 			WaitUntil:    time.Now().Add(wait),
 			Message:      fmt.Sprintf("Waiting %s before retry pass %d (%d pending item(s))", wait.Round(time.Second), pass, len(pending)),
 		})
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			err = ctx.Err()
-		case <-timer.C:
-		}
-		if ctx.Err() != nil {
+		if err = sleepContext(ctx, wait); err != nil {
 			break
 		}
 
 		// Refresh media URLs once per PostID before retrying.
 		refreshed := make(map[string]MediaItem)
-		deleted := make(map[string]string)
+		deleted := make(map[string]bool)
 		nextJobs := make([]slideJob, 0, len(pending))
 		for _, pj := range pending {
 			pid := pj.item.PostID
-			if reason, isGone := deleted[pid]; isGone {
-				if rverrors.CategoryOf(pj.lastErr) == rverrors.CatNotFound {
-					igURL := ""
-					if pj.item.Shortcode != "" {
-						igURL = "https://www.instagram.com/p/" + pj.item.Shortcode + "/"
-					}
-					unavailable = append(unavailable, UnavailableItem{
-						Section: section,
-						ID:      pid,
-						URL:     igURL,
-						Reason:  reason,
-					})
-					continue
-				}
+			if deleted[pid] {
+				continue
 			}
 			fresh, ok := refreshed[pid]
 			if !ok {
@@ -1920,18 +2276,10 @@ func (c *Client) downloadSectionItems(
 					fresh = fItem
 					refreshed[pid] = fresh
 					ok = true
-				} else if rverrors.CategoryOf(fErr) == rverrors.CatNotFound && rverrors.CategoryOf(pj.lastErr) == rverrors.CatNotFound {
-					deleted[pid] = fErr.Error()
-					igURL := ""
-					if pj.item.Shortcode != "" {
-						igURL = "https://www.instagram.com/p/" + pj.item.Shortcode + "/"
-					}
-					unavailable = append(unavailable, UnavailableItem{
-						Section: section,
-						ID:      pid,
-						URL:     igURL,
-						Reason:  fErr.Error(),
-					})
+				} else if rverrors.CategoryOf(fErr) == rverrors.CatNotFound &&
+					(c.IsAuthenticated() || rverrors.CategoryOf(pj.lastErr) == rverrors.CatNotFound) {
+					deleted[pid] = true
+					unavailable = append(unavailable, unavailableItem(section, pj.item, fErr.Error()))
 					continue
 				}
 			}
@@ -1959,9 +2307,7 @@ func (c *Client) downloadSectionItems(
 		}
 	}
 
-	if st != nil && len(records) > 0 {
-		_ = st.RecordMediaBatch(context.Background(), records)
-	}
+	saveRecords()
 	return catalog, unavailable, err
 }
 
@@ -1988,20 +2334,35 @@ func extractHashtags(caption string) []string {
 	return out
 }
 
+// postedAt is when an item was posted. Lists without a date still sort and filter correctly because
+// Instagram media IDs contain the upload time: milliseconds since its own epoch, above the low 23 bits.
+func postedAt(it MediaItem) time.Time {
+	const instagramEpochMs = 1314220021721
+	if !it.TakenAt.IsZero() {
+		return it.TakenAt
+	}
+	id := asInt64(it.MediaID)
+	if id < 1<<50 {
+		return time.Time{} // too small to be a real media ID
+	}
+	return time.UnixMilli(id>>23 + instagramEpochMs).UTC()
+}
+
 func filterItems(items []MediaItem, opts SyncOptions, section string, postIDs map[string]bool) []MediaItem {
 	// Deterministic newest-first ordering
 	sort.SliceStable(items, func(i, j int) bool {
-		return items[i].TakenAt.After(items[j].TakenAt)
+		return postedAt(items[i]).After(postedAt(items[j]))
 	})
 	out := make([]MediaItem, 0, len(items))
 	for _, it := range items {
 		if opts.DedupeReels && section == "reels" && postIDs[it.PostID] {
 			continue
 		}
-		if opts.Since != nil && !it.TakenAt.IsZero() && it.TakenAt.Before(*opts.Since) {
+		posted := postedAt(it)
+		if opts.Since != nil && !posted.IsZero() && posted.Before(*opts.Since) {
 			continue
 		}
-		if opts.Until != nil && !it.TakenAt.IsZero() && it.TakenAt.After(*opts.Until) {
+		if opts.Until != nil && !posted.IsZero() && posted.After(*opts.Until) {
 			continue
 		}
 		if opts.OnlyVideos && !it.IsVideo {
@@ -2061,7 +2422,12 @@ func emitProgress(sink ProgressSink, ev ProgressEvent) {
 func (o SyncOptions) archiveFolder(name string) (string, error) {
 	if o.ZipOnly {
 		// Never package or remove an existing user folder.
-		return os.MkdirTemp(o.OutputDir, ".reelvault-"+name+"-")
+		if o.NoResume {
+			return os.MkdirTemp(o.OutputDir, ".reelvault-"+name+"-")
+		}
+		// The same name every time, so an interrupted ZIP run continues instead of starting over.
+		dir := filepath.Join(o.OutputDir, ".reelvault-"+name)
+		return dir, os.MkdirAll(dir, 0o755)
 	}
 	dir := filepath.Join(o.OutputDir, name)
 	return dir, os.MkdirAll(dir, 0755)

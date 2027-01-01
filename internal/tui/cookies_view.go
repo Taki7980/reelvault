@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -86,6 +85,7 @@ func (m *Model) signOut() {
 	m.jar = &cookies.Jar{SourceKind: cookies.SourceNone}
 	m.client.SetCookies(m.jar)
 	m.cfg.CookiesFile = ""
+	m.cfg.SignedOut = true
 	if err := m.saveConfig(); err != nil {
 		m.cookieErr = "Signed out in memory, but could not update config: " + err.Error()
 		m.cookieStatus = ""
@@ -103,14 +103,13 @@ func (m Model) startBrowserLogin() (tea.Model, tea.Cmd) {
 	m.loginBusy = true
 	m.cookieErr = ""
 	m.cookieStatus = "Opening browser window. Sign in to Instagram there."
-	cfgDir, err := config.Dir()
+	outPath, err := config.LoginPath()
 	if err != nil {
 		m.loginBusy = false
 		m.cookieErr = err.Error()
 		m.cookieStatus = ""
 		return m, nil
 	}
-	outPath := filepath.Join(cfgDir, "cookies.txt")
 	return m, func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -134,8 +133,10 @@ func (m *Model) applyJar(jar *cookies.Jar, path string) bool {
 		m.selectedSec = loadSectionSelection(m.cfg.Sections, true)
 		m.cookieStatus = fmt.Sprintf("Signed in (%d cookies loaded).", sum.CookieCount)
 		m.cookieErr = ""
-		if m.rememberCookie && path != "" {
-			m.cfg.CookiesFile = path
+		if !m.rememberCookie || path == "" {
+			m.cookieStatus = fmt.Sprintf("Signed in until you close ReelVault (%d cookies loaded).", sum.CookieCount)
+		} else {
+			m.cfg.RememberLogin(path)
 			if err := m.saveConfig(); err != nil {
 				m.cookieErr = "Signed in, but could not save cookie file path: " + err.Error()
 			}
@@ -159,10 +160,11 @@ func (m *Model) importFirefox() bool {
 
 func (m *Model) toggleRememberCookie() {
 	m.rememberCookie = !m.rememberCookie
+	m.cfg.ForgetLogin = !m.rememberCookie
 	if !m.rememberCookie {
 		m.cfg.CookiesFile = ""
 	} else if m.jar != nil && m.jar.SourceKind == cookies.SourceFile && m.jar.Source != "" {
-		m.cfg.CookiesFile = m.jar.Source
+		m.cfg.RememberLogin(m.jar.Source)
 	}
 	if err := m.saveConfig(); err != nil {
 		m.cookieErr = "Could not save setting: " + err.Error()

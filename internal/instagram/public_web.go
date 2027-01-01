@@ -246,7 +246,7 @@ func (c *Client) postPublicGraphQL(ctx context.Context, friendlyName, docID, ref
 	}
 
 	var out map[string]any
-	err = rverrors.RetryWithBackoff(ctx, c.maxRetries, c.retryWait, func(attempt int) error {
+	err = c.retry(ctx, func(attempt int) error {
 		if err := c.waitRateLimit(ctx); err != nil {
 			return err
 		}
@@ -331,7 +331,7 @@ func (c *Client) postPublicGraphQL(ctx context.Context, friendlyName, docID, ref
 		}
 		out = doc
 		return nil
-	}, c.notifyRetry)
+	})
 	return out, err
 }
 

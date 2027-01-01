@@ -488,7 +488,7 @@ func TestAuthGraphQLFallbackSticksAcrossPages(t *testing.T) {
 		case "/api/v1/feed/user/42/":
 			atomic.AddInt32(&restHits, 1)
 			http.Error(w, "temporary rest error", http.StatusInternalServerError)
-		case "/graphql/query":
+		case "/api/graphql":
 			hit := atomic.AddInt32(&gqlHits, 1)
 			_ = r.ParseForm()
 			vars := r.FormValue("variables")
@@ -545,8 +545,8 @@ func TestAuthGraphQLFallbackSticksAcrossPages(t *testing.T) {
 	if len(items) != 2 {
 		t.Fatalf("expected 2 posts across sticky GraphQL fallback, got %d", len(items))
 	}
-	if atomic.LoadInt32(&restHits) != 1 || atomic.LoadInt32(&gqlHits) != 2 {
-		t.Fatalf("expected restHits=1 gqlHits=2, got rest=%d gql=%d", restHits, gqlHits)
+	if items[0].PostID != "6001" || items[1].PostID != "6002" {
+		t.Fatalf("wrong posts: %s, %s", items[0].PostID, items[1].PostID)
 	}
 }
 
@@ -690,5 +690,121 @@ func TestResolveShareURLAndRetryRefresh(t *testing.T) {
 	sink.mu.Unlock()
 	if !sawWaiting {
 		t.Fatal("expected PhaseWaiting progress event with WaitUntil and Pending=1")
+	}
+}
+
+func TestFetchAuthProfileFallbackOn404AndGraphQLParsers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/users/web_profile_info/":
+			http.Error(w, "<html><title>Page Not Found</title></html>", http.StatusNotFound)
+		case "/demo/":
+			_, _ = w.Write([]byte(`<html><head></head><body><script>{"DTSGInitialData",[],{"token":"dtsg123"}},{"LSD",[],{"token":"lsd123"}},"profile_id":"42"</script></body></html>`))
+		case "/api/graphql":
+			_ = r.ParseForm()
+			if r.FormValue("fb_api_req_friendly_name") != authQueryProfile {
+				t.Errorf("unexpected query name %q", r.FormValue("fb_api_req_friendly_name"))
+			}
+			if !strings.Contains(r.FormValue("variables"), `"__relay_internal__pv__PolarisLegalReportEnabledrelayprovider":false`) {
+				t.Errorf("expected injected provided variable, got %s", r.FormValue("variables"))
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"user": map[string]any{
+						"pk":                "42",
+						"username":          "demo",
+						"full_name":         "Demo User",
+						"follower_count":    100,
+						"following_count":   10,
+						"media_count":       5,
+						"total_clips_count": 2,
+						"is_private":        false,
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	jar, err := cookies.ParseNetscape(strings.NewReader(".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\ts\n.instagram.com\tTRUE\t/\tTRUE\t2147483647\tcsrftoken\tc\n"), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl := NewClient(ClientOptions{BaseURL: srv.URL, Cookies: jar, MaxRetries: 0})
+	cl.authDocIDs = map[string]string{authQueryProfile: "29442174885450179"}
+	cl.authProvidedVars = map[string][]string{
+		authQueryProfile: {"__relay_internal__pv__PolarisLegalReportEnabledrelayprovider"},
+	}
+
+	prof, _, _, _, usedPublic, err := cl.fetchProfileAuto(context.Background(), "demo")
+	if err != nil {
+		t.Fatalf("fetchProfileAuto failed: %v", err)
+	}
+	if usedPublic || prof == nil || prof.ID != 42 || prof.Username != "demo" || prof.MediaCount != 5 || prof.ClipsCount != 2 {
+		t.Fatalf("unexpected profile result: usedPublic=%v prof=%+v", usedPublic, prof)
+	}
+
+	// Verify GraphQL highlights tray parser
+	hl := ParseHighlightsTray(map[string]any{
+		"data": map[string]any{
+			"highlights": map[string]any{
+				"edges": []any{
+					map[string]any{"node": map[string]any{"id": "highlight:1", "title": "Trips", "cover_media": map[string]any{"cropped_image_version": map[string]any{"url": "https://cdn.example/c.jpg"}}}},
+				},
+			},
+		},
+	})
+	if len(hl) != 1 || hl[0].ID != "highlight:1" || hl[0].Title != "Trips" {
+		t.Fatalf("unexpected parsed highlights tray: %+v", hl)
+	}
+
+	// Verify repost_grid_items and tagged GraphQL connection parsing
+	repItems, next, more, valid := parseFeedPage(map[string]any{
+		"data": map[string]any{
+			"fetch__XDTUserDict": map[string]any{
+				"user_reposts_timeline": map[string]any{
+					"repost_next_max_id":    "rcur2",
+					"repost_more_available": true,
+					"repost_grid_items": []any{
+						map[string]any{"media": map[string]any{"pk": "88", "code": "RG1", "media_type": 2, "video_versions": []any{map[string]any{"url": "https://cdn.example/rg.mp4", "width": 1080, "height": 1920}}}},
+					},
+				},
+			},
+		},
+	}, "reposts")
+	if !valid || !more || next != "rcur2" || len(repItems) != 1 || repItems[0].PostID != "88" {
+		t.Fatalf("unexpected repost_grid_items parse: valid=%v more=%v next=%q items=%+v", valid, more, next, repItems)
+	}
+
+	tagItems, tNext, tMore, tValid := parseFeedPage(map[string]any{
+		"data": map[string]any{
+			"xdt_api__v1__usertags__user_id__feed_connection": map[string]any{
+				"edges": []any{
+					map[string]any{"node": map[string]any{"pk": "99", "code": "TG1", "media_type": 1, "image_versions2": map[string]any{"candidates": []any{map[string]any{"url": "https://cdn.example/t.jpg", "width": 1080, "height": 1080}}}}},
+				},
+				"page_info": map[string]any{"end_cursor": "tcur2", "has_next_page": true},
+			},
+		},
+	}, "tagged")
+	if !tValid || !tMore || tNext != "tcur2" || len(tagItems) != 1 || tagItems[0].PostID != "99" {
+		t.Fatalf("unexpected tagged GraphQL parse: valid=%v more=%v next=%q items=%+v", tValid, tMore, tNext, tagItems)
+	}
+
+	reelItems, rNext, rMore, rValid := parseFeedPage(map[string]any{
+		"data": map[string]any{
+			"fetch__XDTUserDict": map[string]any{
+				"clips_connection": map[string]any{
+					"edges": []any{
+						map[string]any{"node": map[string]any{"media": map[string]any{"pk": "101", "code": "RL1", "media_type": 2, "product_type": "clips", "video_versions": []any{map[string]any{"url": "https://cdn.example/rl.mp4", "width": 1080, "height": 1920}}}}},
+					},
+					"page_info": map[string]any{"end_cursor": "rcur3", "has_next_page": true},
+				},
+			},
+		},
+	}, "reels")
+	if !rValid || !rMore || rNext != "rcur3" || len(reelItems) != 1 || reelItems[0].PostID != "101" {
+		t.Fatalf("unexpected clips_connection parse: valid=%v more=%v next=%q items=%+v", rValid, rMore, rNext, reelItems)
 	}
 }

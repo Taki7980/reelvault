@@ -50,6 +50,12 @@ func TestRunExitCodes(t *testing.T) {
 	if code := run([]string{"--doctor", "--no-cookies"}); code != 0 {
 		t.Fatalf("--doctor exit=%d, want 0", code)
 	}
+	if code := run([]string{"--sections", "all", "@demo"}); code != 2 {
+		t.Fatalf("unknown flag exit=%d, want 2", code)
+	}
+	if code := run([]string{"--help"}); code != 0 {
+		t.Fatalf("--help exit=%d, want 0", code)
+	}
 	dir := t.TempDir()
 	if code := run([]string{"--audit", "--output", dir}); code != 0 {
 		t.Fatalf("--audit empty dir exit=%d, want 0", code)

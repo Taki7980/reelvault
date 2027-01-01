@@ -17,12 +17,13 @@ ReelVault saves Instagram posts and Reels to a folder or ZIP file. Run `reelvaul
   - **Logged-in Polaris GraphQL + Dynamic JS-Bundle `doc_id` Discovery** (cached 12h) automatically backs up REST v1 endpoints when Instagram gates or deprecates `/api/v1/*` routes.
   - **Chrome uTLS / HTTP2 Fingerprinting** (`bogdanfinn/tls-client`) with optional `--proxy` support (HTTP/HTTPS/SOCKS5) and disable toggle (`--no-tls-fingerprint`).
   - Always selects **original uncropped highest-resolution photos** (`hd_profile_pic_url_info`, `image_versions2`, `se=` stripped) and **highest-resolution/bitrate video or DASH streams** (built-in pure-Go lossless MP4 muxer — **no FFmpeg required** for HD Reels; never silently drops audio).
-  - **Trial Reels, Reposts, `/share/` & Highlight Links:** Fetches authenticated Reposts (`PolarisProfileRepostsTabContentQuery`), Trial Reels (`/api/v1/clips/trial_clips/`), follows `/share/` redirects, and downloads `/stories/highlights/<id>/` albums.
+  - **Trial Reels:** Instagram hides most trial reels from logged-in visitors but still lists them on the Reels tab that logged-out visitors of a public profile see. ReelVault reads both lists, saves every reel in full quality and marks the hidden ones `_trial`. Without a login the same reels are saved, but cannot be told apart, so they have no mark. For your own account it also reads your trial reels list. Private profiles of other people only show their normal reels.
+  - **Reposts, `/share/` & Highlight Links:** Fetches Reposts (`PolarisProfileRepostsTabContentQuery`), follows `/share/` redirects, and downloads `/stories/highlights/<id>/` albums.
   - **Flat-by-Section `clean` Layout (Default):** One folder per section (`posts/`, `reels/`, `reposts/`, `stories/`, `highlights/`, `tagged/`, `saved/`) with zero nested subfolders and clear filename markings (dates, `_01` carousel slides, `_trial`, `_from-<user>`, highlight title). Sidecars and thumbnails live in `.meta/`.
   - **Auto-Retry & Waiting Countdown:** Retries failed downloads with a live countdown and refreshes expired media URLs before giving up. Posts Instagram reports as deleted are listed under `unavailable` instead of failing the run.
   - **Pagination:** Follows new cursors through duplicate pages. Missing or repeated cursors and known count shortfalls produce a partial result.
 - **Archive summary:** Shows the output path and any incomplete sections.
-- **One-Click Browser Login (`reelvault login`):** Opens a visible Chrome/Edge/Brave window (`go-rod/rod`) so you complete login & 2FA manually, then saves Netscape `cookies.txt` atomically with `0600` permissions (never bypasses challenges or App-Bound Encryption).
+- **One-Click Browser Login (`reelvault login`):** Opens a visible Chrome/Edge/Brave window (`go-rod/rod`) so you complete login & 2FA manually, then saves Netscape `cookies.txt` atomically with `0600` permissions (never bypasses challenges or App-Bound Encryption). Every later run uses that login until you sign out.
 - **SQLite FTS5 Full-Text Search (`reelvault search`):** Instant BM25-ranked search across captions, `#hashtags`, locations, usernames, dates, and Whisper transcripts directly in the CLI or TUI.
 - **Offline HTML Gallery (`gallery.html` & `reelvault serve`):** Generates a self-contained Apple-styled dark/light gallery with section tabs, search, lightbox keyboard navigation, and video scrubbing — plus a loopback-only HTTP server (`127.0.0.1:8765`).
 - **Smart Deduplication (`reelvault dedupe` & `--hardlink-dedupe`):** Fast-path SHA-256 + DCT perceptual hash (`goimagehash`) duplicate detection that keeps the highest-quality copy and hardlinks duplicates with zero extra disk usage.
@@ -201,7 +202,7 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 | `--workers N` | `4` | Concurrent CDN download workers (`1..8`) |
 | `--delay S` | `1.5` | Minimum jittered delay between Instagram API requests |
 | `--retries N` / `--retry-wait S` | `2` / `20.0` | Bounded exponential backoff (`0..5`) for `transient` / `429` |
-| `--fast-update` | `false` | Stop scanning once archived non-pinned items are reached |
+| `--fast-update` | `false` | Stop scanning once archived non-pinned items are reached. A section that never finished is scanned in full first |
 | `--dedupe-reels` | `false` | Skip Reels already archived under `posts` |
 | `--no-resume` | `false` | Disable the local search and update index |
 | `--format` | `folder` | Choose `folder` or `zip`. Press `z` on the menu or preview to switch. |
@@ -222,7 +223,7 @@ go test -run '^$' -bench . -benchmem ./internal/store ./internal/zipper ./intern
 | `--extract-audio` | `false` | Extract `.m4a` audio sidecars via optional FFmpeg |
 | `--embed-metadata` | `false` | Embed caption/date/location EXIF/XMP via optional ExifTool |
 | `--transcribe` | `false` | Transcribe videos to `.txt`/`.srt` via optional Whisper CLI |
-| `--hardlink-dedupe` | `false` | Hardlink duplicate Reels from `01_posts` into `02_reels` (0 extra bytes) |
+| `--hardlink-dedupe` | `false` | Show Reels that are also posts in both folders without using extra space |
 | `--ytdlp-fallback` | `false` | Fallback to optional `yt-dlp` if native media extraction fails |
 | `--no-gallery` | `false` | Skip generating offline `gallery.html` after archiving |
 | `--no-tui` / `--json` / `--no-color` | `false` | Disable TUI, emit JSON/JSONL, or disable ANSI color |
@@ -251,7 +252,7 @@ Use `--layout organized` for the classic numbered `00_profile/`..`07_saved/` sub
 
 The default profile scan includes posts and Reels, excludes reposts and keeps carousel slides numbered together. Signed-in downloads also include stories and highlights. Use `--include posts,reels` for just those two sections.
 
-Folder mode supports search and incremental updates. ZIP mode builds a fresh archive and removes its temporary folder after success. A failed scan keeps partial files at the reported path and leaves any existing ZIP untouched. `--manifest` adds a separate summary when requested.
+Folder mode supports search and incremental updates. ZIP mode builds a new ZIP and removes its temporary folder after success. If a run stops early, the files stay at the reported path, the next run continues from them, and any existing ZIP is left untouched. `--manifest` adds a separate summary when requested.
 
 Instagram can restrict which posts are visible. For a full scan, omit `--fast-update`, count limits and filters. If the scan stops early, check the reported sections and retry with an authorized session.
 

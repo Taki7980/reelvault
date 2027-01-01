@@ -23,7 +23,7 @@ func TestExtractAuthTokensAndPostAuthGraphQL(t *testing.T) {
 
 	var gotDocID, gotLSD, gotDTSG, gotFriendly string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/graphql/query" {
+		if r.URL.Path == "/api/graphql" {
 			_ = r.ParseForm()
 			gotDocID = r.FormValue("doc_id")
 			gotLSD = r.FormValue("lsd")

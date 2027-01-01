@@ -181,6 +181,8 @@ func (s *sinkAdapter) OnProgress(ev instagram.ProgressEvent) {
 	}
 }
 
+const defaultRetryWait = 20 * time.Second
+
 func newClient(cookiesNetscape, mode, proxyURL string) (*instagram.Client, bool, error) {
 	workers, delay, retries := config.ModePreset(mode)
 	_ = workers
@@ -210,7 +212,7 @@ func newClient(cookiesNetscape, mode, proxyURL string) (*instagram.Client, bool,
 		Cookies:           jar,
 		DelaySeconds:      delay,
 		MaxRetries:        retries,
-		RetryWait:         3 * time.Second,
+		RetryWait:         defaultRetryWait,
 		ProxyURL:          cleanProxy,
 		UseTLSFingerprint: true,
 	})
@@ -349,7 +351,7 @@ func (e *Engine) Sync(configJSON, cookiesNetscape string, listener ProgressListe
 		MaxWorkers:      workers,
 		DelaySeconds:    delay,
 		MaxRetries:      retries,
-		RetryWait:       3 * time.Second,
+		RetryWait:       defaultRetryWait,
 		NoGallery:       cfg.NoGallery,
 		IsAuthenticated: isAuth,
 	}
@@ -444,6 +446,11 @@ func ListVault(outputDir string) (string, error) {
 	return string(b), err
 }
 
+var (
+	mobileGuestDefaultSections = []string{"profile", "posts", "reels"}
+	mobileAuthDefaultSections  = []string{"profile", "posts", "reels", "reposts", "stories", "highlights", "tagged"}
+)
+
 func parseSyncSections(raw []string, isAuth bool) ([]string, error) {
 	if len(raw) > 0 {
 		parsed, err := target.ParseSections(strings.Join(raw, ","))
@@ -454,7 +461,14 @@ func parseSyncSections(raw []string, isAuth bool) ([]string, error) {
 			return parsed, nil
 		}
 	}
-	return target.ResolveSections(nil, nil, isAuth), nil
+	if isAuth {
+		out := make([]string, len(mobileAuthDefaultSections))
+		copy(out, mobileAuthDefaultSections)
+		return out, nil
+	}
+	out := make([]string, len(mobileGuestDefaultSections))
+	copy(out, mobileGuestDefaultSections)
+	return out, nil
 }
 
 func isMetaPath(p string) bool {

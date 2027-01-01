@@ -278,7 +278,7 @@ func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool)
 		height:           24,
 		scr:              screenHome,
 		authReturnScreen: screenHome,
-		rememberCookie:   cfg.CookiesFile != "",
+		rememberCookie:   !cfg.ForgetLogin,
 		targetInput:      ti,
 		searchInput:      si,
 		watchInput:       wi,

@@ -10,19 +10,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 /**
- * Refined OLED Graphite tokens inspired by Linear, Immich, and Frame.io.
- * Deep charcoal avoids OLED scroll smear while keeping archived media vibrant.
+ * True black OLED tokens with crisp white text for dense, readable archive views.
  */
 object VaultTokens {
-    val Void = Color(0xFF06070A)
-    val Surface = Color(0xFF101218)
-    val Elevated = Color(0xFF171A22)
+    val Void = Color(0xFF000000)
+    val Surface = Color(0xFF0D0E12)
+    val Elevated = Color(0xFF14161D)
     val Hairline = Color(0xFF262A36)
-    val HairlineSubtle = Color.White.copy(alpha = 0.08f)
+    val HairlineSubtle = Color.White.copy(alpha = 0.09f)
 
-    val InkPrimary = Color(0xFFF4F4F6)
-    val InkSecondary = Color(0xFFA1A7B5)
-    val InkTertiary = Color(0xFF5A6072)
+    val InkPrimary = Color(0xFFFFFFFF)
+    val InkSecondary = Color(0xFFB4BAC6)
+    val InkTertiary = Color(0xFF6B7280)
 
     val Accent = Color(0xFF6366F1)
     val AccentSoft = Color(0xFF818CF8)

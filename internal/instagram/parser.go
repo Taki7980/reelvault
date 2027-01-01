@@ -90,7 +90,7 @@ func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextC
 			} else {
 				moreAvailable = nextCursor != ""
 			}
-			for _, candidate := range [][]any{asSlice(tl["items"]), asSlice(tl["edges"])} {
+			for _, candidate := range [][]any{asSlice(tl["repost_grid_items"]), asSlice(tl["items"]), asSlice(tl["edges"])} {
 				for _, entry := range candidate {
 					m := asMap(entry)
 					if m == nil {
@@ -163,6 +163,8 @@ func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextC
 			{"data", "xig_user_by_username", "polaris_clips_connection"},
 			{"data", "xdt_api__v1__feed__user_timeline_graphql_connection"},
 			{"data", "xdt_api__v1__clips__user__connection_v2"},
+			{"data", "fetch__XDTUserDict", "clips_connection"},
+			{"data", "xdt_api__v1__usertags__user_id__feed_connection"},
 		} {
 			key := path[len(path)-1]
 			if section == "reels" && !strings.Contains(key, "clips") && key != "edge_felix_video_timeline" {
@@ -207,9 +209,19 @@ func parseFeedPage(doc map[string]any, section string) (items []MediaItem, nextC
 	return items, nextCursor, moreAvailable, valid
 }
 
-// ParseHighlightsTray parses /api/v1/highlights/{user_id}/highlights_tray/.
+// ParseHighlightsTray parses /api/v1/highlights/{user_id}/highlights_tray/ or Polaris GraphQL highlights tray.
 func ParseHighlightsTray(doc map[string]any) []HighlightTray {
 	tray := asSlice(doc["tray"])
+	if len(tray) == 0 {
+		if edges := asSlice(nestedVal(doc, "data", "highlights", "edges")); len(edges) > 0 {
+			tray = make([]any, 0, len(edges))
+			for _, e := range edges {
+				if node := nestedMap(asMap(e), "node"); node != nil {
+					tray = append(tray, node)
+				}
+			}
+		}
+	}
 	out := make([]HighlightTray, 0, len(tray))
 	for i, raw := range tray {
 		m := asMap(raw)
@@ -337,7 +349,7 @@ func ParseMediaNode(m map[string]any, section string) (MediaItem, bool) {
 		isPinned = true
 	}
 
-	isTrial := asBool(m["is_trial"]) ||
+	isTrial := asBool(m["is_trial"]) || asBool(m["is_active_trial"]) ||
 		len(asMap(m["trial_params"])) > 0 ||
 		len(asMap(m["trial_clips_info"])) > 0 ||
 		len(nestedMap(m, "clips_metadata", "trial_params")) > 0

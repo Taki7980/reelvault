@@ -98,6 +98,30 @@ data class FailedJob(
     val reason: String
 )
 
+data class UnavailableMediaItem(
+    val section: String,
+    val id: String,
+    val url: String = "",
+    val reason: String = ""
+)
+
+data class SyncRunSummary(
+    val id: String = UUID.randomUUID().toString(),
+    val job: QueuedJob,
+    val complete: Boolean,
+    val downloaded: Long = 0,
+    val skipped: Long = 0,
+    val failed: Long = 0,
+    val sectionItems: Map<String, Long> = emptyMap(),
+    val sectionErrors: Map<String, String> = emptyMap(),
+    val notes: List<String> = emptyList(),
+    val unavailable: List<UnavailableMediaItem> = emptyList(),
+    val stoppedReason: String = "",
+    val zipPath: String = "",
+    val archiveDir: String = "",
+    val cloudNote: String = ""
+)
+
 data class VaultUiState(
     val prefs: AppPrefs = AppPrefs(),
     val session: SessionInfo = SessionInfo(),
@@ -105,6 +129,8 @@ data class VaultUiState(
     val active: ActiveProgress = ActiveProgress(),
     val queue: List<QueuedJob> = emptyList(),
     val failed: List<FailedJob> = emptyList(),
+    val lastRunSummary: SyncRunSummary? = null,
+    val recentResults: List<SyncRunSummary> = emptyList(),
     val stopRequested: Boolean = false,
     val lastError: String? = null,
     val lastNotice: String? = null,
@@ -224,10 +250,11 @@ object VaultRepository {
     suspend fun loadMedia(archiveDir: String): List<VaultMediaItem> = withContext(Dispatchers.IO) {
         runCatching {
             val raw = Mobile.listMedia(archiveDir)
+            if (raw.isBlank()) return@runCatching emptyList()
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
+                    val o = arr.optJSONObject(i) ?: continue
                     add(
                         VaultMediaItem(
                             path = o.optString("path"),
@@ -251,10 +278,11 @@ object VaultRepository {
         if (query.isBlank()) return@withContext emptyList()
         runCatching {
             val raw = eng.searchVault(query, 40)
+            if (raw.isBlank()) return@runCatching emptyList()
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
+                    val o = arr.optJSONObject(i) ?: continue
                     add(
                         SearchHit(
                             section = o.optString("section"),
@@ -332,6 +360,22 @@ object VaultRepository {
                 s.copy(queue = next, failed = emptyList(), stopRequested = false, lastError = null)
             }
         }
+    }
+
+    fun resumeJob(job: QueuedJob) {
+        val resumed = job.copy(id = UUID.randomUUID().toString(), fastUpdate = false)
+        enqueue(resumed)
+        _state.update { s ->
+            s.copy(
+                lastRunSummary = if (s.lastRunSummary?.job?.target == job.target) null else s.lastRunSummary,
+                failed = s.failed.filterNot { it.job.id == job.id }.also { persistFailed(it) },
+                lastNotice = "Queued resume for ${job.target}"
+            )
+        }
+    }
+
+    fun dismissRunSummary() {
+        _state.update { it.copy(lastRunSummary = null) }
     }
 
     fun clearFailed() {
@@ -450,63 +494,79 @@ object VaultRepository {
 
         val eng = engine
         if (eng == null) {
-            _state.update { it.copy(lastError = "Engine not initialized — restart the app") }
+            _state.update { it.copy(lastError = "Engine not initialized. Restart the app.") }
             return@withContext
         }
         val result = runCatching { eng.sync(cfg.toString(), cookies, listener) }
             .onFailure { if (it is CancellationException) throw it }
         result.onSuccess { raw ->
-            val obj = runCatching { JSONObject(raw) }.getOrNull()
-            val downloaded = obj?.optLong("downloaded") ?: 0L
-            val zipPath = obj?.optString("zip_path").orEmpty()
-            val notice = if (zipPath.isNotBlank()) {
-                "Saved $downloaded items to ZIP"
-            } else {
-                "Saved $downloaded items"
-            }
+            var summary = parseSyncRunSummary(raw, job)
             val currentPrefs = _state.value.prefs
-            var finalNotice = notice
             var cloudFailed = false
+            var cloudNote = ""
             if (currentPrefs.autoUploadCloud && currentPrefs.cloudTreeUri.isNotBlank()) {
-                val uploadPath = zipPath.ifBlank { obj?.optString("archive_dir").orEmpty() }
+                val uploadPath = summary.zipPath.ifBlank { summary.archiveDir }
                 if (uploadPath.isNotBlank()) {
                     _state.update {
                         it.copy(
                             active = ActiveProgress(
                                 target = job.target,
                                 phase = "upload",
-                                message = "Uploading to selected folder…"
+                                message = "Uploading to selected folder..."
                             )
                         )
                     }
                     val uploaded = exportToCloudTree(currentPrefs.cloudTreeUri, File(uploadPath), job.target)
-                    // Only remove local files after verified copy to the selected cloud folder.
-                    if (uploaded && currentPrefs.autoDeleteAfterCloud) {
+                    // Only remove local files after verified copy of a complete archive.
+                    if (uploaded && summary.complete && currentPrefs.autoDeleteAfterCloud) {
                         val deleted = isInsideOutputDir(uploadPath) &&
                             runCatching { Mobile.deleteArchive(uploadPath) }.isSuccess
-                        finalNotice = if (deleted) "$notice · uploaded & cleared local copy" else "$notice · uploaded (local delete failed)"
+                        cloudNote = if (deleted) "Uploaded and cleared local copy" else "Uploaded (local delete failed)"
+                    } else if (uploaded && !summary.complete && currentPrefs.autoDeleteAfterCloud) {
+                        cloudNote = "Uploaded partial archive (local copy kept)"
                     } else if (!uploaded) {
                         cloudFailed = true
+                        cloudNote = "Local copy kept (cloud upload failed)"
+                    } else {
+                        cloudNote = "Uploaded to selected folder"
                     }
                 }
             }
-            if (!cloudFailed) {
-                _state.update {
-                    it.copy(
-                        active = ActiveProgress(phase = "done", target = job.target, message = finalNotice),
-                        lastNotice = finalNotice
-                    )
-                }
+            if (cloudNote.isNotBlank()) {
+                summary = summary.copy(cloudNote = cloudNote)
+            }
+            val headline = if (summary.complete) {
+                "Everything saved (${summary.downloaded} new, ${summary.skipped} already saved)"
             } else {
-                _state.update {
-                    it.copy(lastNotice = "$notice · local copy kept (cloud upload failed)")
-                }
+                "Partly saved (${summary.downloaded} new, ${summary.skipped} already saved, ${summary.failed} failed)"
+            }
+            val finalNotice = if (cloudNote.isNotBlank()) "$headline · $cloudNote" else headline
+            _state.update { s ->
+                s.copy(
+                    active = ActiveProgress(
+                        phase = if (summary.complete) "done" else "partial",
+                        target = job.target,
+                        downloaded = summary.downloaded,
+                        skipped = summary.skipped,
+                        failed = summary.failed,
+                        message = finalNotice
+                    ),
+                    lastRunSummary = summary,
+                    recentResults = (listOf(summary) + s.recentResults).take(10),
+                    lastNotice = if (summary.complete && !cloudFailed) finalNotice else null,
+                    lastError = if (!summary.complete) finalNotice else if (cloudFailed) finalNotice else null
+                )
             }
             refreshVault()
         }.onFailure { err ->
             val msg = err.message ?: "Archive stopped"
             val hitLimit = msg.contains("429") || msg.contains("rate", true) ||
                 msg.contains("challenge", true) || msg.contains("checkpoint", true)
+            val failedSummary = SyncRunSummary(
+                job = job,
+                complete = false,
+                stoppedReason = msg
+            )
             synchronized(queueLock) {
                 val updatedFailed = _state.value.failed + FailedJob(job, msg)
                 persistFailed(updatedFailed)
@@ -514,8 +574,10 @@ object VaultRepository {
                     it.copy(
                         active = ActiveProgress(phase = "error", target = job.target, message = msg),
                         failed = updatedFailed,
+                        lastRunSummary = failedSummary,
+                        recentResults = (listOf(failedSummary) + it.recentResults).take(10),
                         stopRequested = it.stopRequested || hitLimit,
-                        lastError = if (hitLimit) "Rate limit or challenge — queue paused: $msg" else msg
+                        lastError = if (hitLimit) "Rate limit or challenge. Queue paused: $msg" else msg
                     )
                 }
             }
@@ -687,7 +749,79 @@ object VaultRepository {
         }
     }
 
+    private fun parseSyncRunSummary(raw: String, job: QueuedJob): SyncRunSummary {
+        val o = runCatching { JSONObject(raw) }.getOrNull()
+            ?: return SyncRunSummary(
+                job = job,
+                complete = false,
+                stoppedReason = "Empty or unreadable sync result"
+            )
+        val sectionItems = linkedMapOf<String, Long>()
+        o.optJSONObject("section_items")?.let { mapObj ->
+            val keys = mapObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                sectionItems[k] = mapObj.optLong(k, 0L)
+            }
+        }
+        val sectionErrors = linkedMapOf<String, String>()
+        o.optJSONObject("section_errors")?.let { errObj ->
+            val keys = errObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = errObj.optString(k).trim()
+                if (v.isNotEmpty()) sectionErrors[k] = v
+            }
+        }
+        val notes = buildList {
+            val arr = o.optJSONArray("notes")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val line = arr.optString(i).trim()
+                    if (line.isNotEmpty()) add(line)
+                }
+            }
+        }
+        val unavailable = buildList {
+            val arr = o.optJSONArray("unavailable")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val u = arr.optJSONObject(i) ?: continue
+                    add(
+                        UnavailableMediaItem(
+                            section = u.optString("section"),
+                            id = u.optString("id"),
+                            url = u.optString("url"),
+                            reason = u.optString("reason")
+                        )
+                    )
+                }
+            }
+        }
+        val downloaded = o.optLong("downloaded", 0L)
+        val skipped = o.optLong("skipped", 0L)
+        val failed = o.optLong("failed", 0L)
+        val stoppedReason = o.optString("stopped_reason").trim()
+        val rawComplete = o.optBoolean("complete", false)
+        val complete = rawComplete && sectionErrors.isEmpty() && failed == 0L && stoppedReason.isEmpty()
+        return SyncRunSummary(
+            job = job,
+            complete = complete,
+            downloaded = downloaded,
+            skipped = skipped,
+            failed = failed,
+            sectionItems = sectionItems,
+            sectionErrors = sectionErrors,
+            notes = notes,
+            unavailable = unavailable,
+            stoppedReason = stoppedReason,
+            zipPath = o.optString("zip_path"),
+            archiveDir = o.optString("archive_dir")
+        )
+    }
+
     private fun parseSession(raw: String): SessionInfo {
+        if (raw.isBlank()) return SessionInfo()
         val o = JSONObject(raw)
         return SessionInfo(
             authenticated = o.optBoolean("authenticated"),
@@ -772,10 +906,11 @@ object VaultRepository {
     }.getOrDefault(emptyList())
 
     private fun parseVaultProfiles(raw: String): List<VaultProfileItem> {
+        if (raw.isBlank()) return emptyList()
         val arr = JSONArray(raw)
         return buildList {
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
+                val o = arr.optJSONObject(i) ?: continue
                 add(
                     VaultProfileItem(
                         username = o.optString("username"),

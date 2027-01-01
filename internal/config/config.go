@@ -7,24 +7,36 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 )
 
 const (
 	appDirName         = "reelvault"
 	configFileName     = "config.json"
+	loginFileName      = "cookies.txt"
 	maxRecentTargets   = 12
 	defaultOutputDir   = "reelvault-archives"
 	defaultMaxWorkers  = 4
 	defaultDelaySecond = 1.5
 	defaultMode        = "balanced"
+
+	// currentConfigVersion is raised when a saved default turns out to be wrong for existing users
+	// and has to be corrected once. See migrate.
+	currentConfigVersion = 2
 )
 
 // Config stores persistent user preferences for ReelVault.
 // Never store raw cookie values or session tokens here — only CookiesFile path.
 type Config struct {
-	DefaultOutput string   `json:"default_output"`
-	CookiesFile   string   `json:"cookies_file,omitempty"`
+	Version       int    `json:"version,omitempty"`
+	DefaultOutput string `json:"default_output"`
+	CookiesFile   string `json:"cookies_file,omitempty"`
+	// SignedOut means the user signed out on purpose, so a login file left in the config directory
+	// must not be picked up again.
+	SignedOut bool `json:"signed_out,omitempty"`
+	// ForgetLogin means the user turned "remember" off: a login lasts for one session only.
+	ForgetLogin   bool     `json:"forget_login,omitempty"`
 	RecentTargets []string `json:"recent_targets,omitempty"`
 	// Sections is what the user last chose to download. Empty means "use the defaults".
 	Sections         []string `json:"sections,omitempty"`
@@ -49,6 +61,7 @@ type Config struct {
 // Defaults returns a Config populated with sane default values.
 func Defaults() Config {
 	return Config{
+		Version:        currentConfigVersion,
 		DefaultOutput:  defaultOutputDir,
 		NoZip:          true,
 		Mode:           defaultMode,
@@ -131,6 +144,15 @@ func Path() (string, error) {
 	return filepath.Join(dir, configFileName), nil
 }
 
+// LoginPath is where both sign-in flows store the login, next to config.json.
+func LoginPath() (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, loginFileName), nil
+}
+
 // Load reads the config from the default platform path, returning defaults if missing.
 func Load() (Config, error) {
 	p, err := Path()
@@ -146,13 +168,23 @@ func LoadFrom(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			cfg.findLogin(path)
 			return cfg, nil
 		}
 		return cfg, fmt.Errorf("read config %q: %w", path, err)
 	}
+	cfg.Version = 0 // files written before versions existed have no field to overwrite this
 	if err := json.Unmarshal(data, &cfg); err != nil {
+		cfg.Version = currentConfigVersion
 		return cfg, fmt.Errorf("parse config %q: %w", path, err)
 	}
+	if cfg.Version < 2 && cfg.CookiesFile == "" && loginOlderThan(path) {
+		// Older releases did not record a sign-out. A config saved after the login was stored, and
+		// without its path, is the only trace of one.
+		cfg.SignedOut = true
+	}
+	cfg.migrate()
+	cfg.findLogin(path)
 	if cfg.DefaultOutput == "" {
 		cfg.DefaultOutput = defaultOutputDir
 	}
@@ -164,6 +196,51 @@ func LoadFrom(path string) (Config, error) {
 		cfg.DelaySeconds = defaultDelaySecond
 	}
 	return cfg, nil
+}
+
+// findLogin points CookiesFile at the login stored next to the config file. Older releases could
+// store a login without remembering where, and every later run was then silently signed out.
+func (c *Config) findLogin(configPath string) {
+	if c.CookiesFile != "" || c.SignedOut || c.ForgetLogin {
+		return
+	}
+	login := filepath.Join(filepath.Dir(configPath), loginFileName)
+	if info, err := os.Stat(login); err == nil && info.Mode().IsRegular() {
+		c.CookiesFile = login
+	}
+}
+
+func loginOlderThan(configPath string) bool {
+	login, err := os.Stat(filepath.Join(filepath.Dir(configPath), loginFileName))
+	if err != nil {
+		return false
+	}
+	saved, err := os.Stat(configPath)
+	return err == nil && login.ModTime().Before(saved.ModTime())
+}
+
+// RememberLogin records a login so that every later run uses it.
+func (c *Config) RememberLogin(cookiesFile string) {
+	c.CookiesFile = cookiesFile
+	c.SignedOut = false
+	c.ForgetLogin = false
+}
+
+// migrate corrects defaults that older releases wrote into config.json as if the user had chosen
+// them. It runs once per file: the corrected version number is stored with the next save.
+func (c *Config) migrate() {
+	if c.Version < 2 {
+		// The first release saved "no_zip": false for everyone, which still forces a full ZIP
+		// rebuild on every run although folders have been the default since.
+		c.NoZip = true
+		// It also saved its short default list, which hides reposts, stories, highlights and tagged.
+		if slices.Equal(c.Sections, []string{"posts", "reels", "profile"}) {
+			c.Sections = nil
+		}
+	}
+	if c.Version < currentConfigVersion {
+		c.Version = currentConfigVersion
+	}
 }
 
 // Save writes cfg to the default platform config path atomically.

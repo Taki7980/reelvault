@@ -159,7 +159,11 @@ func RenderDownloadView(
 		if secName == "" {
 			secName = "account"
 		}
-		statusLine = th.Primary.Render(truncateWidth("Scanning "+secName, width))
+		scan := "Scanning " + secName
+		if ev.Message != "" && !strings.HasPrefix(ev.Message, "Processing") {
+			scan += "  " + ev.Message // a long list takes minutes, so show that it moves
+		}
+		statusLine = th.Primary.Render(truncateWidth(scan, width))
 	case ev.Phase == instagram.PhaseLookup || ev.Phase == instagram.PhaseIdle || ev.Phase == "":
 		statusLine = th.Primary.Render(truncateWidth("Starting download", width))
 	default:
@@ -354,6 +358,10 @@ func (s *PlainProgressSink) OnProgress(ev instagram.ProgressEvent) {
 	}
 
 	donePct, _ := ev.RemainingPercent()
+	progressText := FormatRemainingText(donePct)
+	if ev.Phase == instagram.PhaseScanning {
+		progressText = "searching" // the total is not known yet, so a percentage would mislead
+	}
 	extra := ""
 	if ev.Pending > 0 {
 		extra = fmt.Sprintf(" retry=%d", ev.Pending)
@@ -361,7 +369,7 @@ func (s *PlainProgressSink) OnProgress(ev instagram.ProgressEvent) {
 	_, _ = fmt.Fprintf(s.w, "[%s] %s | %s | saved=%d skipped=%d failed=%d%s | %s\n",
 		strings.ToUpper(string(ev.Phase)),
 		ev.Section,
-		FormatRemainingText(donePct),
+		progressText,
 		ev.Downloaded, ev.Skipped, ev.Failed,
 		extra,
 		ev.Message,
