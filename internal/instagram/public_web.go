@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -31,6 +32,16 @@ var (
 	reEmbedJSON    = regexp.MustCompile(`(?is)gql_data\s*:\s*(\{.*?\})\s*[,}]|window\.__additionalDataLoaded\([^,]+,\s*(\{.*?\})\s*\)`)
 	reEmbedContext = regexp.MustCompile(`(?is)"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"`)
 )
+
+// redirectRefusal returns the reason a redirect was not followed (login page, challenge or limit),
+// without the long login address net/http puts in front of it. It is nil for plain network errors.
+func redirectRefusal(err error) error {
+	var refusal *rverrors.ClassifiedError
+	if errors.As(err, &refusal) && (rverrors.IsRestriction(refusal) || refusal.Category == rverrors.CatRateLimited) {
+		return refusal
+	}
+	return nil
+}
 
 // fetchPublicHTML performs a browser-like navigation GET and stores bootstrap Set-Cookie values
 // (csrftoken, datr, ig_did) plus dynamically extracted LSD/queryID tokens in memory.
@@ -62,8 +73,8 @@ func (c *Client) fetchPublicHTML(ctx context.Context, pathAndQuery string) (stri
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if rverrors.IsRestriction(err) {
-			return "", err
+		if refusal := redirectRefusal(err); refusal != nil {
+			return "", refusal
 		}
 		return "", rverrors.New(rverrors.CatTransient, fmt.Sprintf("network error requesting %s", pathAndQuery), err)
 	}
@@ -293,8 +304,8 @@ func (c *Client) postPublicGraphQL(ctx context.Context, friendlyName, docID, ref
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if rverrors.IsRestriction(err) {
-				return err
+			if refusal := redirectRefusal(err); refusal != nil {
+				return refusal
 			}
 			return rverrors.New(rverrors.CatTransient, "network error calling Instagram GraphQL", err)
 		}

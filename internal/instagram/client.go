@@ -115,6 +115,11 @@ func NewClient(opts ClientOptions) *Client {
 			}
 			p := strings.ToLower(req.URL.Path)
 			if strings.Contains(p, "/accounts/login") {
+				// Instagram adds this flag when it sends a visitor without a login away for asking too often.
+				// The profile itself is still public.
+				if req.URL.Query().Has("is_from_rle") && !strings.Contains(via[0].Header.Get("Cookie"), "sessionid=") {
+					return rverrors.New(rverrors.CatRateLimited, "Instagram is limiting logged-out visits from your connection for now. Try again in a few hours", nil)
+				}
 				return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected to login — attach valid cookies.txt to continue", nil)
 			}
 			if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {

@@ -203,6 +203,24 @@ func TestBrokenTrialSearchKeepsNormalReels(t *testing.T) {
 	}
 }
 
+func TestLimitedLoggedOutVisitsAreReported(t *testing.T) {
+	s := newHiddenReelsSite(t)
+	s.before = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path != "/creator/reels/" || strings.Contains(r.Header.Get("Cookie"), "sessionid") {
+			return false
+		}
+		http.Redirect(w, r, "/accounts/login/?next=%2Fcreator%2Freels%2F&is_from_rle", http.StatusFound)
+		return true
+	}
+	res := s.sync(t, SyncOptions{OutputDir: t.TempDir()})
+	if res.Complete || !strings.Contains(res.SectionErrors["reels"], "limiting logged-out visits") {
+		t.Errorf("complete=%t errors=%v notes=%v, want the limit reported as unfinished", res.Complete, res.SectionErrors, res.Notes)
+	}
+	if normal, _ := savedReels(t, res.ArchiveDir); !slices.Equal(normal, s.loggedIn) {
+		t.Errorf("normal reels = %v, want %v", normal, s.loggedIn)
+	}
+}
+
 func TestPrivateProfileIsNotAskedAsLoggedOut(t *testing.T) {
 	s := newHiddenReelsSite(t)
 	s.private = true
