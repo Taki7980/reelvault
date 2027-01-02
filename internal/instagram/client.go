@@ -113,17 +113,8 @@ func NewClient(opts ClientOptions) *Client {
 			if len(via) >= 10 {
 				return rverrors.New(rverrors.CatBlocked, "too many redirects", nil)
 			}
-			p := strings.ToLower(req.URL.Path)
-			if strings.Contains(p, "/accounts/login") {
-				// Instagram adds this flag when it sends a visitor without a login away for asking too often.
-				// The profile itself is still public.
-				if req.URL.Query().Has("is_from_rle") && !strings.Contains(via[0].Header.Get("Cookie"), "sessionid=") {
-					return rverrors.New(rverrors.CatRateLimited, "Instagram is limiting logged-out visits from your connection for now. Try again in a few hours", nil)
-				}
-				return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected to login — attach valid cookies.txt to continue", nil)
-			}
-			if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {
-				return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge — complete it in your browser (no bypass attempted)", nil)
+			if refusal := refusedPage(req.URL, sentLogin(via[0])); refusal != nil {
+				return refusal
 			}
 			return nil
 		}
@@ -354,7 +345,7 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return rverrors.NewHTTP(resp.StatusCode, "Instagram rate limited (HTTP 429) — please wait before retrying")
+			return rverrors.NewHTTP(resp.StatusCode, "Instagram rate limited (HTTP 429). Please wait before retrying")
 		}
 		if resp.StatusCode >= 400 {
 			snippet := summarizeErrorBody(raw)
@@ -365,17 +356,14 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(&doc); err != nil {
-			lower := strings.ToLower(string(raw))
-			if strings.Contains(lower, "accounts/login") || strings.Contains(lower, "loginpage") {
-				return rverrors.New(rverrors.CatAuthRequired, "Instagram returned login page — attach fresh cookies.txt", nil)
-			}
-			return rverrors.New(rverrors.CatTransient, "Instagram returned non-JSON response (possible rate limit or login gate)", err)
+			return webPageInsteadOfData(raw, sentLogin(req), err)
 		}
 
 		// Inspect Instagram application-level error payloads returned with HTTP 200.
 		if apiErr := inspectInstagramStatus(doc); apiErr != nil {
 			return apiErr
 		}
+		c.keepLoginFresh(resp)
 		out = doc
 		return nil
 	})
@@ -384,6 +372,21 @@ func (c *Client) doJSON(ctx context.Context, method, pathAndQuery, formBody stri
 		return nil, err
 	}
 	return out, nil
+}
+
+// webPageInsteadOfData explains an answer that should have been JSON. Every Instagram page links to the
+// login page somewhere, so only a page that is the login form says anything about the login itself.
+func webPageInsteadOfData(raw []byte, signedIn bool, cause error) error {
+	page := string(raw)
+	title := strings.ToLower(extractHTMLTitle(page))
+	loginForm := strings.Contains(title, "log in") || strings.Contains(title, "login")
+	switch {
+	case signedIn && (loginForm || reLoggedOut.MatchString(page)):
+		return rverrors.New(rverrors.CatAuthRequired, loginEndedMessage, nil)
+	case !signedIn && (loginForm || strings.Contains(strings.ToLower(page), "accounts/login")):
+		return rverrors.New(rverrors.CatAuthRequired, loginNeededMessage, nil)
+	}
+	return rverrors.New(rverrors.CatTransient, "Instagram sent a web page instead of data", cause)
 }
 
 func inspectInstagramStatus(doc map[string]any) error {
@@ -395,11 +398,14 @@ func inspectInstagramStatus(doc map[string]any) error {
 		return rverrors.New(rverrors.CatRateLimited, msg, nil)
 	}
 	if reqLogin, _ := doc["require_login"].(bool); reqLogin {
-		return rverrors.New(rverrors.CatAuthRequired, "Instagram requires login (require_login=true) — attach valid cookies.txt", nil)
+		return rverrors.New(rverrors.CatAuthRequired, "Instagram requires login (require_login=true). Sign in again", nil)
 	}
 	status := strings.ToLower(asString(doc["status"]))
 	if status == "fail" {
 		msg := firstNonEmpty(asString(doc["message"]), asString(doc["error_type"]), "Instagram API returned status=fail")
+		if isAccountStepCode(msg) {
+			return rverrors.New(rverrors.CatBlocked, actionNeededMessage, nil)
+		}
 		cat := rverrors.ClassifyMessage(msg)
 		return rverrors.New(cat, msg, nil)
 	}
@@ -410,6 +416,9 @@ func summarizeErrorBody(raw []byte) string {
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) == nil {
 		if msg := firstNonEmpty(asString(doc["message"]), asString(doc["error_type"])); msg != "" {
+			if isAccountStepCode(msg) {
+				return actionNeededMessage
+			}
 			return msg
 		}
 	}
@@ -425,16 +434,16 @@ func summarizeErrorBody(raw []byte) string {
 			return "Instagram returned Page Not Found (endpoint may be gated/moved or profile does not exist)"
 		}
 		if strings.Contains(titleLower, "log in") || strings.Contains(titleLower, "login") {
-			return "Instagram returned an HTML login page — attach valid cookies.txt or try again"
+			return "Instagram returned an HTML login page. Sign in again"
 		}
 		if strings.Contains(titleLower, "challenge") || strings.Contains(titleLower, "checkpoint") {
-			return "Instagram requires a browser verification challenge — complete it in your browser"
+			return actionNeededMessage
 		}
 		if title != "" && !strings.EqualFold(title, "instagram") {
 			return title
 		}
 		if strings.Contains(lower, "login_required") || strings.Contains(lower, `"require_login":true`) {
-			return "Instagram returned an HTML login page — attach valid cookies.txt or try again"
+			return "Instagram returned an HTML login page. Sign in again"
 		}
 		return "Instagram returned an HTML error page (account may not exist, or may require login)"
 	}
@@ -534,13 +543,10 @@ func (c *Client) ResolveShareURL(ctx context.Context, rawURL string) (target.Tar
 		if len(via) >= 6 {
 			return rverrors.New(rverrors.CatBlocked, "too many redirects resolving share link", nil)
 		}
+		if refusal := refusedPage(req.URL, sentLogin(via[0])); refusal != nil {
+			return refusal
+		}
 		p := strings.ToLower(req.URL.Path)
-		if strings.Contains(p, "/accounts/login") {
-			return rverrors.New(rverrors.CatAuthRequired, "Instagram redirected share link to login — attach valid cookies.txt to resolve it", nil)
-		}
-		if strings.Contains(p, "/challenge") || strings.Contains(p, "/checkpoint") {
-			return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge", nil)
-		}
 		if !strings.HasPrefix(p, "/share/") {
 			resolved = req.URL.String()
 			return http.ErrUseLastResponse

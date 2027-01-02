@@ -14,7 +14,7 @@ import (
 const (
 	appDirName         = "reelvault"
 	configFileName     = "config.json"
-	loginFileName      = "cookies.txt"
+	loginFileName      = "login.dat"
 	maxRecentTargets   = 12
 	defaultOutputDir   = "reelvault-archives"
 	defaultMaxWorkers  = 4
@@ -25,6 +25,9 @@ const (
 	// and has to be corrected once. See migrate.
 	currentConfigVersion = 2
 )
+
+// OldLoginFileName is where releases up to 1.2 kept the login, as readable text.
+const OldLoginFileName = "cookies.txt"
 
 // Config stores persistent user preferences for ReelVault.
 // Never store raw cookie values or session tokens here — only CookiesFile path.
@@ -144,7 +147,7 @@ func Path() (string, error) {
 	return filepath.Join(dir, configFileName), nil
 }
 
-// LoginPath is where both sign-in flows store the login, next to config.json.
+// LoginPath is where every sign-in flow stores the login, next to config.json.
 func LoginPath() (string, error) {
 	dir, err := Dir()
 	if err != nil {
@@ -204,14 +207,17 @@ func (c *Config) findLogin(configPath string) {
 	if c.CookiesFile != "" || c.SignedOut || c.ForgetLogin {
 		return
 	}
-	login := filepath.Join(filepath.Dir(configPath), loginFileName)
-	if info, err := os.Stat(login); err == nil && info.Mode().IsRegular() {
-		c.CookiesFile = login
+	for _, name := range []string{loginFileName, OldLoginFileName} {
+		login := filepath.Join(filepath.Dir(configPath), name)
+		if info, err := os.Stat(login); err == nil && info.Mode().IsRegular() {
+			c.CookiesFile = login
+			return
+		}
 	}
 }
 
 func loginOlderThan(configPath string) bool {
-	login, err := os.Stat(filepath.Join(filepath.Dir(configPath), loginFileName))
+	login, err := os.Stat(filepath.Join(filepath.Dir(configPath), OldLoginFileName))
 	if err != nil {
 		return false
 	}

@@ -2,6 +2,7 @@ package cookies
 
 import (
 	"bufio"
+	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -91,6 +92,12 @@ func (j *Jar) find(name string) (Cookie, bool) {
 func (j *Jar) HasSessionID() bool {
 	_, ok := j.find("sessionid")
 	return ok
+}
+
+// SessionID returns the sessionid cookie value, or empty string if absent. Never print it.
+func (j *Jar) SessionID() string {
+	c, _ := j.find("sessionid")
+	return c.Value
 }
 
 // CSRFToken returns the csrftoken cookie value, or empty string if absent.
@@ -311,20 +318,22 @@ func parseNetscapeBool(s string) (bool, error) {
 	}
 }
 
-// LoadFile reads a Netscape cookies file from disk in-memory without modifying it.
+// LoadFile reads a cookies.txt or a login saved by SaveLogin, without modifying it.
 func LoadFile(path string) (*Jar, error) {
 	cleaned := strings.TrimSpace(path)
 	cleaned = strings.Trim(cleaned, `"'`)
 	if cleaned == "" {
 		return nil, errors.New("cookies: empty file path")
 	}
-	f, err := os.Open(cleaned)
+	raw, err := os.ReadFile(cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("cookies: open %q: %w", cleaned, err)
 	}
-	defer f.Close()
-
-	jar, err := ParseNetscape(f, cleaned)
+	text, err := openLogin(raw)
+	if err != nil {
+		return nil, err
+	}
+	jar, err := ParseNetscape(bytes.NewReader(text), cleaned)
 	if err != nil {
 		return nil, err
 	}

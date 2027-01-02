@@ -11,7 +11,7 @@ ReelVault saves Instagram posts and Reels to a folder or ZIP file. Run `reelvaul
 - **Apple-Inspired Vault TUI:** Launches into a calm, high-contrast dark command center powered by **Charm Bubble Tea v2** & **Lipgloss v2** — alabaster/graphite typography, SF Blue (`#0A84FF`) focus & progress accents, hairline dividers, breadcrumb wayfinding (`Vault › Archive › Target`), and semantic status dots (`● On` / `○ Off`). Navigating menus, cancelling previews, or finishing archives always returns to the Vault — **only `Ctrl+C` exits** (and during an active download, `Ctrl+C` waits for SQLite to close and `.part` files to flush cleanly before exiting; a second `Ctrl+C` force-exits).
 - **Progress:** See the current section, transfer speed, time remaining, and saved, skipped and failed file counts.
 - **Interactive Drive & Folder Browser:** Lists all local drives with free disk space (`C:\`, `D:\`, `V:\`, etc. on Windows; `/` & home on macOS/Linux). Browse folders, jump up/back, create new subfolders inline (`n`), or paste any path directly (`p`).
-- **Easy Cookies Vault (Authorized Sessions):** Attach a Netscape `cookies.txt` file via the interactive file picker or 1-click **Firefox** import (`cookies.sqlite` copied to a temporary directory and deleted immediately). Cookie **values are never logged, printed, or modified**.
+- **Protected login:** ReelVault keeps only the cookies Instagram hands out after you sign in. On Windows the file (`login.dat`) is encrypted for your Windows user; on macOS and Linux only your user can read it. Your **password is typed on Instagram's own page and never reaches ReelVault**. Cookie values are never printed. You can also import a login from **Firefox** or a Netscape `cookies.txt`.
 - **Highest-Quality Media & Resilient Engine:**
   - Works **out of the box without cookies** on public profiles, posts, multi-slide carousels, and Reels — extracting session tokens & rotating GraphQL `doc_id`s dynamically from Instagram SSR HTML (no hardcoded `doc_id`s).
   - **Logged-in Polaris GraphQL + Dynamic JS-Bundle `doc_id` Discovery** (cached 12h) automatically backs up REST v1 endpoints when Instagram gates or deprecates `/api/v1/*` routes.
@@ -23,7 +23,7 @@ ReelVault saves Instagram posts and Reels to a folder or ZIP file. Run `reelvaul
   - **Auto-Retry & Waiting Countdown:** Retries failed downloads with a live countdown and refreshes expired media URLs before giving up. Posts Instagram reports as deleted are listed under `unavailable` instead of failing the run.
   - **Pagination:** Follows new cursors through duplicate pages. Missing or repeated cursors and known count shortfalls produce a partial result.
 - **Archive summary:** Shows the output path and any incomplete sections.
-- **One-Click Browser Login (`reelvault login`):** Opens a visible Chrome/Edge/Brave window (`go-rod/rod`) so you complete login & 2FA manually, then saves Netscape `cookies.txt` atomically with `0600` permissions (never bypasses challenges or App-Bound Encryption). Every later run uses that login until you sign out.
+- **One-Click Browser Login (`reelvault login`):** Opens a Chrome, Edge or Brave window where you sign in yourself, including two-factor codes. The window closes once Instagram accepts the login, and every later run uses it until you sign out. If Instagram pauses your account until you confirm something, such as your email address, ReelVault says so and opens that page for you. It never bypasses such a step.
 - **SQLite FTS5 Full-Text Search (`reelvault search`):** Instant BM25-ranked search across captions, `#hashtags`, locations, usernames, dates, and Whisper transcripts directly in the CLI or TUI.
 - **Offline HTML Gallery (`gallery.html` & `reelvault serve`):** Generates a self-contained Apple-styled dark/light gallery with section tabs, search, lightbox keyboard navigation, and video scrubbing — plus a loopback-only HTTP server (`127.0.0.1:8765`).
 - **Smart Deduplication (`reelvault dedupe` & `--hardlink-dedupe`):** Fast-path SHA-256 + DCT perceptual hash (`goimagehash`) duplicate detection that keeps the highest-quality copy and hardlinks duplicates with zero extra disk usage.
@@ -121,7 +121,10 @@ reelvault --organize --output "D:\Archives"
 reelvault update
 
 # v1.1.0 Power Tools:
-reelvault login                                     # Interactive browser login -> cookies.txt (0600)
+reelvault login                                     # Sign in, or finish a step Instagram asks for
+reelvault login --check                             # Ask Instagram whether the saved login works
+reelvault login --out "D:\cookies.txt"              # Write a readable cookies.txt for other tools
+reelvault logout                                    # Delete the saved login
 reelvault search "sunset" --dir "D:\Archives"       # SQLite FTS5 full-text caption/transcript search
 reelvault serve "D:\Archives\example_creator"       # Local offline HTML gallery at http://127.0.0.1:8765
 reelvault dedupe "D:\Archives\example_creator"      # Scan exact SHA-256 + pHash near-duplicates

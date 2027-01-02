@@ -25,8 +25,8 @@ func TestSummarizeErrorBodyStripsHTML(t *testing.T) {
 	}
 
 	jsonRaw := []byte(`{"message":"checkpoint_required","status":"fail"}`)
-	if got := summarizeErrorBody(jsonRaw); got != "checkpoint_required" {
-		t.Fatalf("expected JSON message, got %q", got)
+	if got := summarizeErrorBody(jsonRaw); !NeedsAccountAction(got) {
+		t.Fatalf("expected the account step in plain words, got %q", got)
 	}
 }
 

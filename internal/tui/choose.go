@@ -234,11 +234,8 @@ func (m Model) handleChooseKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.scr = screenDriveBrowser
 		return m, nil
 	case "i":
-		m.authReturnScreen = screenChoose
-		m.cookieStatus = ""
-		m.cookieErr = ""
-		m.scr = screenAuth
-		return m, nil
+		cmd := m.openAuth(screenChoose)
+		return m, cmd
 	case "enter":
 		if !m.isDirectSingleTarget() && len(m.selectedSectionsOrdered()) == 0 {
 			m.chooseHint = "Pick at least one item to save (press Space or a)."

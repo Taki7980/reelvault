@@ -24,6 +24,9 @@ const (
 	CatError        Category = "error"
 )
 
+// ActionNeededText is how a step that Instagram wants the account owner to finish is described.
+const ActionNeededText = "Instagram needs you to confirm something on your account"
+
 // MaxBoundedRetries is the hard upper bound for RetryWithBackoff attempts.
 const MaxBoundedRetries = 5
 
@@ -33,6 +36,7 @@ type ClassifiedError struct {
 	StatusCode int
 	Message    string
 	Cause      error
+	ActionURL  string // page where the user can fix the problem, if there is one
 }
 
 // Error implements the error interface.
@@ -89,6 +93,9 @@ func NewHTTP(status int, bodySnippet string) *ClassifiedError {
 
 // ClassifyHTTP maps an HTTP status code and response body snippet to a Category.
 func ClassifyHTTP(status int, body string) Category {
+	if strings.Contains(body, ActionNeededText) {
+		return CatBlocked
+	}
 	switch status {
 	case 404:
 		lower := strings.ToLower(body)
@@ -125,6 +132,7 @@ func ClassifyHTTP(status int, body string) Category {
 func ClassifyMessage(msg string) Category {
 	lower := strings.ToLower(msg)
 	if containsAny(lower,
+		strings.ToLower(ActionNeededText),
 		"checkpoint",
 		"challenge",
 		"feedback_required",

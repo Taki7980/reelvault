@@ -2,43 +2,57 @@ package browserlogin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/Taki7980/reelvault/internal/cookies"
+	"github.com/Taki7980/reelvault/internal/instagram"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
 )
 
+const (
+	homeURL  = "https://www.instagram.com/"
+	loginURL = "https://www.instagram.com/accounts/login/"
+)
+
+// ErrWindowClosed means the user closed the window before the login was finished.
+var ErrWindowClosed = errors.New("the browser window was closed before the login was finished")
+
 // Options configures an interactive, user-driven browser login session.
 type Options struct {
-	OutPath string        // Where to write the Netscape cookies.txt file (0600 perms).
-	Timeout time.Duration // Maximum wait time for the user to finish logging in (default 5 min).
+	Timeout time.Duration // Maximum wait time for the user to finish (default 10 min).
 	Browser string        // Optional explicit Chromium/Edge/Brave binary path.
 	Status  func(string)  // Optional status line callback.
+	// Saved is the login in use. Its device cookies are kept, so Instagram does not see a new device.
+	Saved *cookies.Jar
+	// Resume opens Instagram with the saved login itself, so that the user can finish a step Instagram
+	// asks for without typing the password again.
+	Resume bool
+	// Check asks Instagram whether a login works before the window closes.
+	Check func(context.Context, *cookies.Jar) instagram.SessionStatus
 }
 
-// Result reports metadata about the captured cookies WITHOUT exposing any secret cookie values.
+// Result is a finished login.
 type Result struct {
-	OutPath     string `json:"out_path"`
-	CookieCount int    `json:"cookie_count"`
-	HasSession  bool   `json:"has_session"`
-	HasCSRF     bool   `json:"has_csrf"`
-	HasUserID   bool   `json:"has_user_id"`
+	Jar    *cookies.Jar
+	Status instagram.SessionStatus
 }
 
-// InteractiveLogin opens a visible Chromium/Edge window to Instagram's login page so the user
-// completes authentication (including 2FA or verification challenges) directly in the browser.
-// Once Instagram sets sessionid + ds_user_id cookies, they are saved in Netscape cookies.txt format.
+// InteractiveLogin opens a visible browser window in which the user logs in on Instagram's own page,
+// including two-factor codes and any step Instagram adds. It returns the cookies once Instagram
+// accepts them. The password never leaves the browser.
 func InteractiveLogin(ctx context.Context, opts Options) (Result, error) {
 	if opts.Timeout <= 0 {
-		opts.Timeout = 5 * time.Minute
-	}
-	if opts.OutPath == "" {
-		return Result{}, fmt.Errorf("browserlogin: empty output path")
+		opts.Timeout = 10 * time.Minute
 	}
 	emit := func(msg string) {
 		if opts.Status != nil {
@@ -46,143 +60,229 @@ func InteractiveLogin(ctx context.Context, opts Options) (Result, error) {
 		}
 	}
 
-	l := launcher.New().Headless(false)
+	// A profile of its own, so that the user's normal browser is not involved.
+	profile, err := os.MkdirTemp("", "reelvault-login-*")
+	if err != nil {
+		return Result{}, fmt.Errorf("prepare browser: %w", err)
+	}
+	// The profile holds the login too, so it must not stay on disk. Windows can keep files locked for
+	// a moment after the browser is gone.
+	defer func() {
+		for range 10 {
+			if os.RemoveAll(profile) == nil {
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}()
+
+	// Leakless is a helper program that closes the browser if this process dies. Windows Defender
+	// blocks it as unwanted software, and then no window opens at all.
+	l := launcher.New().Headless(false).Leakless(false).UserDataDir(profile)
 	binPath := strings.TrimSpace(opts.Browser)
 	if binPath == "" {
-		if found, ok := launcher.LookPath(); ok {
-			binPath = found
-		}
+		binPath = findBrowser()
 	}
 	if binPath != "" {
 		l = l.Bin(binPath)
 	}
-	emit("Launching visible browser window for manual Instagram login...")
+	emit("Opening a browser window for Instagram...")
 	controlURL, err := l.Launch()
 	if err != nil {
-		return Result{}, fmt.Errorf("launch browser: %w (install Chrome, Edge, or Brave, or export cookies.txt manually)", err)
+		return Result{}, fmt.Errorf("could not open a browser: %w (install Chrome, Edge or Brave, or choose a cookies.txt instead)", err)
 	}
 	browser := rod.New().ControlURL(controlURL)
 	if err := browser.Connect(); err != nil {
+		l.Kill()
+		l.Cleanup()
 		return Result{}, fmt.Errorf("connect to browser: %w", err)
 	}
-	defer func() { _ = browser.Close() }()
+	defer func() {
+		if browser.Close() != nil {
+			l.Kill()
+		}
+		l.Cleanup()
+	}()
 
-	page, err := browser.Page(proto.TargetCreateTarget{URL: "https://www.instagram.com/accounts/login/"})
-	if err != nil {
-		return Result{}, fmt.Errorf("open Instagram login page: %w", err)
+	start := loginURL
+	if opts.Resume && opts.Saved.IsAuthenticated() {
+		start = homeURL
 	}
-	_ = page.WaitLoad()
-	emit("Please log in to Instagram in the browser window (complete 2FA if prompted). Waiting for session...")
+	if params := startCookies(opts.Saved, start == homeURL); len(params) > 0 {
+		if err := browser.SetCookies(params); err != nil {
+			return Result{}, fmt.Errorf("prepare browser: %w", err)
+		}
+	}
+	page, err := browser.Page(proto.TargetCreateTarget{URL: start})
+	if err != nil {
+		return Result{}, fmt.Errorf("open Instagram: %w", err)
+	}
+	if start == homeURL {
+		emit("Finish the step Instagram shows in the browser window. ReelVault continues by itself.")
+	} else {
+		emit("Sign in to Instagram in the browser window. ReelVault continues by itself.")
+	}
 
-	deadline := time.Now().Add(opts.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
+	defer cancel()
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
 
-	var captured []*proto.NetworkCookie
+	var w watcher
+	lost := 0
 	for {
-		if time.Now().After(deadline) {
-			return Result{}, fmt.Errorf("login timed out after %s — please try again", opts.Timeout)
-		}
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return Result{}, fmt.Errorf("the login was not finished within %s. Please try again", opts.Timeout)
+			}
 			return Result{}, ctx.Err()
 		case <-ticker.C:
 		}
-		cks, err := page.Cookies([]string{"https://www.instagram.com", "https://instagram.com"})
-		if err != nil {
+		urls, jar, err := look(browser)
+		if err != nil || len(urls) == 0 {
+			if lost++; lost >= 2 {
+				return Result{}, ErrWindowClosed
+			}
 			continue
 		}
-		hasSess, hasUID := false, false
-		for _, ck := range cks {
-			if ck.Name == "sessionid" && strings.TrimSpace(ck.Value) != "" {
-				hasSess = true
-			}
-			if ck.Name == "ds_user_id" && strings.TrimSpace(ck.Value) != "" {
-				hasUID = true
-			}
-		}
-		if hasSess && hasUID {
-			captured = cks
-			break
-		}
-	}
-
-	var b strings.Builder
-	b.WriteString("# Netscape HTTP Cookie File\n")
-	b.WriteString("# Generated by ReelVault interactive login — keep this file private!\n\n")
-	res := Result{OutPath: opts.OutPath}
-	for _, ck := range captured {
-		dom := strings.TrimSpace(ck.Domain)
-		if !strings.Contains(strings.ToLower(dom), "instagram.com") {
+		lost = 0
+		if !w.ready(time.Now(), urls, jar) {
 			continue
 		}
-		includeSub := "FALSE"
-		if strings.HasPrefix(dom, ".") {
-			includeSub = "TRUE"
+		if opts.Check == nil {
+			return Result{Jar: jar, Status: instagram.SessionStatus{State: instagram.SessionUnknown}}, nil
 		}
-		secure := "FALSE"
-		if ck.Secure {
-			secure = "TRUE"
+		emit("Checking the login with Instagram...")
+		status := opts.Check(ctx, jar)
+		if status.Usable() {
+			return Result{Jar: jar, Status: status}, nil
 		}
-		p := ck.Path
-		if p == "" {
-			p = "/"
-		}
-		exp := int64(ck.Expires)
-		if exp < 0 {
-			exp = 0
-		}
-		fmt.Fprintf(&b, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n", dom, includeSub, p, secure, exp, ck.Name, ck.Value)
-		res.CookieCount++
-		switch ck.Name {
-		case "sessionid":
-			if ck.Value != "" {
-				res.HasSession = true
-			}
-		case "csrftoken":
-			if ck.Value != "" {
-				res.HasCSRF = true
-			}
-		case "ds_user_id":
-			if ck.Value != "" {
-				res.HasUserID = true
-			}
+		emit(status.Message)
+		if status.State == instagram.SessionNeedsAction && status.ActionURL != "" {
+			_ = page.Navigate(status.ActionURL)
 		}
 	}
+}
 
-	if err := os.MkdirAll(filepath.Dir(opts.OutPath), 0o700); err != nil {
-		return res, err
+// findBrowser returns an installed Chrome, Edge or Brave. Without one, rod downloads Chromium.
+func findBrowser() string {
+	if found, ok := launcher.LookPath(); ok {
+		return found
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(opts.OutPath), ".rv-cookies-*")
+	brave := []string{"brave-browser", "brave"}
+	switch runtime.GOOS {
+	case "windows":
+		brave = nil
+		for _, base := range []string{"ProgramFiles", "ProgramFiles(x86)", "LocalAppData"} {
+			if dir := os.Getenv(base); dir != "" {
+				brave = append(brave, filepath.Join(dir, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+			}
+		}
+	case "darwin":
+		brave = []string{"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"}
+	}
+	for _, path := range brave {
+		if found, err := exec.LookPath(path); err == nil {
+			return found
+		}
+	}
+	return ""
+}
+
+// look reads the addresses of the open tabs and Instagram's cookies.
+func look(browser *rod.Browser) ([]string, *cookies.Jar, error) {
+	pages, err := browser.Pages()
 	if err != nil {
-		return res, err
+		return nil, nil, err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
+	var urls []string
+	for _, p := range pages {
+		if info, err := p.Info(); err == nil {
+			urls = append(urls, info.URL)
 		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return res, err
 	}
-	if _, err := tmp.WriteString(b.String()); err != nil {
-		_ = tmp.Close()
-		return res, err
+	all, err := browser.GetCookies()
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return res, err
+	return urls, jarOf(all), nil
+}
+
+func jarOf(all []*proto.NetworkCookie) *cookies.Jar {
+	jar := &cookies.Jar{Source: "browser sign-in", SourceKind: cookies.SourceFile}
+	for _, ck := range all {
+		domain := strings.ToLower(ck.Domain)
+		if strings.TrimPrefix(domain, ".") != "instagram.com" && !strings.HasSuffix(domain, ".instagram.com") {
+			continue
+		}
+		jar.Cookies = append(jar.Cookies, cookies.Cookie{
+			Domain: ck.Domain, IncludeSubdomains: strings.HasPrefix(ck.Domain, "."), Path: ck.Path,
+			Name: ck.Name, Value: ck.Value, Secure: ck.Secure, HttpOnly: ck.HTTPOnly,
+			Expires: max(int64(ck.Expires), 0),
+		})
 	}
-	if err := tmp.Close(); err != nil {
-		return res, err
+	return jar
+}
+
+// deviceCookies identify the browser, not the account.
+var deviceCookies = []string{"mid", "ig_did", "datr"}
+
+// startCookies returns what the window starts with: the whole login, or only the device cookies.
+func startCookies(saved *cookies.Jar, whole bool) []*proto.NetworkCookieParam {
+	if saved == nil {
+		return nil
 	}
-	if err := os.Rename(tmpPath, opts.OutPath); err != nil {
-		return res, err
+	var out []*proto.NetworkCookieParam
+	for _, c := range saved.Cookies {
+		if !whole && !slices.Contains(deviceCookies, c.Name) {
+			continue
+		}
+		p := &proto.NetworkCookieParam{
+			Name: c.Name, Value: c.Value, Domain: c.Domain, Path: c.Path, Secure: c.Secure, HTTPOnly: c.HttpOnly,
+		}
+		if c.Expires > 0 {
+			p.Expires = proto.TimeSinceEpoch(c.Expires)
+		}
+		out = append(out, p)
 	}
-	cleanup = false
-	emit(fmt.Sprintf("Saved %d Instagram cookies securely to %s", res.CookieCount, opts.OutPath))
-	return res, nil
+	return out
+}
+
+const (
+	settleTime    = 20 * time.Second
+	checkInterval = 6 * time.Second
+)
+
+// watcher decides when a login is worth checking. Instagram sets the login cookies before it asks
+// for an extra step, so cookies alone do not mean the user is done.
+type watcher struct {
+	checked   string // login and addresses of the last check
+	checkedAt time.Time
+	waiting   string // login seen while a page still waited for the user
+	since     time.Time
+}
+
+func (w *watcher) ready(now time.Time, urls []string, jar *cookies.Jar) bool {
+	if !jar.IsAuthenticated() || jar.DSUserID() == "" {
+		return false
+	}
+	session := jar.SessionID()
+	if slices.ContainsFunc(urls, instagram.PageNeedsUser) {
+		// Instagram can leave the login form on screen after a successful login. Check anyway after a while.
+		stuckOnLogin := !slices.ContainsFunc(urls, instagram.PageIsAccountStep)
+		if w.waiting != session {
+			w.waiting, w.since = session, now
+		}
+		if !stuckOnLogin || now.Sub(w.since) < settleTime {
+			w.checked = "" // the page after this step may have the address of one checked before it
+			return false
+		}
+	}
+	key := session + " " + strings.Join(urls, " ")
+	if key == w.checked || now.Sub(w.checkedAt) < checkInterval {
+		return false
+	}
+	w.checked, w.checkedAt = key, now
+	return true
 }

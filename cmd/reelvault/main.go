@@ -24,6 +24,7 @@ import (
 	"github.com/Taki7980/reelvault/internal/importer"
 	"github.com/Taki7980/reelvault/internal/instagram"
 	"github.com/Taki7980/reelvault/internal/layout"
+	"github.com/Taki7980/reelvault/internal/login"
 	"github.com/Taki7980/reelvault/internal/store"
 	"github.com/Taki7980/reelvault/internal/target"
 	"github.com/Taki7980/reelvault/internal/tui"
@@ -97,6 +98,8 @@ func run(args []string) int {
 			return runUpdate(args[1:])
 		case "login":
 			return runLogin(args[1:])
+		case "logout":
+			return runLogout(args[1:])
 		case "search":
 			return runSearch(args[1:])
 		case "serve":
@@ -118,11 +121,12 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("reelvault", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "ReelVault %s — Instagram Archiver CLI (pure Go, single binary)\n\n", version.Version)
+		fmt.Fprintf(os.Stderr, "ReelVault %s, Instagram Archiver CLI (pure Go, single binary)\n\n", version.Version)
 		fmt.Fprintln(os.Stderr, "Usage:")
 		fmt.Fprintln(os.Stderr, "  reelvault                         Launch interactive Vault TUI")
 		fmt.Fprintln(os.Stderr, "  reelvault [flags] <target...>     Archive Instagram profiles/posts/reels")
-		fmt.Fprintln(os.Stderr, "  reelvault login [--out path] [--timeout 5m] [--browser path]")
+		fmt.Fprintln(os.Stderr, "  reelvault login [--check] [--out path] [--timeout 10m] [--browser path]")
+		fmt.Fprintln(os.Stderr, "  reelvault logout                  Delete the saved login from this computer")
 		fmt.Fprintln(os.Stderr, "  reelvault search [--dir root] [--limit 50] <query>")
 		fmt.Fprintln(os.Stderr, "  reelvault serve [--addr 127.0.0.1:8765] [archive-dir]")
 		fmt.Fprintln(os.Stderr, "  reelvault dedupe [--max-distance 6] [--apply] [--remove] [dir]")
@@ -231,10 +235,7 @@ func run(args []string) int {
 	fs.Visit(func(fl *flag.Flag) {
 		setFlags[fl.Name] = true
 	})
-	cfg, cfgErr := config.Load()
-	if cfgErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-	}
+	cfg := loadConfig()
 	if !setFlags["format"] && !setFlags["no-zip"] && !cfg.NoZip {
 		f.format = "zip"
 	}
@@ -309,6 +310,11 @@ func run(args []string) int {
 	}
 
 	jar, cookieErr := cookies.Resolve(f.cookiesFile, f.cookiesFromBrowser, f.noCookies)
+	if cookieErr != nil && !namedLogin {
+		// A damaged saved login must not lock the user out of the screen where they can replace it.
+		fmt.Fprintf(os.Stderr, "warning: the saved login could not be read, so this run is signed out: %v\n", cookieErr)
+		jar, f.cookiesFile, cookieErr = nil, "", nil
+	}
 	if cookieErr != nil && (f.cookiesFile != "" || f.cookiesFromBrowser != "") {
 		fmt.Fprintf(os.Stderr, "cookie error: %v\n", cookieErr)
 		return 2
@@ -510,12 +516,23 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, signedOutHint(jar))
 	}
 
+	actionNeeded := false
+	defer func() {
+		if err := login.Refresh(f.cookiesFile, jar, client.Jar()); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: the renewed login could not be saved: %v\n", err)
+		}
+		if actionNeeded {
+			fmt.Fprintln(os.Stderr, "Run \"reelvault login\" to finish what Instagram asks for. Until then, --no-cookies still saves public posts and reels.")
+		}
+	}()
+
 	exitCode := 0
 	for _, t := range parsedTargets {
 		raw := t.Raw
 		if f.dryRun {
 			sum, err := client.LookupProfile(ctx, t, f.fullPreview, sink)
 			if err != nil {
+				actionNeeded = actionNeeded || instagram.NeedsAccountAction(err.Error())
 				fmt.Fprintf(os.Stderr, "lookup error for %s: %v\n", raw, err)
 				exitCode = 1
 				continue
@@ -579,9 +596,13 @@ func run(args []string) int {
 			if ctx.Err() != nil {
 				return 130
 			}
+			actionNeeded = actionNeeded || instagram.NeedsAccountAction(err.Error())
 			fmt.Fprintf(os.Stderr, "archive error for %s: %v\n", raw, err)
 			exitCode = 1
 			continue
+		}
+		for _, msg := range res.SectionErrors {
+			actionNeeded = actionNeeded || instagram.NeedsAccountAction(msg)
 		}
 		if f.jsonMode {
 			_ = json.NewEncoder(os.Stdout).Encode(res)
@@ -749,28 +770,59 @@ func signedOutHint(jar *cookies.Jar) string {
 func runLogin(args []string) int {
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	outPath := fs.String("out", "", "Destination path for Netscape cookies.txt (defaults to config dir)")
-	timeout := fs.Duration("timeout", 5*time.Minute, "Maximum time to wait for manual browser login")
+	check := fs.Bool("check", false, "Ask Instagram whether the saved login works, then exit")
+	outPath := fs.String("out", "", "Write the login to this cookies.txt as readable text instead of saving it in ReelVault")
+	timeout := fs.Duration("timeout", 10*time.Minute, "Maximum time to wait for the login in the browser")
 	browser := fs.String("browser", "", "Optional explicit path to Chrome/Edge/Brave binary")
-	noSave := fs.Bool("no-save-config", false, "Do not write the cookies file path to config.json (a login at the default path is still found)")
+	noSave := fs.Bool("no-save-config", false, "Do not write the login path to config.json (a login at the default path is still found)")
 	if err := fs.Parse(args); err != nil {
 		return 2
-	}
-	dest := strings.TrimSpace(*outPath)
-	if dest == "" {
-		var err error
-		if dest, err = config.LoginPath(); err != nil {
-			fmt.Fprintf(os.Stderr, "login error: %v\n", err)
-			return 1
-		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
+	cfg := loadConfig()
+	checkLogin := func(ctx context.Context, jar *cookies.Jar) instagram.SessionStatus {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		return instagram.NewClient(instagram.ClientOptions{
+			Cookies: jar, ProxyURL: cfg.ProxyURL, UseTLSFingerprint: cfg.TLSFingerprint,
+		}).CheckSession(ctx)
+	}
+	saved := &cookies.Jar{SourceKind: cookies.SourceNone}
+	if cfg.CookiesFile != "" {
+		jar, err := cookies.LoadFile(cfg.CookiesFile)
+		switch {
+		case err == nil:
+			saved = jar
+		case !errors.Is(err, os.ErrNotExist):
+			fmt.Fprintf(os.Stderr, "warning: the saved login could not be read: %v\n", err)
+		}
+	}
+	state := instagram.SessionStatus{State: instagram.SessionSignedOut, Message: "Not signed in. Run \"reelvault login\"."}
+	if saved.IsAuthenticated() {
+		state = checkLogin(ctx, saved)
+	} else if saved.HasSessionID() {
+		state.Message = "Your saved login has expired. Run \"reelvault login\"."
+	}
+	if *check {
+		if state.State == instagram.SessionOK {
+			fmt.Println("Signed in. Instagram accepted the saved login.")
+			return 0
+		}
+		fmt.Println(state.Message)
+		if state.State == instagram.SessionNeedsAction {
+			fmt.Println("Run \"reelvault login\" to open that page.")
+		}
+		return 1
+	}
+
 	res, err := browserlogin.InteractiveLogin(ctx, browserlogin.Options{
-		OutPath: dest,
 		Timeout: *timeout,
 		Browser: *browser,
+		Saved:   saved,
+		Resume:  state.State == instagram.SessionNeedsAction,
+		Check:   checkLogin,
 		Status: func(msg string) {
 			fmt.Fprintln(os.Stderr, msg)
 		},
@@ -779,17 +831,62 @@ func runLogin(args []string) int {
 		fmt.Fprintf(os.Stderr, "login error: %v\n", err)
 		return 1
 	}
-	if !*noSave {
-		cfg, cfgErr := config.Load()
-		if cfgErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", cfgErr)
-		}
-		cfg.RememberLogin(res.OutPath)
-		_ = config.Save(cfg)
+	dest := strings.TrimSpace(*outPath)
+	if dest != "" {
+		err = cookies.WriteNetscape(dest, res.Jar)
+	} else {
+		dest, err = login.Save(res.Jar)
 	}
-	fmt.Printf("Saved %d cookie(s) to %s (sessionid=%t, csrftoken=%t, ds_user_id=%t)\n",
-		res.CookieCount, res.OutPath, res.HasSession, res.HasCSRF, res.HasUserID)
+	if err == nil && !*noSave {
+		cfg.RememberLogin(dest)
+		err = config.Save(cfg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "login error: signed in, but the login could not be saved: %v\n", err)
+		return 1
+	}
+	fmt.Printf("Signed in. Login saved to %s\n", dest)
 	return 0
+}
+
+func runLogout(args []string) int {
+	if len(args) > 0 {
+		fmt.Fprintln(os.Stderr, "usage: reelvault logout")
+		return 2
+	}
+	cfg := loadConfig()
+	ownFile := cfg.CookiesFile != "" && !login.Owns(cfg.CookiesFile)
+	cfg.CookiesFile = ""
+	cfg.SignedOut = true
+	if err := errors.Join(login.Delete(), config.Save(cfg)); err != nil {
+		fmt.Fprintf(os.Stderr, "logout error: %v\n", err)
+		return 1
+	}
+	if ownFile {
+		fmt.Println("Signed out. Your own cookies file was left alone.")
+	} else {
+		fmt.Println("Signed out. No login is saved on this computer.")
+	}
+	return 0
+}
+
+// loadConfig reads the settings and moves a login from an older release into the protected file.
+func loadConfig() config.Config {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not load saved config (%v); using defaults\n", err)
+		return cfg
+	}
+	changed, err := login.Upgrade(&cfg)
+	if err == nil && changed {
+		err = config.Save(cfg)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: the saved login could not be moved to the protected file: %v\n", err)
+	} else if changed {
+		fmt.Fprintf(os.Stderr, "Your saved login is now protected in %s. The old cookies.txt was removed.\n", cfg.CookiesFile)
+	}
+	return cfg
 }
 
 func runSearch(args []string) int {

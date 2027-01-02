@@ -4,10 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	rverrors "github.com/Taki7980/reelvault/internal/errors"
 	"github.com/Taki7980/reelvault/internal/fsutil"
 	"github.com/Taki7980/reelvault/internal/instagram"
 )
@@ -50,6 +53,13 @@ func (m Model) handleResultKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.resultStatus = "Opened gallery."
 		}
 		return m, nil
+	case "s":
+		if !m.loginProblem() {
+			return m, nil
+		}
+		m.resultStatus = ""
+		cmd := m.openAuth(screenResult)
+		return m, cmd
 	case "r":
 		if m.lastRunWasWatchlist {
 			return m.startWatchAllSync()
@@ -120,10 +130,10 @@ func (m Model) viewResult(width, height int) string {
 
 	if m.syncErr != nil {
 		content = append(content, "")
-		content = append(content, m.theme.Bold.Render(truncateWidth("Error: "+strings.Join(strings.Fields(m.syncErr.Error()), " "), width)))
+		content = append(content, m.theme.Bold.Render(truncateWidth("Error: "+plainReason(m.syncErr.Error()), width)))
 	}
 	if r.StoppedReason != "" {
-		content = append(content, m.theme.Dim.Render(truncateWidth("Reason: "+r.StoppedReason, width)))
+		content = append(content, m.theme.Dim.Render(truncateWidth("Reason: "+plainReason(r.StoppedReason), width)))
 	}
 
 	// Counts per section
@@ -161,7 +171,7 @@ func (m Model) viewResult(width, height int) string {
 		content = append(content, "")
 		content = append(content, m.theme.Bold.Render("Problems"))
 		for _, sec := range sortedKeys(r.SectionErrors) {
-			errText := strings.Join(strings.Fields(r.SectionErrors[sec]), " ")
+			errText := plainReason(r.SectionErrors[sec])
 			content = append(content, m.theme.Primary.Render(truncateWidth("  "+sectionDisplayName(sec)+": "+errText, width)))
 			step := plainNextStepForError(sec, errText)
 			content = append(content, m.theme.Dim.Render(truncateWidth("    Next step: "+step, width)))
@@ -212,12 +222,15 @@ func (m Model) viewResult(width, height int) string {
 		body = append(body, m.theme.Accent.Render(truncateWidth(m.resultStatus, width)))
 	}
 
-	var footer string
-	if maxScroll > 0 {
-		footer = m.theme.RenderKeyHints(width, "o", "open folder", "g", "gallery", "r", "run again", "Up/Down", "scroll", "Enter", "home")
-	} else {
-		footer = m.theme.RenderKeyHints(width, "o", "open folder", "g", "gallery", "r", "run again", "Enter", "home")
+	var hints []string
+	if m.loginProblem() {
+		hints = append(hints, "s", "sign in")
 	}
+	hints = append(hints, "r", "run again", "o", "folder", "g", "gallery")
+	if maxScroll > 0 {
+		hints = append(hints, "Up/Down", "scroll")
+	}
+	footer := m.theme.RenderKeyHints(width, append(hints, "Enter", "home")...)
 	return composeScreen(header, body, footer, height)
 }
 
@@ -292,11 +305,35 @@ func orderedResultSections(items map[string]int64) []string {
 	return append(out, extras...)
 }
 
+// loginProblem reports whether signing in, or finishing a step on Instagram, is what the run needs.
+func (m Model) loginProblem() bool {
+	texts := []string{m.syncRes.StoppedReason}
+	if m.syncErr != nil {
+		texts = append(texts, m.syncErr.Error())
+	}
+	for _, t := range m.syncRes.SectionErrors {
+		texts = append(texts, t)
+	}
+	return slices.ContainsFunc(texts, func(t string) bool {
+		return instagram.NeedsAccountAction(t) || strings.Contains(t, string(rverrors.CatAuthRequired))
+	})
+}
+
+// plainReason drops the category code that errors start with in logs, such as "auth_required: ".
+func plainReason(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	return strings.TrimSpace(errorCode.ReplaceAllString(text, ""))
+}
+
+var errorCode = regexp.MustCompile(`^[a-z]+(_[a-z]+)+( \(HTTP \d+\))?: |^(blocked|private|transient|validation)( \(HTTP \d+\))?: `)
+
 func plainNextStepForError(sec, errMsg string) string {
 	low := strings.ToLower(errMsg)
 	switch {
-	case strings.Contains(low, "login") || strings.Contains(low, "auth") || strings.Contains(low, "cookie") || strings.Contains(low, "session") || strings.Contains(low, "401") || strings.Contains(low, "403"):
-		return "Sign in again, then press r to run again."
+	case instagram.NeedsAccountAction(errMsg):
+		return "Press s to open Instagram and finish it, then r to run again."
+	case strings.Contains(low, "login") || strings.Contains(low, "sign in") || strings.Contains(low, "auth") || strings.Contains(low, "cookie") || strings.Contains(low, "session") || strings.Contains(low, "401") || strings.Contains(low, "403"):
+		return "Press s to sign in, then r to run again."
 	case strings.Contains(low, "rate") || strings.Contains(low, "429") || strings.Contains(low, "slow down") || strings.Contains(low, "too many"):
 		return "Wait a few minutes, then press r to run again."
 	case strings.Contains(low, "private"):

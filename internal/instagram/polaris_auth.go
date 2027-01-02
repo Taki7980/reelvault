@@ -294,56 +294,9 @@ func (c *Client) ensureAuthSessionFor(ctx context.Context, username, subPath, wa
 	}
 	var htmlStr string
 	err := c.retry(ctx, func(int) error {
-		if err := c.waitRateLimit(ctx); err != nil {
-			return err
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("User-Agent", c.userAgent)
-		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-		req.Header.Set("Sec-Fetch-Site", "none")
-		req.Header.Set("Sec-Fetch-Mode", "navigate")
-		req.Header.Set("Sec-Fetch-Dest", "document")
-		c.rateMu.Lock()
-		if c.cookies != nil {
-			if hdr := c.cookies.CookieHeader(); hdr != "" {
-				req.Header.Set("Cookie", hdr)
-			}
-		}
-		c.rateMu.Unlock()
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if rverrors.IsRestriction(err) {
-				return err
-			}
-			return rverrors.New(rverrors.CatTransient, "network error opening "+path, err)
-		}
-		defer resp.Body.Close()
-		if resp.Request != nil && resp.Request.URL != nil {
-			rp := strings.ToLower(resp.Request.URL.Path)
-			if strings.Contains(rp, "/accounts/login") {
-				return rverrors.New(rverrors.CatAuthRequired, "Instagram asked for a login. Attach a fresh cookies.txt", nil)
-			}
-			if strings.Contains(rp, "/challenge") || strings.Contains(rp, "/checkpoint") {
-				return rverrors.New(rverrors.CatBlocked, "Instagram requires a browser verification challenge", nil)
-			}
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-		if err != nil {
-			return rverrors.New(rverrors.CatTransient, "read "+path, err)
-		}
-		if resp.StatusCode >= 400 {
-			return rverrors.NewHTTP(resp.StatusCode, summarizeErrorBody(raw))
-		}
-		htmlStr = string(raw)
-		return nil
+		page, err := c.loggedInPage(ctx, path)
+		htmlStr = page
+		return err
 	})
 	if err != nil {
 		return 0, err
@@ -357,7 +310,7 @@ func (c *Client) ensureAuthSessionFor(ctx context.Context, username, subPath, wa
 // and any dynamically discovered Relay providedVariables for friendlyName.
 func (c *Client) PostAuthGraphQL(ctx context.Context, friendlyName, referer string, variables map[string]any) (map[string]any, error) {
 	if !c.IsAuthenticated() {
-		return nil, rverrors.New(rverrors.CatAuthRequired, "authenticated GraphQL requires cookies.txt", nil)
+		return nil, rverrors.New(rverrors.CatAuthRequired, loginNeededMessage, nil)
 	}
 	c.rateMu.Lock()
 	c.initAuthCacheLocked()
@@ -458,7 +411,7 @@ func (c *Client) PostAuthGraphQL(ctx context.Context, friendlyName, referer stri
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(&doc); err != nil {
-			return rverrors.New(rverrors.CatTransient, "auth GraphQL returned non-JSON response", err)
+			return webPageInsteadOfData(raw, sentLogin(req), err)
 		}
 		if apiErr := inspectInstagramStatus(doc); apiErr != nil {
 			return apiErr
@@ -466,6 +419,7 @@ func (c *Client) PostAuthGraphQL(ctx context.Context, friendlyName, referer stri
 		if apiErr := inspectGraphQLErrors(doc); apiErr != nil {
 			return apiErr
 		}
+		c.keepLoginFresh(resp)
 		out = doc
 		return nil
 	})

@@ -248,6 +248,19 @@ func CheckSession(cookiesNetscape string) (string, error) {
 	return string(b), err
 }
 
+// VerifySession asks Instagram whether a login works. It returns JSON with "state" (ok, needs_action,
+// signed_out, limited or unknown), "message" and "action_url", and never any cookie value.
+func VerifySession(cookiesNetscape string) (string, error) {
+	client, _, err := newClient(cookiesNetscape, "", "")
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b, err := json.Marshal(client.CheckSession(ctx))
+	return string(b), err
+}
+
 // SyncConfigJSON describes one mobile archive job.
 type syncConfig struct {
 	Target       string   `json:"target"`

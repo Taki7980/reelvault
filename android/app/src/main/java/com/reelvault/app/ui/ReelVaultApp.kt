@@ -164,6 +164,16 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
     var showActiveSheet by remember { mutableStateOf(false) }
     var showSessionSheet by remember { mutableStateOf(false) }
     var showLoginDialog by remember { mutableStateOf(false) }
+    var finishCheckMode by remember { mutableStateOf(false) }
+    var finishCheckUrl by remember { mutableStateOf<String?>(null) }
+
+    fun openFinishCheck(actionUrl: String? = null) {
+        finishCheckMode = true
+        finishCheckUrl = actionUrl
+        showSessionSheet = false
+        showCapture = false
+        showLoginDialog = true
+    }
 
     var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -371,7 +381,13 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 }
 
                 state.lastError?.let { err ->
-                    BannerStrip(err, VaultTokens.Error, isError = true) { VaultRepository.clearBanner() }
+                    BannerStrip(
+                        text = err,
+                        color = VaultTokens.Error,
+                        isError = true,
+                        onAction = if (VaultRepository.needsInstagramAction(err)) ({ openFinishCheck() }) else null,
+                        actionLabel = "Finish Instagram check"
+                    ) { VaultRepository.clearBanner() }
                 }
                 state.lastNotice?.let { note ->
                     BannerStrip(note, VaultTokens.Ok, isError = false) { VaultRepository.clearBanner() }
@@ -392,6 +408,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                                 VaultRepository.reportError("Could not start background sync service (Android restriction)")
                             }
                         },
+                        onFinishCheck = { openFinishCheck() },
                         onDismiss = { VaultRepository.dismissRunSummary() }
                     )
                 }
@@ -474,7 +491,8 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                             VaultRepository.reportError("Could not start background sync service (Android restriction)")
                         }
                     },
-                    onClearFailed = { VaultRepository.clearFailed() }
+                    onClearFailed = { VaultRepository.clearFailed() },
+                    onFinishCheck = { openFinishCheck() }
                 )
                 selectedProfile != null -> MediaGridView(
                     items = mediaItems,
@@ -541,6 +559,7 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 isAuthed = state.session.authenticated,
                 onUpdatePrefs = { VaultRepository.updatePrefs(it) },
                 onStart = { since, until -> startArchive(captureInput, since = since, until = until) },
+                onFinishCheck = { openFinishCheck() },
                 onClose = { showCapture = false }
             )
         }
@@ -577,20 +596,32 @@ fun ReelVaultApp(sharedTarget: String?, onConsumeSharedTarget: () -> Unit) {
                 prefs = state.prefs,
                 onUpdatePrefs = { VaultRepository.updatePrefs(it) },
                 onSignIn = {
+                    finishCheckMode = false
+                    finishCheckUrl = null
                     showSessionSheet = false
                     showLoginDialog = true
                 },
+                onFinishCheck = { actionUrl -> openFinishCheck(actionUrl) },
                 onClearSession = { VaultRepository.clearSession() }
             )
         }
     }
 
     if (showLoginDialog) {
+        val savedLogin = remember(finishCheckMode) {
+            if (finishCheckMode) VaultRepository.savedCookiesNetscape() else null
+        }
         InstagramLoginDialog(
+            initialCookiesNetscape = savedLogin,
+            initialUrl = if (finishCheckMode) finishCheckUrl else null,
             onCookiesCaptured = { netscape, cb ->
                 VaultRepository.saveCookiesAndVerify(netscape, cb)
             },
-            onDismiss = { showLoginDialog = false }
+            onDismiss = {
+                showLoginDialog = false
+                finishCheckMode = false
+                finishCheckUrl = null
+            }
         )
     }
 
@@ -744,27 +775,47 @@ private fun MiniActiveBar(active: ActiveProgress, onClick: () -> Unit, onCancel:
 }
 
 @Composable
-private fun BannerStrip(text: String, color: Color, isError: Boolean, onDismiss: () -> Unit) {
-    Row(
+private fun BannerStrip(
+    text: String,
+    color: Color,
+    isError: Boolean,
+    actionLabel: String = "",
+    onAction: (() -> Unit)? = null,
+    onDismiss: () -> Unit
+) {
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(color.copy(alpha = 0.14f))
             .border(0.5.dp, color.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Icon(
-            if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
-            contentDescription = if (isError) "Error" else "Saved",
-            tint = color,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(text, color = VaultTokens.InkPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
-        IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-            Icon(Icons.Rounded.Close, "Dismiss", tint = color, modifier = Modifier.size(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                contentDescription = if (isError) "Error" else "Saved",
+                tint = color,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(text, color = VaultTokens.InkPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 3)
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Rounded.Close, "Dismiss", tint = color, modifier = Modifier.size(16.dp))
+            }
+        }
+        if (onAction != null && actionLabel.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(
+                onClick = onAction,
+                border = BorderStroke(1.dp, VaultTokens.Warn.copy(alpha = 0.7f)),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text(actionLabel, color = VaultTokens.InkPrimary, fontSize = 12.sp)
+            }
         }
     }
 }
@@ -775,6 +826,7 @@ private val ORDERED_RESULT_SECTIONS = listOf("posts", "reels", "reposts", "stori
 private fun SyncResultCard(
     summary: SyncRunSummary,
     onResume: () -> Unit,
+    onFinishCheck: (() -> Unit)? = null,
     onDismiss: (() -> Unit)? = null
 ) {
     var expanded by remember(summary.id) { mutableStateOf(!summary.complete) }
@@ -919,15 +971,30 @@ private fun SyncResultCard(
                 } else {
                     Spacer(Modifier.width(1.dp))
                 }
-                if (!summary.complete) {
-                    Button(
-                        onClick = onResume,
-                        colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text("Resume", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                val needsCheck = VaultRepository.needsInstagramAction(summary.stoppedReason) ||
+                    summary.sectionErrors.values.any { VaultRepository.needsInstagramAction(it) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (needsCheck && onFinishCheck != null) {
+                        OutlinedButton(
+                            onClick = onFinishCheck,
+                            border = BorderStroke(1.dp, VaultTokens.Warn.copy(alpha = 0.7f)),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Finish Instagram check", color = VaultTokens.InkPrimary, fontSize = 12.sp)
+                        }
+                    }
+                    if (!summary.complete) {
+                        Button(
+                            onClick = onResume,
+                            colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text("Resume", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -1275,7 +1342,8 @@ private fun QueueView(
     onOpenActive: () -> Unit,
     onResumeJob: (QueuedJob) -> Unit,
     onRetryFailed: () -> Unit,
-    onClearFailed: () -> Unit
+    onClearFailed: () -> Unit,
+    onFinishCheck: () -> Unit
 ) {
     if (!active.isActive && queue.isEmpty() && failed.isEmpty() && recentResults.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1366,6 +1434,14 @@ private fun QueueView(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(f.job.target, color = VaultTokens.InkPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                         Text(f.reason, color = VaultTokens.Error, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (VaultRepository.needsInstagramAction(f.reason)) {
+                            TextButton(
+                                onClick = onFinishCheck,
+                                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
+                            ) {
+                                Text("Finish Instagram check", color = VaultTokens.Warn, fontSize = 12.sp)
+                            }
+                        }
                     }
                     TextButton(onClick = { onResumeJob(f.job) }) {
                         Text("Resume", color = VaultTokens.Accent, fontSize = 12.sp)
@@ -1386,7 +1462,8 @@ private fun QueueView(
             items(recentResults, key = { "res-${it.id}" }) { summary ->
                 SyncResultCard(
                     summary = summary,
-                    onResume = { onResumeJob(summary.job) }
+                    onResume = { onResumeJob(summary.job) },
+                    onFinishCheck = onFinishCheck
                 )
             }
         }
@@ -1401,6 +1478,7 @@ private fun CaptureSheetContent(
     isAuthed: Boolean,
     onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
     onStart: (since: String, until: String) -> Unit,
+    onFinishCheck: () -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1493,6 +1571,15 @@ private fun CaptureSheetContent(
                     }
                 ) {
                     Text("Preview", color = VaultTokens.Accent, fontSize = 12.sp)
+                }
+            }
+            if (VaultRepository.needsInstagramAction(previewText)) {
+                TextButton(
+                    onClick = onFinishCheck,
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+                    modifier = Modifier.height(48.dp)
+                ) {
+                    Text("Finish Instagram check", color = VaultTokens.Warn, fontSize = 12.sp)
                 }
             }
         }
@@ -1717,8 +1804,13 @@ private fun SessionAndSettingsSheet(
     prefs: AppPrefs,
     onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
     onSignIn: () -> Unit,
+    onFinishCheck: (String?) -> Unit,
     onClearSession: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    var checkingLogin by remember { mutableStateOf(false) }
+    var checkResult by remember { mutableStateOf<com.reelvault.app.data.SessionVerification?>(null) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1733,34 +1825,97 @@ private fun SessionAndSettingsSheet(
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        if (session.authenticated) "Instagram Verified" else "Public Mode",
-                        color = if (session.authenticated) VaultTokens.Ok else VaultTokens.InkPrimary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        if (session.authenticated) "User ID ${session.userId} · Keystore encrypted"
-                        else "Sign in for reposts, stories, highlights, and private accounts",
-                        color = VaultTokens.InkSecondary,
-                        fontSize = 12.sp
-                    )
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            if (session.authenticated) "Instagram Signed In" else "Public Mode",
+                            color = if (session.authenticated) VaultTokens.Ok else VaultTokens.InkPrimary,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            if (session.authenticated) "User ID ${session.userId} · Keystore encrypted"
+                            else "Password is typed on Instagram's own page. ReelVault never sees or stores it.",
+                            color = VaultTokens.InkSecondary,
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (session.authenticated) {
+                        TextButton(onClick = onClearSession) {
+                            Text("Sign out", color = VaultTokens.Error)
+                        }
+                    } else {
+                        Button(
+                            onClick = onSignIn,
+                            colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
+                        ) {
+                            Text("Sign in")
+                        }
+                    }
                 }
                 if (session.authenticated) {
-                    TextButton(onClick = onClearSession) {
-                        Text("Sign out", color = VaultTokens.Error)
-                    }
-                } else {
-                    Button(
-                        onClick = onSignIn,
-                        colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent)
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Sign in")
+                        OutlinedButton(
+                            enabled = !checkingLogin,
+                            onClick = {
+                                checkingLogin = true
+                                checkResult = null
+                                scope.launch {
+                                    checkResult = VaultRepository.checkSavedLogin()
+                                    checkingLogin = false
+                                }
+                            },
+                            border = BorderStroke(1.dp, VaultTokens.Hairline),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(48.dp)
+                        ) {
+                            Text(
+                                if (checkingLogin) "Checking..." else "Check login",
+                                color = VaultTokens.InkPrimary,
+                                fontSize = 12.sp
+                            )
+                        }
+                        if (checkResult?.state == "needs_action") {
+                            Button(
+                                onClick = {
+                                    onFinishCheck(checkResult?.actionUrl?.takeIf { it.isNotBlank() })
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = VaultTokens.Accent),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Text("Finish Instagram check", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    checkResult?.let { res ->
+                        val (label, icon, tint) = when (res.state) {
+                            "ok" -> Triple("Active", Icons.Rounded.CheckCircle, VaultTokens.Ok)
+                            "needs_action" -> Triple("Action needed", Icons.Rounded.WarningAmber, VaultTokens.Warn)
+                            "signed_out" -> Triple("Signed out", Icons.Rounded.ErrorOutline, VaultTokens.Error)
+                            else -> Triple("Not confirmed", Icons.Rounded.Info, VaultTokens.InkSecondary)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(16.dp))
+                            Text(
+                                "$label: ${res.message.ifBlank { "No details returned." }}",
+                                color = VaultTokens.InkPrimary,
+                                fontSize = 12.sp
+                            )
+                        }
                     }
                 }
             }

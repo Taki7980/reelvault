@@ -161,11 +161,8 @@ func (m Model) openHomeMenuItem(id string) (tea.Model, tea.Cmd) {
 	m.homeToast = ""
 	switch id {
 	case "auth":
-		m.authReturnScreen = screenHome
-		m.cookieStatus = ""
-		m.cookieErr = ""
-		m.scr = screenAuth
-		return m, nil
+		cmd := m.openAuth(screenHome)
+		return m, cmd
 	case "downloads":
 		m.downloadsMsg = ""
 		m.downloadsErr = ""
@@ -204,10 +201,7 @@ func (m Model) openHomeMenuItem(id string) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) viewHome(width, height int) string {
-	authBadge := "Signed out"
-	if m.jar.IsAuthenticated() {
-		authBadge = "Signed in"
-	}
+	authBadge, _, _ := m.authStatusLines()
 	leftTitle := "ReelVault"
 	if m.version != "" {
 		leftTitle += " " + m.version
@@ -347,10 +341,8 @@ func (m Model) viewHome(width, height int) string {
 func (m Model) homeMenuRightHint(id string) string {
 	switch id {
 	case "auth":
-		if m.jar.IsAuthenticated() {
-			return "signed in"
-		}
-		return "signed out"
+		short, _, _ := m.authStatusLines()
+		return strings.ToLower(short)
 	case "watch":
 		if n := len(m.cfg.Watchlist); n > 0 {
 			return fmt.Sprintf("%d watched", n)

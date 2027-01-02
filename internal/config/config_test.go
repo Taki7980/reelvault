@@ -197,3 +197,13 @@ func TestLoadFindsStoredLogin(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedLoginIsPreferred(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "cookies.txt"), "old", time.Hour)
+	writeFile(t, filepath.Join(dir, "login.dat"), "new", time.Hour)
+	cfg, err := LoadFrom(filepath.Join(dir, "config.json"))
+	if err != nil || cfg.CookiesFile != filepath.Join(dir, "login.dat") {
+		t.Fatalf("login = %q, %v", cfg.CookiesFile, err)
+	}
+}

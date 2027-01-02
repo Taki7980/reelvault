@@ -38,6 +38,9 @@ func newTestModel(cfg config.Config, jar *cookies.Jar) Model {
 	m := NewModel("1.2.0", cfg, jar, true)
 	m.saveConfigFunc = func(config.Config) error { return nil }
 	m.openPathFunc = func(string) error { return nil }
+	m.saveLoginFunc = func(*cookies.Jar) (string, error) { return "login.dat", nil }
+	m.deleteLoginFunc = func() error { return nil }
+	m.checkLoginFunc = answering(instagram.SessionUnknown)
 	return m
 }
 

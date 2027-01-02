@@ -3,6 +3,7 @@ package com.reelvault.app.ui
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Message
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -62,6 +64,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,15 +75,20 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.reelvault.app.data.VaultRepository
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+private const val IG_HOME_URL = "https://www.instagram.com/"
 private const val IG_LOGIN_URL = "https://www.instagram.com/accounts/login/"
 private const val IG_LOGIN_DESKTOP_URL = "https://www.instagram.com/accounts/login/?force_authentication=1"
-private const val DEFAULT_STATUS = "Sign in directly on Instagram. Password never leaves the WebView."
+private const val DEFAULT_STATUS = "Password is typed on Instagram's own page. ReelVault never sees or stores it."
+private const val NEEDS_ACTION_STATUS = "Finish this step on Instagram. ReelVault continues by itself."
+private const val VERIFY_THROTTLE_MS = 5_000L
 
 /**
- * Embedded WebView for manual Instagram authentication (including 2FA and checkpoints).
+ * Embedded WebView for manual Instagram authentication (including 2FA and account checks).
  * Keeps User-Agent aligned with the device's real Chromium version (only removing "; wv"),
  * disables forced darkening, surfaces JS/HTTP/renderer errors, detects blank SPA shells,
  * and offers Desktop mode plus manual cookie paste as reliable fallbacks.
@@ -88,14 +96,27 @@ private const val DEFAULT_STATUS = "Sign in directly on Instagram. Password neve
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InstagramLoginDialog(
+    initialCookiesNetscape: String? = null,
+    initialUrl: String? = null,
     onCookiesCaptured: (String, (Boolean, String) -> Unit) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var statusText by remember { mutableStateOf(DEFAULT_STATUS) }
+    val scope = rememberCoroutineScope()
+    val startUrl = initialUrl?.takeIf { it.isNotBlank() }
+        ?: if (!initialCookiesNetscape.isNullOrBlank()) IG_HOME_URL else IG_LOGIN_URL
+    var statusText by remember {
+        mutableStateOf(
+            if (!initialCookiesNetscape.isNullOrBlank()) NEEDS_ACTION_STATUS else DEFAULT_STATUS
+        )
+    }
     var isErrorStatus by remember { mutableStateOf(false) }
+    var needsActionMode by remember { mutableStateOf(!initialCookiesNetscape.isNullOrBlank()) }
     var loading by remember { mutableStateOf(true) }
     var progress by remember { mutableFloatStateOf(0.08f) }
     var captured by remember { mutableStateOf(false) }
+    var verifying by remember { mutableStateOf(false) }
+    var lastVerifyAtMs by remember { mutableStateOf(0L) }
+    var lastVerifiedKey by remember { mutableStateOf("") }
     var disposed by remember { mutableStateOf(false) }
     var desktopMode by remember { mutableStateOf(false) }
     var blankDetected by remember { mutableStateOf(false) }
@@ -109,14 +130,21 @@ fun InstagramLoginDialog(
     var pasteInput by remember { mutableStateOf("") }
     var pasteError by remember { mutableStateOf<String?>(null) }
 
-    fun submitNetscape(netscape: String, onResult: ((Boolean, String) -> Unit)? = null) {
+    fun saveVerifiedCookies(
+        netscape: String,
+        noticeMessage: String = "",
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
         if (captured || disposed) return
         captured = true
         isErrorStatus = false
-        statusText = "Verifying session..."
+        statusText = "Saving session..."
         onCookiesCaptured(netscape) { ok, msg ->
             if (disposed) return@onCookiesCaptured
             if (ok) {
+                if (noticeMessage.isNotBlank()) {
+                    VaultRepository.reportNotice(noticeMessage)
+                }
                 onResult?.invoke(true, msg)
                 onDismiss()
             } else {
@@ -128,8 +156,90 @@ fun InstagramLoginDialog(
         }
     }
 
+    fun submitNetscape(
+        netscape: String,
+        currentUrl: String,
+        force: Boolean = false,
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
+        if (captured || verifying || disposed) return
+        val now = System.currentTimeMillis()
+        // Never include raw cookie values in the dedupe key.
+        val key = "${netscape.hashCode()}|$currentUrl"
+        if (!force && (now - lastVerifyAtMs < VERIFY_THROTTLE_MS || key == lastVerifiedKey)) {
+            return
+        }
+        verifying = true
+        lastVerifyAtMs = now
+        lastVerifiedKey = key
+        isErrorStatus = false
+        statusText = "Checking login with Instagram..."
+        scope.launch {
+            val verification = VaultRepository.verifySession(netscape)
+            if (disposed) {
+                verifying = false
+                return@launch
+            }
+            when (verification.state) {
+                "ok" -> {
+                    verifying = false
+                    needsActionMode = false
+                    saveVerifiedCookies(netscape, onResult = onResult)
+                }
+                "limited", "unknown" -> {
+                    verifying = false
+                    needsActionMode = false
+                    val note = verification.message.ifBlank {
+                        "Login saved, but Instagram could not verify right now."
+                    }
+                    saveVerifiedCookies(netscape, noticeMessage = note, onResult = onResult)
+                }
+                "needs_action" -> {
+                    verifying = false
+                    needsActionMode = true
+                    isErrorStatus = true
+                    statusText = NEEDS_ACTION_STATUS
+                    val target = verification.actionUrl.takeIf { raw ->
+                        val parsed = runCatching { Uri.parse(raw) }.getOrNull()
+                        parsed != null && isAllowedAuthUrl(parsed.scheme, parsed.host)
+                    } ?: IG_HOME_URL
+                    val wv = webViewRef
+                    if (wv != null && wv.url != target) {
+                        wv.loadUrl(target)
+                    }
+                    onResult?.invoke(false, NEEDS_ACTION_STATUS)
+                }
+                "signed_out" -> {
+                    verifying = false
+                    needsActionMode = false
+                    isErrorStatus = true
+                    val msg = verification.message.ifBlank {
+                        "Signed out on Instagram. Please sign in again."
+                    }
+                    statusText = msg
+                    onResult?.invoke(false, msg)
+                }
+                else -> {
+                    verifying = false
+                    needsActionMode = false
+                    saveVerifiedCookies(netscape, noticeMessage = verification.message, onResult = onResult)
+                }
+            }
+        }
+    }
+
     fun tryCaptureCookies(flushFirst: Boolean = false) {
-        if (captured || disposed) return
+        if (captured || verifying || disposed) return
+        val currentUrl = webViewRef?.url.orEmpty()
+        if (isAuthStepUrl(currentUrl)) {
+            // The page after this step may be one that was already checked before it.
+            lastVerifiedKey = ""
+            if (needsActionMode) {
+                isErrorStatus = true
+                statusText = NEEDS_ACTION_STATUS
+            }
+            return
+        }
         val combined = runCatching {
             val cm = CookieManager.getInstance()
             if (flushFirst) cm.flush()
@@ -144,7 +254,7 @@ fun InstagramLoginDialog(
         }
         val netscape = cookieHeaderToNetscape(combined) ?: return
         runCatching { CookieManager.getInstance().flush() }
-        submitNetscape(netscape)
+        submitNetscape(netscape, currentUrl = currentUrl)
     }
 
     fun reloadLogin(useDesktop: Boolean = desktopMode, clearSiteData: Boolean = false) {
@@ -155,15 +265,20 @@ fun InstagramLoginDialog(
         rendererCrashed = false
         isErrorStatus = false
         lastConsoleError = ""
+        lastVerifiedKey = ""
         loading = true
         progress = 0.08f
         loadGeneration++
-        statusText = if (useDesktop) {
-            "Loading Instagram desktop login..."
-        } else {
-            DEFAULT_STATUS
+        statusText = when {
+            needsActionMode -> NEEDS_ACTION_STATUS
+            useDesktop -> "Loading Instagram desktop login..."
+            else -> DEFAULT_STATUS
         }
-        val targetUrl = if (useDesktop) IG_LOGIN_DESKTOP_URL else IG_LOGIN_URL
+        val targetUrl = when {
+            needsActionMode && !clearSiteData -> startUrl
+            useDesktop -> IG_LOGIN_DESKTOP_URL
+            else -> IG_LOGIN_URL
+        }
         val load = {
             if (!disposed) {
                 if (defaultUa.isNotBlank()) {
@@ -174,6 +289,7 @@ fun InstagramLoginDialog(
             }
         }
         if (clearSiteData) {
+            needsActionMode = false
             runCatching {
                 wv.clearCache(true)
                 wv.clearHistory()
@@ -350,16 +466,28 @@ fun InstagramLoginDialog(
                     )
                 }
 
-                Text(
-                    text = statusText,
-                    color = if (isErrorStatus) VaultTokens.Warn else VaultTokens.InkSecondary,
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(VaultTokens.Elevated, RoundedCornerShape(0.dp))
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                )
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        if (isErrorStatus) Icons.Rounded.WarningAmber else Icons.Rounded.Lock,
+                        contentDescription = if (isErrorStatus) "Action needed" else "Private sign in",
+                        tint = if (isErrorStatus) VaultTokens.Warn else VaultTokens.Ok,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = statusText,
+                        color = if (isErrorStatus) VaultTokens.Warn else VaultTokens.InkPrimary,
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 if (blankDetected || rendererCrashed) {
                     Row(
@@ -441,7 +569,7 @@ fun InstagramLoginDialog(
                             factory = { context ->
                                 WebView(context).apply {
                                     webViewRef = this
-                                    setBackgroundColor(Color.parseColor("#06070A"))
+                                    setBackgroundColor(Color.BLACK)
                                     val systemUa = runCatching { WebSettings.getDefaultUserAgent(context) }
                                         .getOrDefault(settings.userAgentString.orEmpty())
                                     defaultUa = systemUa
@@ -612,12 +740,15 @@ fun InstagramLoginDialog(
                                         }
                                     }
 
-                                    // Wait briefly for any prior async cookie wipe on dispose before loading fresh.
+                                    // Clear prior cookies, optionally seed saved session for account checks, then load.
                                     var loaded = false
                                     val startLoad = {
                                         if (!loaded && !disposed) {
                                             loaded = true
-                                            loadUrl(IG_LOGIN_URL)
+                                            if (!initialCookiesNetscape.isNullOrBlank()) {
+                                                seedCookiesIntoCookieManager(cm, initialCookiesNetscape)
+                                            }
+                                            loadUrl(startUrl)
                                         }
                                     }
                                     runCatching {
@@ -686,12 +817,15 @@ fun InstagramLoginDialog(
                             pasteError = "Missing valid sessionid or numeric ds_user_id."
                             return@Button
                         }
-                        submitNetscape(netscape) { ok, msg ->
+                        submitNetscape(netscape, currentUrl = "paste", force = true) { ok, msg ->
                             if (ok) {
                                 showPasteDialog = false
                                 pasteInput = ""
                             } else {
                                 pasteError = msg
+                                if (needsActionMode) {
+                                    showPasteDialog = false
+                                }
                             }
                         }
                     },
@@ -751,6 +885,47 @@ private fun isAllowedAuthUrl(scheme: String?, host: String?): Boolean {
         h == "google.com" || h.endsWith(".google.com")
 }
 
+internal fun isAuthStepUrl(rawUrl: String?): Boolean {
+    if (rawUrl.isNullOrBlank()) return false
+    val path = runCatching { Uri.parse(rawUrl).path.orEmpty() }
+        .getOrDefault(rawUrl.substringBefore('?').substringBefore('#'))
+        .lowercase()
+    val parts = path.trim('/').split('/')
+    // Instagram keeps adding steps under /accounts/, so only the pages of normal use are left out.
+    if (parts[0] == "accounts") {
+        return parts.size > 1 && parts[1] !in setOf("onetap", "edit", "logout")
+    }
+    return parts[0] == "consent" || parts[0] == "auth_platform" ||
+        "challenge" in parts || "checkpoint" in parts || path.contains("two_factor")
+}
+
+private fun seedCookiesIntoCookieManager(cm: CookieManager, netscape: String) {
+    runCatching {
+        netscape.lines().forEach { line ->
+            val l = line.trim().removePrefix("#HttpOnly_")
+            if (l.isEmpty() || l.startsWith("#")) return@forEach
+            val parts = l.split('\t')
+            if (parts.size < 7) return@forEach
+            val domain = sanitizeCookieToken(parts[0])
+            val path = sanitizeCookieToken(parts[2]).ifEmpty { "/" }
+            val secure = sanitizeCookieToken(parts[3]).equals("TRUE", ignoreCase = true)
+            val name = sanitizeCookieToken(parts[5])
+            val value = sanitizeCookieToken(parts[6])
+            if (!domain.contains("instagram.com", ignoreCase = true)) return@forEach
+            if (name.isEmpty() || value.isEmpty()) return@forEach
+            val cookie = buildString {
+                append(name).append('=').append(value)
+                append("; Path=").append(path)
+                // Without a domain, Instagram's renewed cookie would be stored next to this one.
+                if (domain.startsWith(".")) append("; Domain=").append(domain)
+                if (secure) append("; Secure")
+            }
+            cm.setCookie(IG_HOME_URL, cookie)
+        }
+        cm.flush()
+    }
+}
+
 private fun sanitizeCookieToken(raw: String): String =
     raw.replace("\r", "").replace("\n", "").replace("\t", "").trim()
 
@@ -766,7 +941,7 @@ private fun parseManualCookies(rawInput: String): String? {
         val pairs = mutableMapOf<String, String>()
         val cleanLines = mutableListOf("# Netscape HTTP Cookie File")
         trimmed.lines().forEach { line ->
-            val l = line.trim()
+            val l = line.trim().removePrefix("#HttpOnly_")
             if (l.isEmpty() || l.startsWith("#")) return@forEach
             val parts = l.split('\t')
             if (parts.size < 7) return@forEach

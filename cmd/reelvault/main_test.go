@@ -1,9 +1,86 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Taki7980/reelvault/internal/config"
+	"github.com/Taki7980/reelvault/internal/cookies"
 )
+
+// TestMain keeps every test away from the settings and login of the person running it.
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "reelvault-test-*")
+	if err != nil {
+		panic(err)
+	}
+	for _, name := range []string{"LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"} {
+		if err := os.Setenv(name, dir); err != nil {
+			panic(err)
+		}
+	}
+	code := m.Run()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+func TestLogoutDeletesTheLoginAnOlderReleaseStored(t *testing.T) {
+	dir, err := config.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "cookies.txt")
+	jar := &cookies.Jar{Cookies: []cookies.Cookie{{
+		Domain: ".instagram.com", Path: "/", Name: "sessionid", Value: "test", Expires: time.Now().Add(time.Hour).Unix(),
+	}}}
+	if err := cookies.WriteNetscape(old, jar); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"--doctor"}); code != 0 {
+		t.Fatalf("doctor exit=%d", code)
+	}
+	cfg, err := config.Load()
+	if err != nil || cfg.CookiesFile == "" || cfg.CookiesFile == old {
+		t.Fatalf("login after the upgrade: %q, %v", cfg.CookiesFile, err)
+	}
+	if code := run([]string{"logout"}); code != 0 {
+		t.Fatalf("logout exit=%d", code)
+	}
+	left, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil || len(left) != 1 || filepath.Base(left[0]) != "config.json" {
+		t.Fatalf("files after logout: %v, %v", left, err)
+	}
+	if code := run([]string{"login", "--check"}); code != 1 {
+		t.Fatalf("login --check after logout exit=%d, want 1", code)
+	}
+}
+
+func TestDamagedSavedLoginDoesNotStopTheTool(t *testing.T) {
+	path, err := config.LoginPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# ReelVault encrypted login v1\nbroken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(path) })
+	cfg := config.Defaults()
+	cfg.RememberLogin(path)
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"--doctor"}); code != 0 {
+		t.Fatalf("exit=%d, want 0", code)
+	}
+	if code := run([]string{"--doctor", "--cookies-file", path}); code != 2 {
+		t.Fatalf("a damaged file named for this run: exit=%d, want 2", code)
+	}
+}
 
 func TestRunExitCodes(t *testing.T) {
 	for _, args := range [][]string{{"--format", "both", "--version"}, {"@demo", "--format", "zip", "--no-zip", "--version"}} {

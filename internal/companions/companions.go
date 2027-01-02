@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Taki7980/reelvault/internal/cookies"
 )
 
 // Info reports which optional companion CLI tools are available on PATH.
@@ -176,7 +178,22 @@ func FallbackYTDLP(ctx context.Context, ytdlpPath, rawURL, cookiesFile, destDir 
 		"-o", tmpl,
 	}
 	if cookiesFile != "" {
-		args = append(args, "--cookies", cookiesFile)
+		// yt-dlp writes back to the file it is given and cannot read an encrypted login, so it gets a
+		// copy that lasts only as long as this call.
+		jar, err := cookies.LoadFile(cookiesFile)
+		if err != nil {
+			return "", nil, err
+		}
+		tmpDir, err := os.MkdirTemp("", "reelvault-ytdlp-*")
+		if err != nil {
+			return "", nil, err
+		}
+		defer os.RemoveAll(tmpDir)
+		copyPath := filepath.Join(tmpDir, "cookies.txt")
+		if err := cookies.WriteNetscape(copyPath, jar); err != nil {
+			return "", nil, err
+		}
+		args = append(args, "--cookies", copyPath)
 	}
 	args = append(args, "--print", "after_move:filepath", rawURL)
 	cmd := exec.CommandContext(ctx, ytdlpPath, args...)

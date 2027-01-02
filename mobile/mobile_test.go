@@ -316,3 +316,17 @@ func contains(haystack, needle string) bool {
 		return false
 	})()
 }
+
+func TestVerifySessionWithoutALogin(t *testing.T) {
+	out, err := VerifySession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		State   string `json:"state"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil || got.State != "signed_out" || got.Message == "" {
+		t.Fatalf("answer = %s, %v", out, err)
+	}
+}

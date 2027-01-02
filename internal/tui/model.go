@@ -21,6 +21,7 @@ import (
 	"github.com/Taki7980/reelvault/internal/fsutil"
 	"github.com/Taki7980/reelvault/internal/instagram"
 	"github.com/Taki7980/reelvault/internal/layout"
+	"github.com/Taki7980/reelvault/internal/login"
 	"github.com/Taki7980/reelvault/internal/store"
 	"github.com/Taki7980/reelvault/internal/target"
 )
@@ -45,9 +46,15 @@ const (
 
 // Async messages
 type browserLoginDoneMsg struct {
-	outPath string
-	jar     *cookies.Jar
-	err     error
+	jar    *cookies.Jar
+	status instagram.SessionStatus
+	err    error
+}
+
+type loginCheckedMsg struct {
+	jar    *cookies.Jar
+	status instagram.SessionStatus
+	leave  bool
 }
 
 type searchDoneMsg struct {
@@ -164,6 +171,9 @@ type Model struct {
 	cookieStatus     string
 	cookieErr        string
 	loginBusy        bool
+	loginCancel      context.CancelFunc // closes the sign-in window
+	checkingLogin    bool
+	session          instagram.SessionStatus // what Instagram last said about m.jar
 
 	// My downloads screen state
 	downloadsCursor int
@@ -201,9 +211,12 @@ type Model struct {
 	setupScroll  int
 
 	// Injectable dependencies for testing
-	saveConfigFunc func(config.Config) error
-	openPathFunc   func(string) error
-	nowFunc        func() time.Time
+	saveConfigFunc  func(config.Config) error
+	openPathFunc    func(string) error
+	saveLoginFunc   func(*cookies.Jar) (string, error)
+	deleteLoginFunc func() error
+	checkLoginFunc  func(context.Context, *cookies.Jar) instagram.SessionStatus // nil asks Instagram
+	nowFunc         func() time.Time
 }
 
 func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool) Model {
@@ -290,6 +303,8 @@ func NewModel(version string, cfg config.Config, jar *cookies.Jar, noColor bool)
 		secStates:        make(map[string]sectionProgress),
 		saveConfigFunc:   config.Save,
 		openPathFunc:     openInOS,
+		saveLoginFunc:    login.Save,
+		deleteLoginFunc:  login.Delete,
 		nowFunc:          time.Now,
 	}
 }
@@ -369,22 +384,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.resultScroll = 0
 		m.resultStatus = ""
+		m.keepRenewedLogin()
 		m.scr = screenResult
 		return m, nil
 
 	case browserLoginDoneMsg:
-		m.loginBusy = false
-		if msg.err != nil {
-			m.cookieErr = msg.err.Error()
-			m.cookieStatus = ""
-			return m, nil
+		if m.quitting {
+			return m, tea.Quit
 		}
-		if msg.jar != nil {
-			if m.applyJar(msg.jar, msg.outPath) && m.authReturnScreen == screenChoose {
-				m.returnFromAuth()
-			}
-		}
-		return m, nil
+		return m.handleBrowserLoginDone(msg), nil
+
+	case loginCheckedMsg:
+		return m.handleLoginChecked(msg), nil
 
 	case searchDoneMsg:
 		m.searching = false
@@ -490,6 +501,13 @@ func (m Model) handleCtrlC() (tea.Model, tea.Cmd) {
 	if m.syncCancel != nil {
 		m.syncCancel()
 		m.syncCancel = nil
+	}
+	// The sign-in window has to close first, because its temporary profile can hold a login.
+	if m.loginBusy && m.loginCancel != nil && !m.quitting {
+		m.quitting = true
+		m.cookieStatus = "Closing the sign-in window..."
+		m.loginCancel()
+		return m, nil
 	}
 	return m, tea.Quit
 }
@@ -637,18 +655,7 @@ func (m Model) handleCookieBrowserKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) 
 	if m.browser.Done {
 		chosen := m.browser.Selected
 		jar, err := cookies.LoadFile(chosen)
-		if err != nil {
-			m.cookieErr = err.Error()
-			m.cookieStatus = ""
-			m.scr = screenAuth
-			return m, nil
-		}
-		if m.applyJar(jar, chosen) && m.authReturnScreen == screenChoose {
-			m.returnFromAuth()
-			return m, nil
-		}
-		m.scr = screenAuth
-		return m, nil
+		return m.importLogin(jar, err)
 	}
 	return m, cmd
 }
@@ -758,7 +765,7 @@ func (m Model) openFolderBrowser(title, initialDir string) BrowserModel {
 
 func (m Model) openCookieBrowser() BrowserModel {
 	start := m.destDir
-	if m.cfg.CookiesFile != "" {
+	if m.cfg.CookiesFile != "" && !login.Owns(m.cfg.CookiesFile) {
 		dir := filepath.Dir(m.cfg.CookiesFile)
 		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
 			start = dir
@@ -990,6 +997,8 @@ func friendlyLookupError(err error) string {
 	msg := strings.Join(strings.Fields(err.Error()), " ")
 	lower := strings.ToLower(msg)
 	switch {
+	case instagram.NeedsAccountAction(msg):
+		return "Instagram wants you to confirm something on your account. Open Sign in below."
 	case strings.Contains(lower, "not found") || strings.Contains(lower, "404"):
 		return "Account or link not found. Check the spelling and try again."
 	case strings.Contains(lower, "private"):

@@ -53,7 +53,7 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 
 	if t.Kind == target.KindHighlight {
 		if !c.IsAuthenticated() {
-			return summary, rverrors.New(rverrors.CatAuthRequired, "highlight links require cookies.txt authentication", nil)
+			return summary, rverrors.New(rverrors.CatAuthRequired, "highlight links need a login. Sign in first", nil)
 		}
 		doc, err := c.fetchHighlight(ctx, "highlight:"+t.HighlightID, "")
 		if err != nil {
@@ -116,7 +116,7 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 
 	if t.Kind == target.KindUserID {
 		if !c.IsAuthenticated() {
-			return summary, rverrors.New(rverrors.CatAuthRequired, "numeric user ID lookup requires cookies.txt authentication", nil)
+			return summary, rverrors.New(rverrors.CatAuthRequired, "numeric user IDs need a login. Sign in first", nil)
 		}
 		doc, err := c.FetchUserInfoByID(ctx, t.UserID)
 		if err != nil {
@@ -152,7 +152,7 @@ func (c *Client) LookupProfile(ctx context.Context, t target.Target, fullPreview
 	hasNext = hasNext || postsCount < prof.MediaCount || prof.MediaCount == 0
 	partial := hasNext
 	if prof.IsPrivate && !prof.FollowedByUser && c.OwnUserID() != prof.ID {
-		summary.Warnings = append(summary.Warnings, "Private account — follow and authenticate with cookies.txt (--allow-private) to archive media.")
+		summary.Warnings = append(summary.Warnings, "Private account. Sign in with an account that follows it to save its media.")
 		summary.PostsCount = CountEstimate{Known: prof.MediaCount > 0, Exact: prof.MediaCount > 0, Count: prof.MediaCount, Note: "reported by Instagram"}
 		return summary, nil
 	}
@@ -273,7 +273,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 
 	if t.Kind == target.KindUserID {
 		if !c.IsAuthenticated() {
-			return res, rverrors.New(rverrors.CatAuthRequired, "numeric user ID requires cookies.txt authentication", nil)
+			return res, rverrors.New(rverrors.CatAuthRequired, "numeric user IDs need a login. Sign in first", nil)
 		}
 		doc, err := c.FetchUserInfoByID(ctx, t.UserID)
 		if err != nil {
@@ -510,7 +510,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 		case "reposts":
 			if !c.IsAuthenticated() {
-				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive reposts"
+				res.SectionErrors[sec] = "auth_required: sign in to save reposts"
 				continue
 			}
 			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, func(cur string) (map[string]any, error) {
@@ -520,7 +520,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			})
 		case "stories":
 			if !c.IsAuthenticated() {
-				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive active stories"
+				res.SectionErrors[sec] = "auth_required: sign in to save stories"
 				continue
 			}
 			doc, err := pageSource(func(string) (map[string]any, error) {
@@ -535,7 +535,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 		case "highlights":
 			if !c.IsAuthenticated() {
-				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive highlights"
+				res.SectionErrors[sec] = "auth_required: sign in to save highlights"
 				continue
 			}
 			trayDoc, err := pageSource(func(string) (map[string]any, error) {
@@ -551,7 +551,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			}
 		case "tagged":
 			if !c.IsAuthenticated() {
-				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive tagged posts"
+				res.SectionErrors[sec] = "auth_required: sign in to save tagged posts"
 				continue
 			}
 			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, pageSource(func(cur string) (map[string]any, error) {
@@ -563,7 +563,7 @@ func (c *Client) SyncTarget(ctx context.Context, t target.Target, opts SyncOptio
 			})
 		case "saved":
 			if !c.IsAuthenticated() {
-				res.SectionErrors[sec] = "auth_required: attach cookies.txt to archive saved posts"
+				res.SectionErrors[sec] = "auth_required: sign in to save saved posts"
 				continue
 			}
 			items, fetchErr = c.collectPagedSection(ctx, sec, nil, "", scanOpts, st, archiveSet, func(cur string) (map[string]any, error) {
@@ -1663,7 +1663,7 @@ func (c *Client) checkGridCount(prof *ProfileInfo, own map[string]bool, scanned 
 			prof.MediaCount, len(own), missing))
 	default:
 		res.SectionErrors["posts"] = fmt.Sprintf(
-			"Instagram showed %d of %d posts without a login. Add cookies.txt to get the rest", len(own), prof.MediaCount)
+			"Instagram showed %d of %d posts without a login. Sign in to get the rest", len(own), prof.MediaCount)
 		res.SectionsCompleted = slices.DeleteFunc(res.SectionsCompleted, func(s string) bool { return s == "posts" })
 	}
 }
@@ -1780,7 +1780,7 @@ func (c *Client) collectPagedSection(
 
 func (c *Client) syncHighlightTarget(ctx context.Context, t target.Target, opts SyncOptions, sink ProgressSink, started time.Time, res SyncResult) (SyncResult, error) {
 	if !c.IsAuthenticated() {
-		return res, rverrors.New(rverrors.CatAuthRequired, "highlight links require cookies.txt authentication", nil)
+		return res, rverrors.New(rverrors.CatAuthRequired, "highlight links need a login. Sign in first", nil)
 	}
 	hid := "highlight:" + t.HighlightID
 	doc, err := c.fetchHighlight(ctx, hid, "")

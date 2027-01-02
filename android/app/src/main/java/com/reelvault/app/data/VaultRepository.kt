@@ -122,6 +122,12 @@ data class SyncRunSummary(
     val cloudNote: String = ""
 )
 
+data class SessionVerification(
+    val state: String = "unknown",
+    val message: String = "",
+    val actionUrl: String = ""
+)
+
 data class VaultUiState(
     val prefs: AppPrefs = AppPrefs(),
     val session: SessionInfo = SessionInfo(),
@@ -226,6 +232,55 @@ object VaultRepository {
         sessionStore.clearCookies()
         _state.update { it.copy(session = SessionInfo(), lastNotice = "Session cleared") }
     }
+
+    fun savedCookiesNetscape(): String = sessionStore.loadCookiesNetscape()
+
+    suspend fun verifySession(netscape: String): SessionVerification = withContext(Dispatchers.IO) {
+        if (netscape.isBlank()) {
+            return@withContext SessionVerification(
+                state = "signed_out",
+                message = "No saved login found."
+            )
+        }
+        runCatching {
+            val raw = Mobile.verifySession(netscape)
+            if (raw.isBlank()) {
+                return@runCatching SessionVerification(
+                    state = "unknown",
+                    message = "Could not check login right now."
+                )
+            }
+            val o = JSONObject(raw)
+            val state = o.optString("state", "unknown").trim().lowercase().ifEmpty { "unknown" }
+            SessionVerification(
+                state = state,
+                message = o.optString("message").trim(),
+                actionUrl = o.optString("action_url").trim()
+            )
+        }.getOrElse { err ->
+            if (err is CancellationException) throw err
+            SessionVerification(
+                state = "unknown",
+                message = err.message?.takeIf { it.isNotBlank() } ?: "Could not check login right now."
+            )
+        }
+    }
+
+    suspend fun checkSavedLogin(): SessionVerification {
+        val cookies = withContext(Dispatchers.IO) { sessionStore.loadCookiesNetscape() }
+        return verifySession(cookies)
+    }
+
+    fun reportNotice(message: String) {
+        if (message.isNotBlank()) {
+            _state.update { it.copy(lastNotice = message) }
+        }
+    }
+
+    const val IG_ACTION_REQUIRED_TEXT = "Instagram needs you to confirm something on your account"
+
+    fun needsInstagramAction(text: String?): Boolean =
+        text?.contains(IG_ACTION_REQUIRED_TEXT, ignoreCase = true) == true
 
     suspend fun refreshSession() = withContext(Dispatchers.IO) {
         val cookies = sessionStore.loadCookiesNetscape()
