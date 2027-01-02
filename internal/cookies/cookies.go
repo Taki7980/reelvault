@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -289,7 +290,7 @@ func ParseNetscape(r io.Reader, source string) (*Jar, error) {
 			return nil, fmt.Errorf("cookies: empty cookie name on line %d in %s (details redacted to protect credentials)", lineNum, source)
 		}
 
-		jar.Cookies = append(jar.Cookies, Cookie{
+		cookie := Cookie{
 			Domain:            domain,
 			IncludeSubdomains: includeSub,
 			Path:              path,
@@ -298,7 +299,16 @@ func ParseNetscape(r io.Reader, source string) (*Jar, error) {
 			Name:              name,
 			Value:             value,
 			HttpOnly:          httpOnly,
+		}
+		// Some browser extensions export every cookie twice. A browser only ever sends one.
+		at := slices.IndexFunc(jar.Cookies, func(c Cookie) bool {
+			return c.Name == name && c.Path == path && strings.EqualFold(c.Domain, domain)
 		})
+		if at >= 0 {
+			jar.Cookies[at] = cookie
+			continue
+		}
+		jar.Cookies = append(jar.Cookies, cookie)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("cookies: read error in %s (details redacted to protect credentials)", source)

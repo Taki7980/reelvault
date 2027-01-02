@@ -71,3 +71,14 @@ func TestRenewed(t *testing.T) {
 		})
 	}
 }
+
+func TestCookiesExportedTwiceAreSentOnce(t *testing.T) {
+	line := ".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t"
+	jar, err := ParseNetscape(strings.NewReader(line+"old\n"+line+"new\n"), "export")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := jar.CookieHeader(); got != "sessionid=new" {
+		t.Fatalf("cookie header = %q, want the last copy only", got)
+	}
+}

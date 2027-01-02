@@ -98,6 +98,20 @@ func refusedPage(u *url.URL, signedIn bool) error {
 	return nil
 }
 
+// endsLogin reports whether a redirect deletes the login and asks for the same page again. That is how
+// Instagram answers a login it no longer knows.
+func endsLogin(next, prev *http.Request) bool {
+	if next.Response == nil || !sentLogin(prev) || next.URL.Path != prev.URL.Path {
+		return false
+	}
+	for _, c := range next.Response.Cookies() {
+		if c.Name == "sessionid" && c.MaxAge < 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func sentLogin(req *http.Request) bool {
 	return strings.Contains(req.Header.Get("Cookie"), "sessionid=")
 }
@@ -125,10 +139,17 @@ func (s SessionStatus) Usable() bool {
 	return s.State == SessionOK || s.State == SessionLimited || s.State == SessionUnknown
 }
 
-var (
-	rePageUser  = regexp.MustCompile(`"USER_ID":"(\d+)"`)
-	reLoggedOut = regexp.MustCompile(`"is_logged_out_user":true`)
-)
+// rePageLoggedOut is how a page says whether its visitor is signed in. The "USER_ID" on the same page is
+// a Facebook ID, which is 0 for signed-in visitors too.
+var rePageLoggedOut = regexp.MustCompile(`"is_logged_out_user":(true|false)`)
+
+// pageLoggedOut returns "true", "false", or nothing when the page does not say.
+func pageLoggedOut(page string) string {
+	if m := rePageLoggedOut.FindStringSubmatch(page); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 // CheckSession asks Instagram with one request whether the current login works. A login file alone
 // cannot tell: Instagram can end a login, or pause the account, long before the cookies expire.
@@ -140,14 +161,11 @@ func (c *Client) CheckSession(ctx context.Context) SessionStatus {
 	if err != nil {
 		return sessionStatusOf(err)
 	}
-	user := ""
-	if m := rePageUser.FindStringSubmatch(page); m != nil {
-		user = m[1]
-	}
+	loggedOut := pageLoggedOut(page)
 	switch {
-	case user == "0" || reLoggedOut.MatchString(page):
+	case loggedOut == "true":
 		return SessionStatus{State: SessionSignedOut, Message: loginEndedMessage + "."}
-	case user != "" || hasFBToken(page):
+	case loggedOut == "false" || hasFBToken(page): // only signed-in visitors get that token
 		return SessionStatus{State: SessionOK, Message: "Instagram accepted this login."}
 	}
 	return SessionStatus{State: SessionUnknown, Message: "Instagram answered, but did not say whether this login works."}

@@ -62,7 +62,11 @@ func TestCheckSession(t *testing.T) {
 		handler http.HandlerFunc
 		want    SessionState
 	}{
-		{"accepted", page(`{"USER_ID":"42"} <a href="/accounts/login/">switch account</a>`), SessionOK},
+		{"accepted", page(`{"ACCOUNT_ID":"0","USER_ID":"0"},{"is_logged_out_user":false} <a href="/accounts/login/">switch account</a>`), SessionOK},
+		{"login no longer known", func(w http.ResponseWriter, r *http.Request) {
+			http.SetCookie(w, &http.Cookie{Name: "sessionid", Value: "", MaxAge: -1})
+			http.Redirect(w, r, "/", http.StatusFound)
+		}, SessionSignedOut},
 		{"logged-out page", page(`{"USER_ID":"0","is_logged_out_user":true}`), SessionSignedOut},
 		{"sent to the login form", func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/" {
@@ -106,7 +110,7 @@ func TestPageNeedsUser(t *testing.T) {
 func TestRenewedCookiesAreKept(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: "csrftoken", Value: "new", MaxAge: 3600})
-		_, _ = w.Write([]byte(`{"USER_ID":"42"}`))
+		_, _ = w.Write([]byte(`{"is_logged_out_user":false}`))
 	}))
 	defer srv.Close()
 	before := loginJar()

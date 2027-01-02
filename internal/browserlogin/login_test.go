@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/Taki7980/reelvault/internal/cookies"
+	"github.com/Taki7980/reelvault/internal/instagram"
 )
 
 func signedIn(session string) *cookies.Jar {
@@ -30,7 +31,7 @@ func TestLoginIsCheckedOnlyWhenTheUserIsDone(t *testing.T) {
 	}
 	for name, steps := range map[string][]step{
 		"plain login":                {{0, form, out, false}, {5 * time.Second, home, in, true}},
-		"same page is asked once":    {{0, home, in, true}, {time.Minute, home, in, false}},
+		"same page is asked again":   {{0, home, in, true}, {8 * time.Second, home, in, false}, {20 * time.Second, home, in, true}},
 		"extra step takes long":      {{0, confirm, in, false}, {5 * time.Minute, confirm, in, false}, {6 * time.Minute, home, in, true}},
 		"home, extra step, home":     {{0, home, in, true}, {time.Minute, confirm, in, false}, {2 * time.Minute, home, in, true}},
 		"form stays after the login": {{0, form, in, false}, {30 * time.Second, form, in, true}},
@@ -44,6 +45,24 @@ func TestLoginIsCheckedOnlyWhenTheUserIsDone(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAWorkingWindowIsNotRejectedForever(t *testing.T) {
+	var w watcher
+	out := instagram.SessionStatus{State: instagram.SessionSignedOut}
+	if w.judge(out, signedIn("a")).Usable() {
+		t.Fatal("a login was accepted although Instagram called it signed out")
+	}
+	if w.judge(out, signedIn("b")).Usable() {
+		t.Fatal("another login was accepted on its first check")
+	}
+	if !w.judge(out, signedIn("b")).Usable() {
+		t.Fatal("the window would wait forever for a login it already has")
+	}
+	step := instagram.SessionStatus{State: instagram.SessionNeedsAction}
+	if w.judge(step, signedIn("b")).Usable() {
+		t.Fatal("an unfinished account step was skipped")
 	}
 }
 

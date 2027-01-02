@@ -110,6 +110,9 @@ func NewClient(opts ClientOptions) *Client {
 	hc := opts.HTTPClient
 	if hc == nil {
 		checkRedir := func(req *http.Request, via []*http.Request) error {
+			if endsLogin(req, via[len(via)-1]) {
+				return rverrors.New(rverrors.CatAuthRequired, loginEndedMessage, nil)
+			}
 			if len(via) >= 10 {
 				return rverrors.New(rverrors.CatBlocked, "too many redirects", nil)
 			}
@@ -381,7 +384,7 @@ func webPageInsteadOfData(raw []byte, signedIn bool, cause error) error {
 	title := strings.ToLower(extractHTMLTitle(page))
 	loginForm := strings.Contains(title, "log in") || strings.Contains(title, "login")
 	switch {
-	case signedIn && (loginForm || reLoggedOut.MatchString(page)):
+	case signedIn && (loginForm || pageLoggedOut(page) == "true"):
 		return rverrors.New(rverrors.CatAuthRequired, loginEndedMessage, nil)
 	case !signedIn && (loginForm || strings.Contains(strings.ToLower(page), "accounts/login")):
 		return rverrors.New(rverrors.CatAuthRequired, loginNeededMessage, nil)

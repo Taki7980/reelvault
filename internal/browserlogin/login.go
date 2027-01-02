@@ -129,6 +129,7 @@ func InteractiveLogin(ctx context.Context, opts Options) (Result, error) {
 	defer ticker.Stop()
 
 	var w watcher
+	var seen *cookies.Jar // the newest login in the window
 	lost := 0
 	for {
 		select {
@@ -140,21 +141,30 @@ func InteractiveLogin(ctx context.Context, opts Options) (Result, error) {
 		case <-ticker.C:
 		}
 		urls, jar, err := look(browser)
+		if err == nil && jar.IsAuthenticated() && jar.DSUserID() != "" {
+			seen = jar
+		}
 		if err != nil || len(urls) == 0 {
-			if lost++; lost >= 2 {
+			if lost++; lost < 2 {
+				continue
+			}
+			// Closing the window after signing in is a normal way to finish.
+			if seen == nil {
 				return Result{}, ErrWindowClosed
 			}
-			continue
+			emit("Checking the login with Instagram...")
+			status := opts.check(ctx, seen)
+			if !status.Usable() {
+				return Result{}, fmt.Errorf("%w. %s", ErrWindowClosed, strings.TrimSuffix(status.Message, "."))
+			}
+			return Result{Jar: seen, Status: status}, nil
 		}
 		lost = 0
 		if !w.ready(time.Now(), urls, jar) {
 			continue
 		}
-		if opts.Check == nil {
-			return Result{Jar: jar, Status: instagram.SessionStatus{State: instagram.SessionUnknown}}, nil
-		}
 		emit("Checking the login with Instagram...")
-		status := opts.Check(ctx, jar)
+		status := w.judge(opts.check(ctx, jar), jar)
 		if status.Usable() {
 			return Result{Jar: jar, Status: status}, nil
 		}
@@ -163,6 +173,13 @@ func InteractiveLogin(ctx context.Context, opts Options) (Result, error) {
 			_ = page.Navigate(status.ActionURL)
 		}
 	}
+}
+
+func (o Options) check(ctx context.Context, jar *cookies.Jar) instagram.SessionStatus {
+	if o.Check == nil {
+		return instagram.SessionStatus{State: instagram.SessionUnknown}
+	}
+	return o.Check(ctx, jar)
 }
 
 // findBrowser returns an installed Chrome, Edge or Brave. Without one, rod downloads Chromium.
@@ -252,6 +269,7 @@ func startCookies(saved *cookies.Jar, whole bool) []*proto.NetworkCookieParam {
 const (
 	settleTime    = 20 * time.Second
 	checkInterval = 6 * time.Second
+	recheckAfter  = 15 * time.Second
 )
 
 // watcher decides when a login is worth checking. Instagram sets the login cookies before it asks
@@ -261,6 +279,20 @@ type watcher struct {
 	checkedAt time.Time
 	waiting   string // login seen while a page still waited for the user
 	since     time.Time
+	rejected  string // login that Instagram called signed out while the window still used it
+}
+
+// judge corrects a check that disagrees with the window. Instagram deletes a dead login from the
+// browser as soon as a page loads, so one that is still there on the second check does work.
+func (w *watcher) judge(status instagram.SessionStatus, jar *cookies.Jar) instagram.SessionStatus {
+	if status.State != instagram.SessionSignedOut {
+		return status
+	}
+	if w.rejected != jar.SessionID() {
+		w.rejected = jar.SessionID()
+		return status
+	}
+	return instagram.SessionStatus{State: instagram.SessionUnknown, Message: "You are signed in, but ReelVault could not confirm the login."}
 }
 
 func (w *watcher) ready(now time.Time, urls []string, jar *cookies.Jar) bool {
@@ -280,7 +312,11 @@ func (w *watcher) ready(now time.Time, urls []string, jar *cookies.Jar) bool {
 		}
 	}
 	key := session + " " + strings.Join(urls, " ")
-	if key == w.checked || now.Sub(w.checkedAt) < checkInterval {
+	wait := checkInterval
+	if key == w.checked {
+		wait = recheckAfter
+	}
+	if now.Sub(w.checkedAt) < wait {
 		return false
 	}
 	w.checked, w.checkedAt = key, now
